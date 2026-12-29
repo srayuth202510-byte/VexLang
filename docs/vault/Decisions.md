@@ -1,4 +1,4 @@
-# VexLang — Architecture Decisions (`D-001`–`D-014`)
+# VexLang — Architecture Decisions (`D-001`–`D-015`)
 
 > ห้ามรื้อการตัดสินใจที่บันทึกไว้แล้ว หากเห็นว่าควรเปลี่ยน ให้เสนอเป็น decision ใหม่ต่อท้ายรายการ
 
@@ -81,3 +81,14 @@
      - **Zero Build-Time Code Execution:** ห้าม dependency รันสคริปต์ใดๆ ระหว่าง `vex fetch` หรือ `vex build` (ไม่มี install scripts, ไม่มี `build.rs`, ไม่มี AST-mutating macros)
      - **Capability-Based Permissions (Fail-Closed `P1`):** ค่าเริ่มต้นของทุก dependency คือ Pure Safe Vex (`allow = []`); ห้ามใช้ `unsafe`, `extern "C"`, `std/net`, `std/os` เว้นแต่ผู้ใช้ระบุสิทธิ์ใน `vex.toml` อย่างชัดเจน และตรวจสอบ diff สิทธิ์ได้ผ่าน `vex inspect --unsafe --json`
      - **Content-Addressed `vex.lock`:** ตรวจ SHA-256 ทั้ง source tree ของทุก dependency และบังคับ `--locked` ใน CI
+
+## D-015 — AI-Agent DX & Contracts Inspiration (`anthropics/rattle` & `anomalyco/blood`)
+- **สถานะ:** Accepted (แนวทางต่อยอดสำหรับปลาย Phase 2 และ Phase 3 โดยไม่รื้อ `D-001`–`D-014`)
+- **ตัดสินใจ:** รับแนวคิดที่คุ้มค่าสูงจากงานวิจัยทั้งสองโดยรักษาความเร็วและเอกลักษณ์ Go-style ของ VexLang:
+  1. **`vex guide [topic]` + `skills/vex/SKILL.md` (ปลาย Phase 2):** เพิ่มคำสั่ง `vex guide` (`--lang=en|th`, `--format=text|json`) คู่กับ `vex explain <code>` และแนบ Agent Skill สำหรับผู้ใช้/AI Agent ที่เขียนโค้ดภาษา Vex (แยกจาก `AGENTS.md` ของตัวคอมไพเลอร์)
+  2. **Lightweight Dev Function Contracts (`requires` / `ensures`, Phase 3):** คอมไพล์เป็น checked runtime assertions พร้อม exact `Span` ใน dev build และเปิดเผยสัญญาผ่าน `vex inspect --json` (แรงบันดาลใจจาก Rattle โดยไม่แบก formal proof assistant)
+  3. **Static Service Capabilities บน `std` (Phase 3 — ต่อยอด `D-014`):** ให้ `std/os`, `std/net`, `std/clock` รับสิทธิ์/บริการอย่างชัดเจน (แรงบันดาลใจจาก Blood `needs`) เพื่อผสาน Supply Chain Hardening กับ deterministic mocking ใน `vex test`
+  4. **Incremental Query Cache & Impact-Based `vex test` (Phase 3–4):** เก็บ cache ระดับ query เพื่อตอบกลับ `vex check` ระดับมิลลิวินาที และเมื่อข้ามเทสต์ที่ไม่กระทบต้องแยกฟิลด์ `"cached_passed"` ออกจาก `"tests_ran"` เพื่อคง Positive Evidence (`D-003` / `INH-001`)
+- **สิ่งที่ปฏิเสธไม่นำมาใช้ (กัน scope creep):**
+  - ไม่สร้าง Cubical Proof Assistant (`AnTT`) หรือ formal x86-64 machine-code verification (ขัดเป้าหมาย Go-level dev compile speed ตาม `D-001`)
+  - ไม่เปลี่ยน `Result[T, E]` + `?` เป็น `fails { ... }` หรือเปลี่ยน syntax `let`/`inout`/`move` เป็น `view` (คง Go-style ตาม `D-002`, `D-004`, `D-013`)
