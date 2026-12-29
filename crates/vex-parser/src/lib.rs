@@ -730,9 +730,23 @@ impl<'a> Parser<'a> {
             });
         }
 
-        let (name, name_span) = self.expect_ident("type name")?;
+        let (mut name, mut name_span) = self.expect_ident("type name")?;
+        if self.check(&TokenKind::Dot) {
+            let _ = self.bump();
+            let (member, member_span) = self.expect_ident("qualified type name")?;
+            if name == "testing" && member != "T" {
+                return Err(parse_error(
+                    "E0151",
+                    "unknown_type",
+                    member_span,
+                    format!("unknown type `testing.{member}` (expected `testing.T`)"),
+                    format!("ไม่รู้จักชนิด `testing.{member}` (คาดว่า `testing.T`)"),
+                ));
+            }
+            name = format!("{name}.{member}");
+            name_span = merge_span(&name_span, &member_span);
+        }
         if self.check(&TokenKind::LBracket) {
-            let lbracket_span = self.current().span.clone();
             match name.as_str() {
                 "Result" => {
                     let _ = self.bump();
@@ -767,7 +781,6 @@ impl<'a> Parser<'a> {
                     });
                 }
                 _ => {
-                    let _ = lbracket_span;
                     let _ = self.bump();
                     let mut args = Vec::new();
                     while !self.check(&TokenKind::RBracket) {
@@ -794,23 +807,6 @@ impl<'a> Parser<'a> {
                     });
                 }
             }
-        }
-        if self.check(&TokenKind::Dot) {
-            let _ = self.bump();
-            let (member, member_span) = self.expect_ident("qualified type name")?;
-            if name == "testing" && member != "T" {
-                return Err(parse_error(
-                    "E0151",
-                    "unknown_type",
-                    member_span,
-                    format!("unknown type `testing.{member}` (expected `testing.T`)"),
-                    format!("ไม่รู้จักชนิด `testing.{member}` (คาดว่า `testing.T`)"),
-                ));
-            }
-            return Ok(TypeExpr {
-                kind: TypeKind::Named(format!("{name}.{member}")),
-                span: merge_span(&name_span, &member_span),
-            });
         }
         Ok(TypeExpr {
             kind: TypeKind::Named(name),
@@ -1328,6 +1324,31 @@ impl<'a> Parser<'a> {
                 let name = name.clone();
                 let start_span = tok.span.clone();
                 let _ = self.bump();
+                if allow_struct_lit
+                    && self.check(&TokenKind::Dot)
+                    && let Some(Token {
+                        kind: TokenKind::Ident(member),
+                        ..
+                    }) = self.tokens.get(self.pos + 1)
+                {
+                    let member = member.clone();
+                    match self.tokens.get(self.pos + 2).map(|t| &t.kind) {
+                        Some(TokenKind::LBrace) => {
+                            let _ = self.bump(); // '.'
+                            let _ = self.bump(); // member
+                            return self.parse_struct_lit(format!("{name}.{member}"), start_span);
+                        }
+                        Some(TokenKind::LBracket)
+                            if self.generic_struct_lit_ahead_at(self.pos + 2) =>
+                        {
+                            let _ = self.bump(); // '.'
+                            let _ = self.bump(); // member
+                            return self
+                                .parse_generic_struct_lit(format!("{name}.{member}"), start_span);
+                        }
+                        _ => {}
+                    }
+                }
                 if allow_struct_lit && self.check(&TokenKind::LBrace) {
                     return self.parse_struct_lit(name, start_span);
                 }
@@ -1427,8 +1448,13 @@ impl<'a> Parser<'a> {
 
     /// ตรวจว่า `Name[...]` ที่ตามด้วย `{` เป็น generic struct literal
     fn generic_struct_lit_ahead(&self) -> bool {
+        self.generic_struct_lit_ahead_at(self.pos)
+    }
+
+    /// ตรวจว่า `[...]` ที่ตำแหน่ง `start_pos` ปิดด้วย `]` แล้วตามด้วย `{` หรือไม่
+    fn generic_struct_lit_ahead_at(&self, start_pos: usize) -> bool {
         let mut depth = 0i32;
-        let mut i = self.pos;
+        let mut i = start_pos;
         while i < self.tokens.len() {
             match &self.tokens[i].kind {
                 TokenKind::LBracket => depth += 1,
@@ -2026,6 +2052,47 @@ func g() i64 {
             panic!()
         };
         assert!(matches!(value.kind, ExprKind::GenericStructLit { .. }));
+    }
+
+    #[test]
+    fn parses_qualified_types_and_struct_literals() {
+        let src = r#"package main
+func f(p foo.Point, b foo.Box[i64]) i32 {
+    x := foo.Point { x: 1 }
+    y := foo.Box[i64] { val: 2 }
+    if foo.flag {
+        return 0
+    }
+    return 1
+}
+"#;
+        let ast = parse_src(src).unwrap();
+        let TopDecl::Func(f) = &ast.decls()[0] else {
+            panic!("expected func");
+        };
+        assert_eq!(
+            f.params[0].ty.kind,
+            TypeKind::Named("foo.Point".to_string())
+        );
+        assert!(matches!(
+            &f.params[1].ty.kind,
+            TypeKind::UserGeneric { name, args } if name == "foo.Box" && args.len() == 1
+        ));
+        let Stmt::ShortVarDecl { value: x_val, .. } = &f.body.stmts[0] else {
+            panic!("expected short var x");
+        };
+        assert!(matches!(&x_val.kind, ExprKind::StructLit { name, .. } if name == "foo.Point"));
+        let Stmt::ShortVarDecl { value: y_val, .. } = &f.body.stmts[1] else {
+            panic!("expected short var y");
+        };
+        assert!(matches!(
+            &y_val.kind,
+            ExprKind::GenericStructLit { name, type_args, .. } if name == "foo.Box" && type_args.len() == 1
+        ));
+        let Stmt::If(if_stmt) = &f.body.stmts[2] else {
+            panic!("expected if stmt");
+        };
+        assert!(matches!(&if_stmt.cond.kind, ExprKind::Field { name, .. } if name == "flag"));
     }
 
     #[test]

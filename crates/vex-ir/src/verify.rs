@@ -521,9 +521,7 @@ impl<'a> Verifier<'a> {
                 if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
                     self.verify_type_eq(vt, IrType::Enum(*enum_id), span, "EnumTag.val");
                 }
-                if (enum_id.0 as usize) >= self.enums.len()
-                    && !self.enums.is_empty()
-                {
+                if (enum_id.0 as usize) >= self.enums.len() && !self.enums.is_empty() {
                     self.emit(
                         "E0301",
                         "ir_invalid_enum_id",

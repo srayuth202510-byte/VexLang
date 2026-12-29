@@ -107,10 +107,10 @@ dependency = "<name> <tree_sha256> <file_count>"
 ทุก error code ที่ระบบสร้างต้องมีคำอธิบาย EN/TH ใน `vex explain <code>` และ `--lang=th` ต้องมี `message_th` ที่ไม่ว่างทุก diagnostic; เพิ่ม `E0214`, `E0230`, `E0240`, `E0241`, `E0242`, `E0921` (trace/capability/contract/module errors).
 
 ## 6. Acceptance Checklist
-- [ ] generic struct/function specialization ผ่าน `vex check` และ `vex run`
-- [ ] enum construction/layout/`.tag` ผ่าน IR verifier + JIT
-- [ ] circular import ถูกปฏิเสธ `E0230`
-- [ ] `vex.toml`/`vex.lock` deterministic + `--locked` fail-closed + capability checks `E0242`
+- [x] generic struct/function specialization ผ่าน `vex check` และ `vex run`
+- [x] enum construction/layout/`.tag` ผ่าน IR verifier + JIT
+- [x] circular import ถูกปฏิเสธ `E0230`
+- [x] `vex.toml`/`vex.lock` deterministic + `--locked` fail-closed + capability checks `E0242`
 - [ ] `vex fmt` idempotent, คง comment/string, `--check` ทำงาน
 - [ ] `vex inspect --json`, `--unsafe --json`, `vex graph --json` schema ผ่าน JSON parse
 - [ ] `vex test -f ... --trace --format=json` มี trace metadata bounded และไม่มี payload `zero_on_free`

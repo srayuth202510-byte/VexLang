@@ -3,10 +3,12 @@
 //!
 //! [`TypedAst`] เป็นชนิดที่สร้างได้ทางเดียวผ่าน [`check`] หรือ [`check_with_options`] เท่านั้น (`P8`)
 
+mod modules;
 mod ownership;
 mod transform;
 mod types;
 
+pub use modules::{BUILTIN_STD_MODULES, ModuleUnit, is_builtin_std_module, merge_modules};
 pub use types::{
     BuildProfile, CheckOptions, CheckedProgram, EnumInfo, EnumVariantInfo, FieldInfo, FuncSig,
     StructInfo, Type,
@@ -146,6 +148,7 @@ fn typecheck(
     let allowed_caps_before = options.allowed_capabilities.clone();
     let profile_before = options.profile;
     let mut checker = Checker::new(options);
+    checker.check_imports(&imports);
     checker.pass1_collect_decls(ast.decls());
     checker.check_recursive_structs();
     let concrete_decls = checker.pass2_check_bodies(ast.decls());
@@ -206,6 +209,7 @@ struct Checker {
     unsafe_depth: usize,
     arena_depth: usize,
     current_ret: Type,
+    current_fn_name: String,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -230,8 +234,64 @@ impl Checker {
             unsafe_depth: 0,
             arena_depth: 0,
             current_ret: Type::Void,
+            current_fn_name: String::new(),
             diagnostics: Vec::new(),
         }
+    }
+
+    /// ตรวจ capability สำหรับ `import "std/..."` แบบ fail-closed (`D-019`, `D-022`)
+    fn check_imports(&mut self, imports: &[vex_parser::ImportDecl]) {
+        for imp in imports {
+            match imp.path.as_str() {
+                "std/os" => self.require_capability(
+                    "os",
+                    &imp.span,
+                    "importing `std/os`",
+                    "การนำเข้า `std/os`",
+                ),
+                "std/net" => self.require_capability(
+                    "net",
+                    &imp.span,
+                    "importing `std/net`",
+                    "การนำเข้า `std/net`",
+                ),
+                "std/clock" => self.require_capability(
+                    "clock",
+                    &imp.span,
+                    "importing `std/clock`",
+                    "การนำเข้า `std/clock`",
+                ),
+                _ => {}
+            }
+        }
+    }
+
+    /// ตรวจสิทธิ์การเข้าถึงฟิลด์ `struct` ข้ามโมดูล (`D-018`)
+    fn check_field_visibility(
+        &mut self,
+        struct_name: &str,
+        field: &FieldInfo,
+        span: &Span,
+    ) -> bool {
+        if !field.is_pub
+            && modules::module_prefix(&self.current_fn_name) != modules::module_prefix(struct_name)
+        {
+            self.emit(
+                "E0201",
+                "private_field",
+                span.clone(),
+                format!(
+                    "field `{}` of struct `{struct_name}` is private (mark with `pub` to access from another module)",
+                    field.name
+                ),
+                format!(
+                    "ฟิลด์ `{}` ของ struct `{struct_name}` เป็น private (ใส่ `pub` เพื่อเข้าถึงจากโมดูลอื่น)",
+                    field.name
+                ),
+            );
+            return false;
+        }
+        true
     }
 
     fn emit(
@@ -1176,6 +1236,7 @@ impl Checker {
         self.unsafe_depth = 0;
         self.arena_depth = 0;
         self.current_ret = sig.ret.clone();
+        self.current_fn_name = func.name.clone();
 
         for (param_ast, param_ty) in func.params.iter().zip(sig.params.iter()) {
             // พารามิเตอร์ `inout` แก้ไขค่าได้ภายในฟังก์ชัน ส่วน `let` / `move` เป็น immutable โดยค่าเริ่มต้น
@@ -1568,11 +1629,11 @@ impl Checker {
                         }
                     },
                     Type::Struct(sname) => {
-                        let Some(ty) = self
+                        let Some(field_info) = self
                             .structs
                             .get(&sname)
                             .and_then(|info| info.fields.iter().find(|f| f.name == *name))
-                            .map(|f| f.ty.clone())
+                            .cloned()
                         else {
                             self.emit(
                                 "E0201",
@@ -1583,7 +1644,10 @@ impl Checker {
                             );
                             return None;
                         };
-                        (ty, base_mut)
+                        if !self.check_field_visibility(&sname, &field_info, &expr.span) {
+                            return None;
+                        }
+                        (field_info.ty, base_mut)
                     }
                     other => {
                         self.emit(
@@ -3413,12 +3477,12 @@ impl Checker {
                 }
             },
             Type::Struct(sname) => {
-                let field_ty = self
+                let field_info = self
                     .structs
                     .get(&sname)
                     .and_then(|info| info.fields.iter().find(|f| f.name == field_name))
-                    .map(|f| f.ty.clone());
-                if field_ty.is_none() {
+                    .cloned();
+                let Some(field_info) = field_info else {
                     self.emit(
                         "E0201",
                         "unknown_field",
@@ -3426,8 +3490,12 @@ impl Checker {
                         format!("struct `{sname}` has no field `{field_name}`"),
                         format!("struct `{sname}` ไม่มีฟิลด์ `{field_name}`"),
                     );
+                    return None;
+                };
+                if !self.check_field_visibility(&sname, &field_info, span) {
+                    return None;
                 }
-                field_ty
+                Some(field_info.ty)
             }
             other => {
                 self.emit(
@@ -3632,6 +3700,7 @@ impl Checker {
                 let _ = self.check_expr(&init.value, None);
                 continue;
             };
+            let _ = self.check_field_visibility(name, field_info, &init.span);
             let _ = self.check_expr(&init.value, Some(&field_info.ty));
         }
 

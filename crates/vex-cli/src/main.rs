@@ -3,6 +3,9 @@
 //!
 //! เชื่อม pipeline ครบตั้งแต่ reading bytes → `vex-lexer` → `vex-parser` → `vex-sema` → `vex-ir` → `vex-backend-cranelift`
 
+mod manifest;
+mod modules;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -12,8 +15,6 @@ use vex_diag::{
     known_guide_topics, lookup_guide_topic, render_guide_index_json, render_guide_index_text,
 };
 use vex_ir::{IrModule, IrType, Verified, lower};
-use vex_lexer::tokenize_bytes;
-use vex_parser::parse;
 use vex_sema::{CheckOptions, check_with_options};
 
 const EXIT_COMPILE_ERROR: u8 = 1;
@@ -66,13 +67,14 @@ struct CliArgs {
     output: Option<String>,
     filter: Option<String>,
     release: bool,
+    locked: bool,
     trace_arena: bool,
     format: OutputFormat,
     lang: Lang,
 }
 
 fn usage_text() -> &'static str {
-    "Vex compiler & toolchain (Phase 2)\n\n\
+    "Vex compiler & toolchain (Phase 3)\n\n\
      Usage: vex <command> [file.vex|dir] [options]\n\n\
      Commands:\n\
        check <file>      Type-check and verify IR\n\
@@ -88,6 +90,7 @@ fn usage_text() -> &'static str {
        -o, --output <path>  Output binary path for `vex build`\n\
        -f, --filter <substr> Filter tests by substring for `vex test`\n\
        --release            Enable release rules (forbids `dbg(...)`)\n\
+       --locked             Require `vex.lock` to exist and match exactly (E0241)\n\
        --trace-arena        Emit @arena metadata JSON lines to stderr (never logs payloads)\n\
        --format=text|json   Output format (default: text)\n\
        --lang=en|th         Diagnostic language (default: en)\n\
@@ -120,6 +123,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             output: None,
             filter: None,
             release: false,
+            locked: false,
             trace_arena: false,
             format: OutputFormat::Text,
             lang: Lang::En,
@@ -131,6 +135,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
     let mut output: Option<String> = None;
     let mut filter: Option<String> = None;
     let mut release = false;
+    let mut locked = false;
     let mut trace_arena = false;
     let mut format = OutputFormat::Text;
     let mut lang = Lang::En;
@@ -144,6 +149,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             "-h" | "--help" => show_help = true,
             "-V" | "--version" => show_version = true,
             "--release" => release = true,
+            "--locked" => locked = true,
             "--trace-arena" => trace_arena = true,
             "--format=json" => format = OutputFormat::Json,
             "--format=text" => format = OutputFormat::Text,
@@ -259,6 +265,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
         output,
         filter,
         release,
+        locked,
         trace_arena,
         format,
         lang,
@@ -276,30 +283,49 @@ fn render_diagnostics(diags: Vec<Diagnostic>, format: OutputFormat, lang: Lang) 
     }
 }
 
-/// แปลงไฟล์ซอร์ส `.vex` เป็น `IrModule<Verified>` แบบ fail-closed พร้อมคืน exit code ที่เหมาะสม
-fn compile_to_ir(path: &str, release: bool) -> Result<IrModule<Verified>, (u8, Vec<Diagnostic>)> {
-    let bytes = std::fs::read(path).map_err(|err| {
-        (
-            EXIT_SOFTWARE,
-            vec![Diagnostic {
-                code: "E0003",
-                kind: "file_io_error",
-                severity: Severity::Error,
-                span: None,
-                message_en: format!("failed to read `{path}`: {err}"),
-                message_th: format!("อ่านไฟล์ `{path}` ไม่สำเร็จ: {err}"),
-                suggested_edits: Vec::new(),
-            }],
-        )
-    })?;
+fn diag_exit_code(diag: &Diagnostic) -> u8 {
+    if diag.code == "E0003" {
+        EXIT_SOFTWARE
+    } else {
+        EXIT_COMPILE_ERROR
+    }
+}
 
-    let tokens = tokenize_bytes(path, &bytes).map_err(|d| (EXIT_COMPILE_ERROR, vec![*d]))?;
-    let ast = parse(path, &tokens).map_err(|d| (EXIT_COMPILE_ERROR, vec![*d]))?;
-    let opts = if release {
+fn load_and_verify_manifest(
+    start_path: &Path,
+    locked: bool,
+) -> Result<Option<manifest::Manifest>, (u8, Vec<Diagnostic>)> {
+    let Some(mp) = manifest::discover_manifest(start_path) else {
+        if locked {
+            return Err((
+                EXIT_COMPILE_ERROR,
+                vec![*manifest::missing_manifest_for_locked()],
+            ));
+        }
+        return Ok(None);
+    };
+    let m = manifest::parse_manifest(&mp).map_err(|d| (diag_exit_code(&d), vec![*d]))?;
+    manifest::sync_or_verify_lock(&m, locked).map_err(|d| (diag_exit_code(&d), vec![*d]))?;
+    Ok(Some(m))
+}
+
+/// แปลงไฟล์ซอร์ส `.vex` (พร้อม manifest/modules) เป็น `IrModule<Verified>` แบบ fail-closed
+fn compile_to_ir(
+    path: &str,
+    release: bool,
+    locked: bool,
+) -> Result<IrModule<Verified>, (u8, Vec<Diagnostic>)> {
+    let entry = Path::new(path);
+    let manifest = load_and_verify_manifest(entry, locked)?;
+    let ast = modules::load_program_ast(entry, manifest.as_ref())?;
+    let mut opts = if release {
         CheckOptions::release()
     } else {
         CheckOptions::dev()
     };
+    if let Some(ref m) = manifest {
+        opts = opts.with_capabilities(m.capabilities.clone());
+    }
     let typed = check_with_options(ast, opts).map_err(|ds| (EXIT_COMPILE_ERROR, ds))?;
     lower(typed).map_err(|ds| (EXIT_COMPILE_ERROR, ds))
 }
@@ -373,7 +399,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             };
-            match compile_to_ir(path, parsed.release) {
+            match compile_to_ir(path, parsed.release, parsed.locked) {
                 Ok(_ir) => {
                     let out = match parsed.format {
                         OutputFormat::Json => {
@@ -411,7 +437,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             };
-            let ir = match compile_to_ir(path, parsed.release) {
+            let ir = match compile_to_ir(path, parsed.release, parsed.locked) {
                 Ok(ir) => ir,
                 Err((code, diags)) => {
                     let to_stdout = parsed.format == OutputFormat::Json;
@@ -463,7 +489,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             }
-            let ir = match compile_to_ir(path, parsed.release) {
+            let ir = match compile_to_ir(path, parsed.release, parsed.locked) {
                 Ok(ir) => ir,
                 Err((code, diags)) => {
                     let to_stdout = parsed.format == OutputFormat::Json;
@@ -692,6 +718,16 @@ fn render_test_json(summary: &TestSuiteSummary<'_>, lang: Lang) -> String {
 
 fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
     let target = parsed.input.as_deref().unwrap_or(".");
+    if parsed.locked
+        && let Err((code, diags)) = load_and_verify_manifest(Path::new(target), true)
+    {
+        let to_stdout = parsed.format == OutputFormat::Json;
+        return (
+            code,
+            render_diagnostics(diags, parsed.format, parsed.lang),
+            to_stdout,
+        );
+    }
     let mut files = Vec::new();
     if let Err(err) = discover_test_files(Path::new(target), &mut files) {
         let diag = Diagnostic {
@@ -723,7 +759,7 @@ fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
         let Some(p_str) = file_path.to_str() else {
             continue;
         };
-        let ir = match compile_to_ir(p_str, parsed.release) {
+        let ir = match compile_to_ir(p_str, parsed.release, parsed.locked) {
             Ok(ir) => ir,
             Err((code, diags)) => {
                 let to_stdout = parsed.format == OutputFormat::Json;

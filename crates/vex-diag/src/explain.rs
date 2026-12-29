@@ -53,8 +53,9 @@ impl ErrorExplanation {
 const KNOWN_CODES: &[&str] = &[
     "E0001", "E0002", "E0003", "E0101", "E0102", "E0103", "E0104", "E0105", "E0106", "E0150",
     "E0151", "E0200", "E0201", "E0202", "E0203", "E0204", "E0205", "E0206", "E0207", "E0208",
-    "E0209", "E0210", "E0211", "E0212", "E0213", "E0220", "E0221", "E0300", "E0301", "E0401",
-    "E0402", "E0900", "E0910", "E0911", "E0920",
+    "E0209", "E0210", "E0211", "E0212", "E0213", "E0214", "E0220", "E0221", "E0230", "E0240",
+    "E0241", "E0242", "E0300", "E0301", "E0401", "E0402", "E0900", "E0910", "E0911", "E0920",
+    "E0921",
 ];
 
 const EXPLANATIONS: &[ErrorExplanation] = &[
@@ -267,12 +268,12 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
     },
     ErrorExplanation {
         code: "E0212",
-        title_en: "User-defined generics are not supported in Phase 2",
-        title_th: "ยังไม่รองรับ user-defined generics ใน Phase 2",
-        summary_en: "Phase 2 provides built-in parameterized types (`Result[T, E]`, `SlotMap[T]`, `Handle[T]`, `[]T`) only (`D-013`). User-defined generic types and functions are scheduled for Phase 3.",
-        summary_th: "Phase 2 รองรับเฉพาะชนิดพารามิเตอร์แบบ built-in (`Result[T, E]`, `SlotMap[T]`, `Handle[T]`, `[]T`) เท่านั้น (`D-013`) การประกาศ generic โดยผู้ใช้จะเปิดใน Phase 3",
-        bad_example: "type Box[T] struct { val T }",
-        good_example: "type BoxI64 struct { val i64 }",
+        title_en: "Generic type argument inference failed",
+        title_th: "อนุมาน type argument ของ generic ไม่สำเร็จ",
+        summary_en: "A generic function or type requires unambiguous concrete type arguments inferred from call arguments or explicit `[T]` syntax (`D-018`). Conflicting or missing type arguments fail closed with `E0212`.",
+        summary_th: "ฟังก์ชันหรือชนิด generic ต้องสามารถอนุมาน type argument แบบชัดเจนจากอาร์กิวเมนต์หรือระบุ `[T]` โดยตรง (`D-018`) หากขาดหรือไม่สอดคล้องกันจะปฏิเสธด้วย `E0212`",
+        bad_example: "func pick[T](a T, b T) T { return a }\n_ = pick(1, true)",
+        good_example: "func pick[T](a T, b T) T { return a }\n_ = pick(1, 2)",
     },
     ErrorExplanation {
         code: "E0213",
@@ -282,6 +283,15 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         summary_th: "ห้ามใช้ `return`, `?`, `break` หรือ `continue` ภายใน `defer` เพื่อให้ลำดับการล้างทรัพยากรแบบ LIFO ทำงานครบทุกครั้ง (`D-013`)",
         bad_example: "defer { return 1 }",
         good_example: "defer puts(\"cleanup\")",
+    },
+    ErrorExplanation {
+        code: "E0214",
+        title_en: "Dev contract (`requires`/`ensures`) violation",
+        title_th: "ละเมิดสัญญา dev contract (`requires`/`ensures`)",
+        summary_en: "A function precondition (`requires`) or postcondition (`ensures`) evaluated to `false` in a dev build (`D-015`, `D-018`). Release builds type-check contracts without emitting runtime assertions.",
+        summary_th: "เงื่อนไข `requires` หรือ `ensures` ของฟังก์ชันมีค่าเป็นเท็จใน dev build (`D-015`, `D-018`) ส่วน `--release` จะตรวจเฉพาะชนิดข้อมูลโดยไม่ฝัง assertion ตอนรัน",
+        bad_example: "func ratio(x i64, d i64) i64 requires d > 0 { return x / d }\n_ = ratio(10, 0)",
+        good_example: "func ratio(x i64, d i64) i64 requires d > 0 { return x / d }\n_ = ratio(10, 2)",
     },
     ErrorExplanation {
         code: "E0220",
@@ -300,6 +310,42 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         summary_th: "เพื่อป้องกันข้อมูลลับรั่วไหล (`INH-002`) ห้ามเรียก `dbg(...)` กับค่า สตริง หรือสมาชิก slice ที่มาจากบล็อก `@arena(size, zero_on_free)`",
         bad_example: "@arena(4KB, zero_on_free) {\n    secret := arena_str(\"token\")\n    _ = dbg(secret)\n}",
         good_example: "@arena(4KB, zero_on_free) {\n    secret := arena_str(\"token\")\n    _ = dbg(secret.len)\n}",
+    },
+    ErrorExplanation {
+        code: "E0230",
+        title_en: "Circular module import detected",
+        title_th: "พบการ import โมดูลเป็นวงจร (circular dependency)",
+        summary_en: "Vex forbids circular dependencies between modules (`D-018`). Break the cycle by extracting shared types or helpers into a third module.",
+        summary_th: "Vex ห้าม circular dependency ระหว่างโมดูล (`D-018`) ให้แยกชนิดหรือฟังก์ชันที่ใช้ร่วมกันไปไว้ในโมดูลที่สาม",
+        bad_example: "// a.vex\nimport \"b\"\n// b.vex\nimport \"a\"",
+        good_example: "// a.vex\nimport \"common\"\n// b.vex\nimport \"common\"",
+    },
+    ErrorExplanation {
+        code: "E0240",
+        title_en: "Invalid `vex.toml` project manifest",
+        title_th: "ไฟล์ manifest `vex.toml` ไม่ถูกต้อง",
+        summary_en: "The project manifest parser failed closed because `name` or `version` is missing, an unknown key/section/capability was used, a dependency path does not exist, or the TOML subset syntax is invalid (`D-019`).",
+        summary_th: "ตัวอ่าน `vex.toml` ปฏิเสธแบบ fail-closed เนื่องจากขาด `name`/`version`, พบคีย์/section/capability ที่ไม่รู้จัก, path ของ dependency ไม่มีอยู่จริง หรือไวยากรณ์ผิด (`D-019`)",
+        bad_example: "name = \"demo\"\nunknown_key = \"x\"",
+        good_example: "name = \"demo\"\nversion = \"0.1.0\"\ncapabilities = [\"ffi\"]",
+    },
+    ErrorExplanation {
+        code: "E0241",
+        title_en: "`vex.lock` missing or out of sync (`--locked`)",
+        title_th: "`vex.lock` หายไปหรือไม่ตรงกับสถานะปัจจุบัน (`--locked`)",
+        summary_en: "Under `--locked`, `vex.toml` and `vex.lock` must exist and every SHA-256 digest (manifest and dependency source trees) must match byte-for-byte without modifying files (`D-019`).",
+        summary_th: "เมื่อระบุ `--locked` ต้องมีทั้ง `vex.toml` และ `vex.lock` และค่า SHA-256 ของ manifest และ dependency tree ต้องตรงกันทุกไบต์โดยไม่เขียนทับไฟล์ (`D-019`)",
+        bad_example: "vex check src/main.vex --locked // after editing dependency",
+        good_example: "vex check src/main.vex && vex check src/main.vex --locked",
+    },
+    ErrorExplanation {
+        code: "E0242",
+        title_en: "Capability denied by `vex.toml`",
+        title_th: "ไม่ได้รับสิทธิ์ capability ตาม `vex.toml`",
+        summary_en: "In project mode (`vex.toml`), privileged operations require explicit capabilities: `unsafe` (`unsafe { ... }`), `ffi` (`extern \"C\"`), `os` (`std/os`), `net` (`std/net`), or `clock` (`std/clock`) (`D-019`).",
+        summary_th: "ใน project mode (`vex.toml`) ต้องประกาศสิทธิ์ให้ชัดเจนใน `capabilities`: `unsafe`, `ffi`, `os`, `net`, หรือ `clock` (`D-019`)",
+        bad_example: "// vex.toml: capabilities = []\nunsafe { puts(\"hi\") }",
+        good_example: "// vex.toml: capabilities = [\"unsafe\", \"ffi\"]\nunsafe { puts(\"hi\") }",
     },
     ErrorExplanation {
         code: "E0300",
@@ -372,6 +418,15 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         summary_th: "ตาม `D-003` และ `INH-001` คำสั่ง `vex test` ห้ามรายงาน `0 tests ran` เป็นผ่าน ต้องมีฟังก์ชัน `func Test<Name>(inout t testing.T)` ในไฟล์ `*_test.vex` อย่างน้อย 1 ตัว หรือปรับเงื่อนไข `-f` ให้ตรงเทสต์ที่มีจริง",
         bad_example: "vex test ./empty_dir",
         good_example: "vex test tests/vex_tests -f Test",
+    },
+    ErrorExplanation {
+        code: "E0921",
+        title_en: "Trace or tooling error",
+        title_th: "เกิดข้อผิดพลาดระหว่างสร้าง trace หรือเครื่องมือเสริม",
+        summary_en: "Structured IR tracing (`--trace`, `D-021`) or Phase 3 tooling (`fmt`/`inspect`/`graph`) encountered an invalid state or failed invariant and stopped fail-closed.",
+        summary_th: "ระบบ trace ระดับ IR (`--trace`, `D-021`) หรือเครื่องมือเสริม Phase 3 (`fmt`/`inspect`/`graph`) พบสถานะไม่ถูกต้องจึงหยุดแบบ fail-closed",
+        bad_example: "vex test --trace // with invalid trace target",
+        good_example: "vex test tests/vex_tests -f Test --trace --format=json",
     },
 ];
 
