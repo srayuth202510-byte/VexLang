@@ -1,8 +1,15 @@
 #![forbid(unsafe_code)]
-//! Parser แบบ Go-style `LL(1)`/`LL(2)` + Type-State ของ AST (`P8`)
+//! Parser แบบ Go-style `LL(1)`/`LL(2)` + Pratt expression parser พร้อม Type-State (`P8`)
 //!
 //! `vex-parser` สร้างได้เฉพาะ `Ast<Unchecked>` เท่านั้น ฟิลด์ภายในทั้งหมดเป็น private
 //! การแปลงเป็น `TypedAst` ทำได้ทางเดียวผ่าน `vex-sema::check`
+
+mod ast;
+
+pub use ast::{
+    BinaryOp, Block, ElseBranch, Expr, ExprKind, ExternBlock, ExternFn, FieldDecl, FieldInit,
+    ForStmt, FuncDecl, IfStmt, Param, Stmt, StructDecl, TopDecl, TypeExpr, TypeKind, UnaryOp,
+};
 
 use std::marker::PhantomData;
 use vex_diag::{Diagnostic, Severity, Span};
@@ -12,19 +19,44 @@ use vex_lexer::{Token, TokenKind};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unchecked;
 
+/// โครงสร้าง AST ระดับไฟล์ที่ฟิลด์ภายในเป็น private เพื่อกันการแก้ไขหลังตรวจเสร็จ (`P8`)
+///
+/// ```compile_fail
+/// use vex_diag::Span;
+/// use vex_parser::Ast;
+///
+/// let mut ast = Ast::new_unchecked("billing", Span::point("billing.vex", 1, 1, 0));
+/// ast.package = "forged".to_string();
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ast<State> {
     package: String,
+    package_span: Span,
+    decls: Vec<TopDecl>,
     span: Span,
     _state: PhantomData<State>,
 }
 
 impl<State> Ast<State> {
+    /// คืนชื่อ package ที่ไฟล์ประกาศไว้
     #[must_use]
     pub fn package(&self) -> &str {
         &self.package
     }
 
+    /// คืนตำแหน่งของชื่อ package ในซอร์สโค้ด
+    #[must_use]
+    pub fn package_span(&self) -> &Span {
+        &self.package_span
+    }
+
+    /// คืนรายการประกาศระดับบนสุดทั้งหมดในไฟล์
+    #[must_use]
+    pub fn decls(&self) -> &[TopDecl] {
+        &self.decls
+    }
+
+    /// คืนช่วง `Span` ที่ครอบทั้งไฟล์
     #[must_use]
     pub fn span(&self) -> &Span {
         &self.span
@@ -32,75 +64,1355 @@ impl<State> Ast<State> {
 }
 
 impl Ast<Unchecked> {
-    /// สร้าง `Ast<Unchecked>` สำหรับทดสอบ/โครงเริ่มต้น Phase 1
+    /// สร้าง `Ast<Unchecked>` สำหรับทดสอบ unit test ของ crate ปลายทาง
     #[must_use]
     pub fn new_unchecked(package: impl Into<String>, span: Span) -> Self {
         Self {
             package: package.into(),
+            package_span: span.clone(),
+            decls: Vec::new(),
             span,
             _state: PhantomData,
         }
     }
 }
 
-/// แปลง token stream เป็น `Ast<Unchecked>` (fail-closed เมื่อ stream ว่างหรือไม่มี `Eof`)
+/// รวมช่วง `Span` ตั้งแต่ต้นโหนด `start` จนถึงท้ายโหนด `end`
+fn merge_span(start: &Span, end: &Span) -> Span {
+    Span {
+        file: start.file.clone(),
+        line: start.line,
+        col: start.col,
+        byte_start: start.byte_start,
+        byte_end: end.byte_end,
+    }
+}
+
+/// สร้าง `Box<Diagnostic>` สำหรับข้อผิดพลาดในขั้นตอน parsing
+fn parse_error(
+    code: &'static str,
+    kind: &'static str,
+    span: Span,
+    message_en: impl Into<String>,
+    message_th: impl Into<String>,
+) -> Box<Diagnostic> {
+    Box::new(Diagnostic {
+        code,
+        kind,
+        severity: Severity::Error,
+        span: Some(span),
+        message_en: message_en.into(),
+        message_th: message_th.into(),
+        suggested_edits: Vec::new(),
+    })
+}
+
+/// แปลง token stream เป็น `Ast<Unchecked>` (fail-closed เมื่อ stream ว่าง, ไม่มี `Eof`, หรือ syntax ผิด)
 pub fn parse(file: &str, tokens: &[Token]) -> Result<Ast<Unchecked>, Box<Diagnostic>> {
     let (Some(first), Some(last)) = (tokens.first(), tokens.last()) else {
-        return Err(Box::new(Diagnostic {
-            code: "E0150",
-            kind: "parser_invalid_stream",
-            severity: Severity::Error,
-            span: Some(Span::point(file, 1, 1, 0)),
-            message_en: "token stream must end with EOF".to_string(),
-            message_th: "ลำดับ token ต้องลงท้ายด้วย EOF".to_string(),
-            suggested_edits: Vec::new(),
-        }));
+        return Err(parse_error(
+            "E0150",
+            "parser_invalid_stream",
+            Span::point(file, 1, 1, 0),
+            "token stream must end with EOF",
+            "ลำดับ token ต้องลงท้ายด้วย EOF",
+        ));
     };
 
     if last.kind != TokenKind::Eof {
-        return Err(Box::new(Diagnostic {
-            code: "E0150",
-            kind: "parser_invalid_stream",
-            severity: Severity::Error,
-            span: Some(last.span.clone()),
-            message_en: "token stream must end with EOF".to_string(),
-            message_th: "ลำดับ token ต้องลงท้ายด้วย EOF".to_string(),
-            suggested_edits: Vec::new(),
-        }));
+        return Err(parse_error(
+            "E0150",
+            "parser_invalid_stream",
+            last.span.clone(),
+            "token stream must end with EOF",
+            "ลำดับ token ต้องลงท้ายด้วย EOF",
+        ));
     }
 
-    Ok(Ast {
-        package: String::new(),
-        span: Span {
-            file: first.span.file.clone(),
-            line: first.span.line,
-            col: first.span.col,
-            byte_start: first.span.byte_start,
-            byte_end: last.span.byte_end,
-        },
-        _state: PhantomData,
-    })
+    let file_span = merge_span(&first.span, &last.span);
+    let mut parser = Parser {
+        file,
+        tokens,
+        pos: 0,
+    };
+    parser.parse_file(file_span)
+}
+
+/// สถานะภายในของ Recursive Descent + Pratt parser
+struct Parser<'a> {
+    file: &'a str,
+    tokens: &'a [Token],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    /// คืน token ปัจจุบัน (หากเกินขอบจะคืน token สุดท้ายที่เป็น `Eof`)
+    fn current(&self) -> &'a Token {
+        self.tokens
+            .get(self.pos)
+            .or_else(|| self.tokens.last())
+            .unwrap_or_else(|| unreachable_eof(self.tokens))
+    }
+
+    /// คืน token ถัดไป 1 ตัวสำหรับตัดสินใจแบบ `LL(2)`
+    fn peek_second(&self) -> Option<&'a Token> {
+        self.tokens.get(self.pos + 1)
+    }
+
+    /// เลื่อนไป token ถัดไปแล้วคืนตัวที่เพิ่งอ่านผ่าน
+    fn bump(&mut self) -> &'a Token {
+        let tok = self.current();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    /// ตรวจว่า token ปัจจุบันตรงกับ `kind` หรือไม่ (โดยไม่เลื่อนตำแหน่ง)
+    fn check(&self, kind: &TokenKind) -> bool {
+        &self.current().kind == kind
+    }
+
+    /// ข้าม `Semi` ที่ซ้ำกัน (เช่น บรรทัดว่างหรือ `;` เกิน)
+    fn skip_semis(&mut self) {
+        while self.check(&TokenKind::Semi) {
+            let _ = self.bump();
+        }
+    }
+
+    /// บังคับอ่านตัวคั่นจบคำสั่ง (`;` จาก ASI/เขียนเอง หรือก่อน `}` / `Eof`)
+    fn expect_term(&mut self) -> Result<(), Box<Diagnostic>> {
+        if self.check(&TokenKind::Semi) {
+            self.skip_semis();
+            return Ok(());
+        }
+        if self.check(&TokenKind::RBrace) || self.check(&TokenKind::Eof) {
+            return Ok(());
+        }
+        let span = self.current().span.clone();
+        Err(parse_error(
+            "E0151",
+            "syntax_error",
+            span,
+            "expected newline or `;` after statement",
+            "คาดว่าจะพบการขึ้นบรรทัดใหม่หรือ `;` หลังคำสั่ง",
+        ))
+    }
+
+    /// บังคับให้ token ปัจจุบันเป็น `expected` มิฉะนั้นคืน `E0151`
+    fn expect(&mut self, expected: &TokenKind, label: &str) -> Result<&'a Token, Box<Diagnostic>> {
+        if self.check(expected) {
+            Ok(self.bump())
+        } else {
+            let span = self.current().span.clone();
+            Err(parse_error(
+                "E0151",
+                "syntax_error",
+                span,
+                format!("expected {label}"),
+                format!("คาดว่าจะพบ {label}"),
+            ))
+        }
+    }
+
+    /// บังคับอ่าน `TokenKind::Ident` แล้วคืน `(ชื่อ, span)`
+    fn expect_ident(&mut self, label: &str) -> Result<(String, Span), Box<Diagnostic>> {
+        let tok = self.current();
+        if let TokenKind::Ident(name) = &tok.kind {
+            let out = (name.clone(), tok.span.clone());
+            let _ = self.bump();
+            Ok(out)
+        } else {
+            let span = tok.span.clone();
+            Err(parse_error(
+                "E0151",
+                "syntax_error",
+                span,
+                format!("expected {label}"),
+                format!("คาดว่าจะพบ {label}"),
+            ))
+        }
+    }
+
+    /// อ่านโครงสร้างทั้งไฟล์: `package <IDENT>` ตามด้วย `TopDecl*` จนถึง `EOF`
+    fn parse_file(&mut self, file_span: Span) -> Result<Ast<Unchecked>, Box<Diagnostic>> {
+        self.skip_semis();
+
+        if !self.check(&TokenKind::KwPackage) {
+            let span = self.current().span.clone();
+            return Err(parse_error(
+                "E0151",
+                "missing_package_decl",
+                span,
+                "source file must start with `package <name>`",
+                "ไฟล์ซอร์สโค้ดต้องเริ่มต้นด้วย `package <ชื่อ>`",
+            ));
+        }
+        let _ = self.bump(); // 'package'
+        let (package, package_span) = self.expect_ident("package name")?;
+        self.expect_term()?;
+
+        let mut decls = Vec::new();
+        while !self.check(&TokenKind::Eof) {
+            self.skip_semis();
+            if self.check(&TokenKind::Eof) {
+                break;
+            }
+            decls.push(self.parse_top_decl()?);
+        }
+
+        let _ = self.file;
+        Ok(Ast {
+            package,
+            package_span,
+            decls,
+            span: file_span,
+            _state: PhantomData,
+        })
+    }
+
+    /// อ่านประกาศระดับบนสุด: `pub? func`, `pub? type ... struct`, หรือ `extern "..." { ... }`
+    fn parse_top_decl(&mut self) -> Result<TopDecl, Box<Diagnostic>> {
+        let pub_span = if self.check(&TokenKind::KwPub) {
+            Some(self.bump().span.clone())
+        } else {
+            None
+        };
+
+        match &self.current().kind {
+            TokenKind::KwFunc => Ok(TopDecl::Func(self.parse_func_decl(pub_span)?)),
+            TokenKind::KwType => Ok(TopDecl::Struct(self.parse_struct_decl(pub_span)?)),
+            TokenKind::KwExtern => {
+                if let Some(span) = pub_span {
+                    return Err(parse_error(
+                        "E0151",
+                        "syntax_error",
+                        span,
+                        "`pub` is not allowed before `extern` block",
+                        "ไม่อนุญาตให้ใส่ `pub` หน้าบล็อก `extern`",
+                    ));
+                }
+                Ok(TopDecl::Extern(self.parse_extern_block()?))
+            }
+            _ => {
+                let span = self.current().span.clone();
+                Err(parse_error(
+                    "E0151",
+                    "syntax_error",
+                    span,
+                    "expected `func`, `type`, or `extern` declaration",
+                    "คาดว่าจะพบการประกาศ `func`, `type` หรือ `extern`",
+                ))
+            }
+        }
+    }
+
+    /// อ่านการประกาศฟังก์ชัน: `func name(params) [RetType] { ... }`
+    fn parse_func_decl(&mut self, pub_span: Option<Span>) -> Result<FuncDecl, Box<Diagnostic>> {
+        let kw_tok = self.expect(&TokenKind::KwFunc, "`func`")?;
+        let start_span = pub_span.as_ref().unwrap_or(&kw_tok.span).clone();
+        let (name, name_span) = self.expect_ident("function name")?;
+        let (params, _) = self.parse_param_list(false)?;
+        let return_type = if self.check(&TokenKind::LBrace) {
+            None
+        } else {
+            Some(self.parse_type_expr()?)
+        };
+        let body = self.parse_block()?;
+        self.expect_term()?;
+        let span = merge_span(&start_span, &body.span);
+        Ok(FuncDecl {
+            is_pub: pub_span.is_some(),
+            name,
+            name_span,
+            params,
+            return_type,
+            body,
+            span,
+        })
+    }
+
+    /// อ่านรายการพารามิเตอร์ `(p1 T1, p2 T2[, ...])` (เปิด `allow_variadic` เฉพาะใน `extern`)
+    fn parse_param_list(
+        &mut self,
+        allow_variadic: bool,
+    ) -> Result<(Vec<Param>, bool), Box<Diagnostic>> {
+        let _ = self.expect(&TokenKind::LParen, "`(`")?;
+        let mut params = Vec::new();
+        let mut is_variadic = false;
+
+        while !self.check(&TokenKind::RParen) {
+            if allow_variadic && self.check(&TokenKind::Ellipsis) {
+                let _ = self.bump();
+                is_variadic = true;
+                // ยอมรับ comma ท้ายสุดได้ แต่ไม่อนุญาตพารามิเตอร์เพิ่มหลัง `...`
+                if self.check(&TokenKind::Comma) {
+                    let _ = self.bump();
+                }
+                break;
+            }
+            let (name, name_span) = self.expect_ident("parameter name")?;
+            let ty = self.parse_type_expr()?;
+            let span = merge_span(&name_span, &ty.span);
+            params.push(Param { name, ty, span });
+
+            if self.check(&TokenKind::Comma) {
+                let _ = self.bump();
+            } else {
+                break;
+            }
+        }
+
+        let _ = self.expect(&TokenKind::RParen, "`)`")?;
+        Ok((params, is_variadic))
+    }
+
+    /// อ่านการประกาศ `type Name struct { ... }`
+    fn parse_struct_decl(&mut self, pub_span: Option<Span>) -> Result<StructDecl, Box<Diagnostic>> {
+        let kw_tok = self.expect(&TokenKind::KwType, "`type`")?;
+        let start_span = pub_span.as_ref().unwrap_or(&kw_tok.span).clone();
+        let (name, name_span) = self.expect_ident("struct name")?;
+        let _ = self.expect(&TokenKind::KwStruct, "`struct`")?;
+        let _ = self.expect(&TokenKind::LBrace, "`{`")?;
+
+        let mut fields = Vec::new();
+        while !self.check(&TokenKind::RBrace) {
+            self.skip_semis();
+            if self.check(&TokenKind::RBrace) {
+                break;
+            }
+            let field_pub = if self.check(&TokenKind::KwPub) {
+                Some(self.bump().span.clone())
+            } else {
+                None
+            };
+            let (fname, fspan) = self.expect_ident("struct field name")?;
+            let fty = self.parse_type_expr()?;
+            self.expect_term()?;
+            let f_start = field_pub.as_ref().unwrap_or(&fspan);
+            let span = merge_span(f_start, &fty.span);
+            fields.push(FieldDecl {
+                is_pub: field_pub.is_some(),
+                name: fname,
+                ty: fty,
+                span,
+            });
+        }
+
+        let end_tok = self.expect(&TokenKind::RBrace, "`}`")?;
+        self.expect_term()?;
+        let span = merge_span(&start_span, &end_tok.span);
+        Ok(StructDecl {
+            is_pub: pub_span.is_some(),
+            name,
+            name_span,
+            fields,
+            span,
+        })
+    }
+
+    /// อ่านบล็อก `extern "C" { func ... }`
+    fn parse_extern_block(&mut self) -> Result<ExternBlock, Box<Diagnostic>> {
+        let start_tok = self.expect(&TokenKind::KwExtern, "`extern`")?;
+        let abi_tok = self.current();
+        let (abi, abi_span) = if let TokenKind::StrLit(s) = &abi_tok.kind {
+            let out = (s.clone(), abi_tok.span.clone());
+            let _ = self.bump();
+            out
+        } else {
+            return Err(parse_error(
+                "E0151",
+                "syntax_error",
+                abi_tok.span.clone(),
+                "expected ABI string literal after `extern` (e.g. `\"C\"`)",
+                "คาดว่าจะพบสตริงระบุ ABI หลัง `extern` (เช่น `\"C\"`)",
+            ));
+        };
+
+        let _ = self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut fns = Vec::new();
+        while !self.check(&TokenKind::RBrace) {
+            self.skip_semis();
+            if self.check(&TokenKind::RBrace) {
+                break;
+            }
+            let fn_start = self.expect(&TokenKind::KwFunc, "`func`")?;
+            let (name, name_span) = self.expect_ident("extern function name")?;
+            let (params, is_variadic) = self.parse_param_list(true)?;
+            let return_type = if self.check(&TokenKind::Semi)
+                || self.check(&TokenKind::RBrace)
+                || self.check(&TokenKind::Eof)
+            {
+                None
+            } else {
+                Some(self.parse_type_expr()?)
+            };
+            let end_span = return_type
+                .as_ref()
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| name_span.clone());
+            self.expect_term()?;
+            fns.push(ExternFn {
+                name,
+                name_span,
+                params,
+                is_variadic,
+                return_type,
+                span: merge_span(&fn_start.span, &end_span),
+            });
+        }
+
+        let end_tok = self.expect(&TokenKind::RBrace, "`}`")?;
+        self.expect_term()?;
+        Ok(ExternBlock {
+            abi,
+            abi_span,
+            fns,
+            span: merge_span(&start_tok.span, &end_tok.span),
+        })
+    }
+
+    /// อ่านชนิดข้อมูล: `*const T`, `*mut T`, หรือชื่อชนิด
+    fn parse_type_expr(&mut self) -> Result<TypeExpr, Box<Diagnostic>> {
+        if self.check(&TokenKind::Star) {
+            let star_tok = self.bump();
+            let qual_tok = self.current();
+            let is_const = match &qual_tok.kind {
+                TokenKind::Ident(s) if s == "const" => true,
+                TokenKind::Ident(s) if s == "mut" => false,
+                _ => {
+                    return Err(parse_error(
+                        "E0151",
+                        "syntax_error",
+                        qual_tok.span.clone(),
+                        "expected `const` or `mut` after `*` in pointer type",
+                        "คาดว่าจะพบ `const` หรือ `mut` หลัง `*` ในชนิดตัวชี้",
+                    ));
+                }
+            };
+            let _ = self.bump();
+            let inner = self.parse_type_expr()?;
+            let span = merge_span(&star_tok.span, &inner.span);
+            let kind = if is_const {
+                TypeKind::ConstPtr(Box::new(inner))
+            } else {
+                TypeKind::MutPtr(Box::new(inner))
+            };
+            return Ok(TypeExpr { kind, span });
+        }
+
+        let (name, span) = self.expect_ident("type name")?;
+        Ok(TypeExpr {
+            kind: TypeKind::Named(name),
+            span,
+        })
+    }
+
+    /// อ่านบล็อกคำสั่ง `{ stmt* }`
+    fn parse_block(&mut self) -> Result<Block, Box<Diagnostic>> {
+        let open = self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut stmts = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            self.skip_semis();
+            if self.check(&TokenKind::RBrace) || self.check(&TokenKind::Eof) {
+                break;
+            }
+            stmts.push(self.parse_stmt()?);
+        }
+        let close = self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(Block {
+            stmts,
+            span: merge_span(&open.span, &close.span),
+        })
+    }
+
+    /// อ่านคำสั่งหนึ่งคำสั่งโดยใช้ `LL(1)`/`LL(2)` แยก `:=` / `=` / `ExprStmt`
+    fn parse_stmt(&mut self) -> Result<Stmt, Box<Diagnostic>> {
+        match &self.current().kind {
+            TokenKind::KwVar => {
+                let stmt = self.parse_var_decl(true)?;
+                self.expect_term()?;
+                Ok(stmt)
+            }
+            TokenKind::KwIf => self.parse_if_stmt(true),
+            TokenKind::KwFor => self.parse_for_stmt(),
+            TokenKind::KwReturn => {
+                let kw = self.bump();
+                let value = if self.check(&TokenKind::Semi)
+                    || self.check(&TokenKind::RBrace)
+                    || self.check(&TokenKind::Eof)
+                {
+                    None
+                } else {
+                    Some(self.parse_expr(true)?)
+                };
+                let span = value
+                    .as_ref()
+                    .map(|v| merge_span(&kw.span, &v.span))
+                    .unwrap_or_else(|| kw.span.clone());
+                self.expect_term()?;
+                Ok(Stmt::Return { value, span })
+            }
+            TokenKind::KwBreak => {
+                let kw = self.bump();
+                self.expect_term()?;
+                Ok(Stmt::Break {
+                    span: kw.span.clone(),
+                })
+            }
+            TokenKind::KwContinue => {
+                let kw = self.bump();
+                self.expect_term()?;
+                Ok(Stmt::Continue {
+                    span: kw.span.clone(),
+                })
+            }
+            TokenKind::KwUnsafe => {
+                let kw = self.bump();
+                let body = self.parse_block()?;
+                self.expect_term()?;
+                let span = merge_span(&kw.span, &body.span);
+                Ok(Stmt::Unsafe { body, span })
+            }
+            TokenKind::Ident(_)
+                if self
+                    .peek_second()
+                    .is_some_and(|t| t.kind == TokenKind::ColonEq) =>
+            {
+                let stmt = self.parse_short_var_decl(true)?;
+                self.expect_term()?;
+                Ok(stmt)
+            }
+            _ => {
+                let expr = self.parse_expr(true)?;
+                if self.check(&TokenKind::Eq) {
+                    let _ = self.bump();
+                    let value = self.parse_expr(true)?;
+                    let stmt = Self::build_assign(expr, value)?;
+                    self.expect_term()?;
+                    Ok(stmt)
+                } else {
+                    let span = expr.span.clone();
+                    self.expect_term()?;
+                    Ok(Stmt::Expr { expr, span })
+                }
+            }
+        }
+    }
+
+    /// อ่าน `x := expr` (`allow_struct_lit` เป็น `false` เมื่ออยู่ใน header ของ `for`)
+    fn parse_short_var_decl(&mut self, allow_struct_lit: bool) -> Result<Stmt, Box<Diagnostic>> {
+        let (name, name_span) = self.expect_ident("variable name")?;
+        let _ = self.expect(&TokenKind::ColonEq, "`:=`")?;
+        let value = self.parse_expr(allow_struct_lit)?;
+        let span = merge_span(&name_span, &value.span);
+        Ok(Stmt::ShortVarDecl { name, value, span })
+    }
+
+    /// อ่าน `var x [Type] [= expr]`
+    fn parse_var_decl(&mut self, allow_struct_lit: bool) -> Result<Stmt, Box<Diagnostic>> {
+        let kw = self.expect(&TokenKind::KwVar, "`var`")?;
+        let (name, name_span) = self.expect_ident("variable name")?;
+
+        let (ty, value) = if self.check(&TokenKind::Eq) {
+            let _ = self.bump();
+            (None, Some(self.parse_expr(allow_struct_lit)?))
+        } else if matches!(self.current().kind, TokenKind::Star | TokenKind::Ident(_)) {
+            let ty = self.parse_type_expr()?;
+            let value = if self.check(&TokenKind::Eq) {
+                let _ = self.bump();
+                Some(self.parse_expr(allow_struct_lit)?)
+            } else {
+                None
+            };
+            (Some(ty), value)
+        } else {
+            return Err(parse_error(
+                "E0151",
+                "syntax_error",
+                self.current().span.clone(),
+                "expected type or `=` in `var` declaration",
+                "คาดว่าจะพบชนิดข้อมูลหรือ `=` ในการประกาศ `var`",
+            ));
+        };
+
+        let end_span = value
+            .as_ref()
+            .map(|v| &v.span)
+            .or_else(|| ty.as_ref().map(|t| &t.span))
+            .unwrap_or(&name_span);
+        let span = merge_span(&kw.span, end_span);
+        Ok(Stmt::VarDecl {
+            name,
+            ty,
+            value,
+            span,
+        })
+    }
+
+    /// ตรวจว่าฝั่งซ้ายของ `=` เป็น `PlaceExpr` ที่แก้ไขได้จริง (`x`, `a.b`, `*p`)
+    fn build_assign(target: Expr, value: Expr) -> Result<Stmt, Box<Diagnostic>> {
+        let is_place = matches!(
+            target.kind,
+            ExprKind::Ident(_)
+                | ExprKind::Field { .. }
+                | ExprKind::Unary {
+                    op: UnaryOp::Deref,
+                    ..
+                }
+        );
+        if !is_place {
+            return Err(parse_error(
+                "E0151",
+                "invalid_assign_target",
+                target.span.clone(),
+                "invalid assignment target on left side of `=`",
+                "เป้าหมายทางซ้ายของเครื่องหมาย `=` ไม่สามารถกำหนดค่าได้",
+            ));
+        }
+        let span = merge_span(&target.span, &value.span);
+        Ok(Stmt::Assign {
+            target,
+            value,
+            span,
+        })
+    }
+
+    /// อ่านคำสั่ง `if cond { ... } [else if ... | else { ... }]` (ปิด `StructLit` เปลือยในเงื่อนไข)
+    fn parse_if_stmt(&mut self, require_term: bool) -> Result<Stmt, Box<Diagnostic>> {
+        let if_node = self.parse_if_node()?;
+        if require_term {
+            self.expect_term()?;
+        }
+        Ok(Stmt::If(if_node))
+    }
+
+    fn parse_if_node(&mut self) -> Result<IfStmt, Box<Diagnostic>> {
+        let kw = self.expect(&TokenKind::KwIf, "`if`")?;
+        let cond = self.parse_expr(false)?;
+        let then_block = self.parse_block()?;
+        let (else_branch, end_span) = if self.check(&TokenKind::KwElse) {
+            let _ = self.bump();
+            if self.check(&TokenKind::KwIf) {
+                let nested = self.parse_if_node()?;
+                let end = nested.span.clone();
+                (Some(ElseBranch::If(Box::new(nested))), end)
+            } else {
+                let else_block = self.parse_block()?;
+                let end = else_block.span.clone();
+                (Some(ElseBranch::Block(else_block)), end)
+            }
+        } else {
+            (None, then_block.span.clone())
+        };
+        Ok(IfStmt {
+            cond,
+            then_block,
+            else_branch,
+            span: merge_span(&kw.span, &end_span),
+        })
+    }
+
+    /// อ่าน `for` ทั้ง 3 รูปแบบแบบผ่านครั้งเดียว (`for {}`, `for cond {}`, `for init; cond; post {}`)
+    fn parse_for_stmt(&mut self) -> Result<Stmt, Box<Diagnostic>> {
+        let kw = self.expect(&TokenKind::KwFor, "`for`")?;
+
+        // รูปแบบที่ 1: `for { ... }`
+        if self.check(&TokenKind::LBrace) {
+            let body = self.parse_block()?;
+            self.expect_term()?;
+            let span = merge_span(&kw.span, &body.span);
+            return Ok(Stmt::For(ForStmt::Infinite { body, span }));
+        }
+
+        // รูปแบบที่ 3a: `for ; cond; post { ... }`
+        let init = if self.check(&TokenKind::Semi) {
+            None
+        } else if self.check(&TokenKind::KwVar) {
+            Some(self.parse_var_decl(false)?)
+        } else if matches!(self.current().kind, TokenKind::Ident(_))
+            && self
+                .peek_second()
+                .is_some_and(|t| t.kind == TokenKind::ColonEq)
+        {
+            Some(self.parse_short_var_decl(false)?)
+        } else {
+            let expr = self.parse_expr(false)?;
+            if self.check(&TokenKind::Eq) {
+                let _ = self.bump();
+                let value = self.parse_expr(false)?;
+                Some(Self::build_assign(expr, value)?)
+            } else if self.check(&TokenKind::Semi) {
+                let span = expr.span.clone();
+                Some(Stmt::Expr { expr, span })
+            } else {
+                // รูปแบบที่ 2: `for cond { ... }`
+                let body = self.parse_block()?;
+                self.expect_term()?;
+                let span = merge_span(&kw.span, &body.span);
+                return Ok(Stmt::For(ForStmt::While {
+                    cond: expr,
+                    body,
+                    span,
+                }));
+            }
+        };
+
+        // รูปแบบที่ 3b: `for init; cond?; post? { ... }`
+        let _ = self.expect(&TokenKind::Semi, "`;` in `for` header")?;
+        let cond = if self.check(&TokenKind::Semi) {
+            None
+        } else {
+            Some(self.parse_expr(false)?)
+        };
+        let _ = self.expect(&TokenKind::Semi, "`;` in `for` header")?;
+        let post = if self.check(&TokenKind::LBrace) {
+            None
+        } else {
+            let expr = self.parse_expr(false)?;
+            if self.check(&TokenKind::Eq) {
+                let _ = self.bump();
+                let value = self.parse_expr(false)?;
+                Some(Box::new(Self::build_assign(expr, value)?))
+            } else {
+                let span = expr.span.clone();
+                Some(Box::new(Stmt::Expr { expr, span }))
+            }
+        };
+        let body = self.parse_block()?;
+        self.expect_term()?;
+        let span = merge_span(&kw.span, &body.span);
+        Ok(Stmt::For(ForStmt::Classic {
+            init: init.map(Box::new),
+            cond,
+            post,
+            body,
+            span,
+        }))
+    }
+
+    /// จุดเข้าหลักของ Pratt Expression Parser
+    fn parse_expr(&mut self, allow_struct_lit: bool) -> Result<Expr, Box<Diagnostic>> {
+        self.parse_expr_bp(0, allow_struct_lit)
+    }
+
+    /// คำนวณ binding power `(l_bp, r_bp)` ของ binary operator ตามตาราง §3.3
+    fn infix_op(kind: &TokenKind) -> Option<(BinaryOp, u8, u8)> {
+        match kind {
+            TokenKind::PipePipe => Some((BinaryOp::Or, 1, 2)),
+            TokenKind::AmpAmp => Some((BinaryOp::And, 3, 4)),
+            TokenKind::EqEq => Some((BinaryOp::Eq, 5, 6)),
+            TokenKind::BangEq => Some((BinaryOp::Ne, 5, 6)),
+            TokenKind::Lt => Some((BinaryOp::Lt, 5, 6)),
+            TokenKind::LtEq => Some((BinaryOp::Le, 5, 6)),
+            TokenKind::Gt => Some((BinaryOp::Gt, 5, 6)),
+            TokenKind::GtEq => Some((BinaryOp::Ge, 5, 6)),
+            TokenKind::Plus => Some((BinaryOp::Add, 7, 8)),
+            TokenKind::Minus => Some((BinaryOp::Sub, 7, 8)),
+            TokenKind::PlusPercent => Some((BinaryOp::AddWrap, 7, 8)),
+            TokenKind::MinusPercent => Some((BinaryOp::SubWrap, 7, 8)),
+            TokenKind::Pipe => Some((BinaryOp::BitOr, 7, 8)),
+            TokenKind::Caret => Some((BinaryOp::BitXor, 7, 8)),
+            TokenKind::Star => Some((BinaryOp::Mul, 9, 10)),
+            TokenKind::Slash => Some((BinaryOp::Div, 9, 10)),
+            TokenKind::Percent => Some((BinaryOp::Rem, 9, 10)),
+            TokenKind::StarPercent => Some((BinaryOp::MulWrap, 9, 10)),
+            TokenKind::Shl => Some((BinaryOp::Shl, 9, 10)),
+            TokenKind::Shr => Some((BinaryOp::Shr, 9, 10)),
+            TokenKind::Amp => Some((BinaryOp::BitAnd, 9, 10)),
+            _ => None,
+        }
+    }
+
+    /// แปลงนิพจน์แบบ Pratt binding-power
+    fn parse_expr_bp(
+        &mut self,
+        min_bp: u8,
+        allow_struct_lit: bool,
+    ) -> Result<Expr, Box<Diagnostic>> {
+        let mut lhs = self.parse_prefix_expr(allow_struct_lit)?;
+
+        while let Some((op, l_bp, r_bp)) = Self::infix_op(&self.current().kind) {
+            if l_bp < min_bp {
+                break;
+            }
+            let _ = self.bump();
+            let rhs = self.parse_expr_bp(r_bp, allow_struct_lit)?;
+            let span = merge_span(&lhs.span, &rhs.span);
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            };
+
+            // บังคับ comparison ให้เป็น non-associative (ห้ามเขียน `a < b < c` โดยไม่ใส่วงเล็บ)
+            if op.is_comparison()
+                && Self::infix_op(&self.current().kind)
+                    .is_some_and(|(next, _, _)| next.is_comparison())
+            {
+                return Err(parse_error(
+                    "E0151",
+                    "chained_comparison",
+                    self.current().span.clone(),
+                    "comparison operators cannot be chained without parentheses",
+                    "ไม่อนุญาตให้ต่อตัวดำเนินการเปรียบเทียบติดกันโดยไม่ใส่วงเล็บ",
+                ));
+            }
+        }
+
+        Ok(lhs)
+    }
+
+    /// อ่าน prefix unary หรือ primary + postfix
+    fn parse_prefix_expr(&mut self, allow_struct_lit: bool) -> Result<Expr, Box<Diagnostic>> {
+        let unary_op = match self.current().kind {
+            TokenKind::Minus => Some(UnaryOp::Neg),
+            TokenKind::Bang => Some(UnaryOp::Not),
+            TokenKind::Star => Some(UnaryOp::Deref),
+            TokenKind::Amp => Some(UnaryOp::AddrOf),
+            _ => None,
+        };
+        if let Some(op) = unary_op {
+            let op_tok = self.bump();
+            // prefix มี precedence ระดับ 11 (สูงกว่า * / และต่ำกว่า postfix)
+            let operand = self.parse_expr_bp(11, allow_struct_lit)?;
+            let span = merge_span(&op_tok.span, &operand.span);
+            return Ok(Expr {
+                kind: ExprKind::Unary {
+                    op,
+                    operand: Box::new(operand),
+                },
+                span,
+            });
+        }
+
+        let mut expr = self.parse_primary_expr(allow_struct_lit)?;
+        expr = self.parse_postfix_chain(expr)?;
+        Ok(expr)
+    }
+
+    /// อ่าน primary expression (literals, identifier, `dbg(...)`, `unsafe { ... }`, `(expr)`)
+    fn parse_primary_expr(&mut self, allow_struct_lit: bool) -> Result<Expr, Box<Diagnostic>> {
+        let tok = self.current();
+        match &tok.kind {
+            TokenKind::IntLit(v) => {
+                let expr = Expr {
+                    kind: ExprKind::IntLit(*v),
+                    span: tok.span.clone(),
+                };
+                let _ = self.bump();
+                Ok(expr)
+            }
+            TokenKind::UnitLit { value, unit } => {
+                let expr = Expr {
+                    kind: ExprKind::UnitLit {
+                        value: *value,
+                        unit: *unit,
+                    },
+                    span: tok.span.clone(),
+                };
+                let _ = self.bump();
+                Ok(expr)
+            }
+            TokenKind::FloatLit(s) => {
+                let expr = Expr {
+                    kind: ExprKind::FloatLit(s.clone()),
+                    span: tok.span.clone(),
+                };
+                let _ = self.bump();
+                Ok(expr)
+            }
+            TokenKind::StrLit(s) => {
+                let expr = Expr {
+                    kind: ExprKind::StrLit(s.clone()),
+                    span: tok.span.clone(),
+                };
+                let _ = self.bump();
+                Ok(expr)
+            }
+            TokenKind::KwTrue => {
+                let expr = Expr {
+                    kind: ExprKind::BoolLit(true),
+                    span: tok.span.clone(),
+                };
+                let _ = self.bump();
+                Ok(expr)
+            }
+            TokenKind::KwFalse => {
+                let expr = Expr {
+                    kind: ExprKind::BoolLit(false),
+                    span: tok.span.clone(),
+                };
+                let _ = self.bump();
+                Ok(expr)
+            }
+            TokenKind::Ident(name) => {
+                let name = name.clone();
+                let start_span = tok.span.clone();
+                let _ = self.bump();
+                if allow_struct_lit && self.check(&TokenKind::LBrace) {
+                    return self.parse_struct_lit(name, start_span);
+                }
+                Ok(Expr {
+                    kind: ExprKind::Ident(name),
+                    span: start_span,
+                })
+            }
+            TokenKind::KwDbg => self.parse_dbg_expr(),
+            TokenKind::KwUnsafe => {
+                let kw = self.bump();
+                let body = self.parse_block()?;
+                let span = merge_span(&kw.span, &body.span);
+                Ok(Expr {
+                    kind: ExprKind::UnsafeBlock(body),
+                    span,
+                })
+            }
+            TokenKind::LParen => {
+                let _ = self.bump();
+                // ภายในวงเล็บเปิดให้ใช้ StructLit ได้เสมอ แม้จะอยู่กลาง header ของ `if`/`for`
+                let inner = self.parse_expr(true)?;
+                let _ = self.expect(&TokenKind::RParen, "`)`")?;
+                Ok(inner)
+            }
+            _ => Err(parse_error(
+                "E0151",
+                "syntax_error",
+                tok.span.clone(),
+                "expected expression",
+                "คาดว่าจะพบนิพจน์ (expression)",
+            )),
+        }
+    }
+
+    /// อ่าน built-in `dbg(expr)` โดยบังคับให้มีอาร์กิวเมนต์ 1 ตัวพอดี
+    fn parse_dbg_expr(&mut self) -> Result<Expr, Box<Diagnostic>> {
+        let kw = self.expect(&TokenKind::KwDbg, "`dbg`")?;
+        let _ = self.expect(&TokenKind::LParen, "`(` after `dbg`")?;
+        if self.check(&TokenKind::RParen) {
+            return Err(parse_error(
+                "E0151",
+                "invalid_dbg_arity",
+                self.current().span.clone(),
+                "`dbg` requires exactly 1 argument",
+                "`dbg` ต้องรับอาร์กิวเมนต์ 1 ตัวพอดี",
+            ));
+        }
+        let inner = self.parse_expr(true)?;
+        if self.check(&TokenKind::Comma) {
+            return Err(parse_error(
+                "E0151",
+                "invalid_dbg_arity",
+                self.current().span.clone(),
+                "`dbg` accepts only 1 argument",
+                "`dbg` รับอาร์กิวเมนต์ได้เพียง 1 ตัวเท่านั้น",
+            ));
+        }
+        let close = self.expect(&TokenKind::RParen, "`)`")?;
+        Ok(Expr {
+            kind: ExprKind::Dbg {
+                expr: Box::new(inner),
+            },
+            span: merge_span(&kw.span, &close.span),
+        })
+    }
+
+    /// อ่าน struct literal: `Type { field: expr, ... }`
+    fn parse_struct_lit(
+        &mut self,
+        name: String,
+        start_span: Span,
+    ) -> Result<Expr, Box<Diagnostic>> {
+        let _ = self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut fields = Vec::new();
+        while !self.check(&TokenKind::RBrace) {
+            self.skip_semis();
+            if self.check(&TokenKind::RBrace) {
+                break;
+            }
+            let (fname, fspan) = self.expect_ident("field name in struct literal")?;
+            let _ = self.expect(&TokenKind::Colon, "`:`")?;
+            let fval = self.parse_expr(true)?;
+            let span = merge_span(&fspan, &fval.span);
+            fields.push(FieldInit {
+                name: fname,
+                value: fval,
+                span,
+            });
+            if self.check(&TokenKind::Comma) {
+                let _ = self.bump();
+            } else {
+                break;
+            }
+        }
+        let close = self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(Expr {
+            kind: ExprKind::StructLit { name, fields },
+            span: merge_span(&start_span, &close.span),
+        })
+    }
+
+    /// อ่าน postfix ต่อเนื่อง: `.field` และ `(args...)`
+    fn parse_postfix_chain(&mut self, mut expr: Expr) -> Result<Expr, Box<Diagnostic>> {
+        loop {
+            match self.current().kind {
+                TokenKind::Dot => {
+                    let _ = self.bump();
+                    let (name, name_span) = self.expect_ident("field name after `.`")?;
+                    let span = merge_span(&expr.span, &name_span);
+                    expr = Expr {
+                        kind: ExprKind::Field {
+                            base: Box::new(expr),
+                            name,
+                        },
+                        span,
+                    };
+                }
+                TokenKind::LParen => {
+                    let _ = self.bump();
+                    let mut args = Vec::new();
+                    while !self.check(&TokenKind::RParen) {
+                        args.push(self.parse_expr(true)?);
+                        if self.check(&TokenKind::Comma) {
+                            let _ = self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    let close = self.expect(&TokenKind::RParen, "`)`")?;
+                    let span = merge_span(&expr.span, &close.span);
+                    expr = Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(expr),
+                            args,
+                        },
+                        span,
+                    };
+                }
+                _ => break,
+            }
+        }
+        Ok(expr)
+    }
+}
+
+/// กันการเข้าถึง token ที่ไม่มีอยู่จริง (ผ่านการตรวจใน `parse()` แล้วว่า `tokens` ไม่ว่างและจบด้วย `Eof`)
+#[cold]
+fn unreachable_eof(tokens: &[Token]) -> &Token {
+    match tokens.last() {
+        Some(tok) => tok,
+        None => panic!("vex-parser invariant violated: empty token slice"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vex_lexer::tokenize;
 
-    #[test]
-    fn empty_token_slice_fails_closed() {
-        let err = parse("main.vex", &[]).unwrap_err();
-        assert_eq!(err.code, "E0150");
-        assert_eq!(err.span, Some(Span::point("main.vex", 1, 1, 0)));
+    fn parse_src(src: &str) -> Result<Ast<Unchecked>, Box<Diagnostic>> {
+        let tokens = tokenize("test.vex", src)?;
+        parse("test.vex", &tokens)
     }
 
     #[test]
-    fn eof_only_stream_preserves_real_span() {
-        let tokens = vec![Token {
-            kind: TokenKind::Eof,
-            span: Span::point("main.vex", 2, 1, 4),
+    fn empty_and_non_eof_token_slice_fail_closed() {
+        let err = parse("main.vex", &[]).unwrap_err();
+        assert_eq!(err.code, "E0150");
+        assert_eq!(err.span, Some(Span::point("main.vex", 1, 1, 0)));
+
+        let bad = vec![Token {
+            kind: TokenKind::KwPackage,
+            span: Span::point("main.vex", 1, 1, 0),
         }];
-        let ast = parse("main.vex", &tokens).unwrap();
-        assert_eq!(ast.package(), "");
-        assert_eq!(ast.span(), &Span::point("main.vex", 2, 1, 4));
+        assert_eq!(parse("main.vex", &bad).unwrap_err().code, "E0150");
+    }
+
+    #[test]
+    fn missing_package_decl_fails_closed() {
+        assert_eq!(parse_src("").unwrap_err().code, "E0151");
+        assert_eq!(parse_src("func main() {}").unwrap_err().code, "E0151");
+    }
+
+    #[test]
+    fn minimal_package_decl_parses_cleanly() {
+        let ast = parse_src("package billing\n").unwrap();
+        assert_eq!(ast.package(), "billing");
+        assert!(ast.decls().is_empty());
+        assert_eq!(
+            ast.package_span(),
+            &Span {
+                file: "test.vex".to_string(),
+                line: 1,
+                col: 9,
+                byte_start: 8,
+                byte_end: 15,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_struct_with_thai_fields_and_pointer_types() {
+        let src = r#"package demo
+pub type ผู้ใช้ struct {
+    pub ชื่อ str
+    คะแนน u64
+    raw *const u8
+    mut_ptr *mut i32
+}
+"#;
+        let ast = parse_src(src).unwrap();
+        let TopDecl::Struct(st) = &ast.decls()[0] else {
+            panic!("expected struct decl");
+        };
+        assert!(st.is_pub);
+        assert_eq!(st.name, "ผู้ใช้");
+        assert_eq!(st.fields.len(), 4);
+        assert!(st.fields[0].is_pub);
+        let TypeKind::ConstPtr(inner) = &st.fields[2].ty.kind else {
+            panic!("expected *const pointer");
+        };
+        assert_eq!(inner.kind, TypeKind::Named("u8".to_string()));
+        let TypeKind::MutPtr(inner_mut) = &st.fields[3].ty.kind else {
+            panic!("expected *mut pointer");
+        };
+        assert_eq!(inner_mut.kind, TypeKind::Named("i32".to_string()));
+    }
+
+    #[test]
+    fn parses_extern_block_with_variadic_fn() {
+        let src = r#"package ffi
+extern "C" {
+    func puts(s *const u8) i32
+    func printf(fmt *const u8, ...) i32
+}
+"#;
+        let ast = parse_src(src).unwrap();
+        let TopDecl::Extern(ext) = &ast.decls()[0] else {
+            panic!("expected extern block");
+        };
+        assert_eq!(ext.abi, "C");
+        assert_eq!(ext.fns.len(), 2);
+        assert!(!ext.fns[0].is_variadic);
+        assert!(ext.fns[1].is_variadic);
+    }
+
+    #[test]
+    fn parses_vars_assigns_and_rejects_invalid_target() {
+        let src = r#"package main
+func main() {
+    a := 1
+    var b u64 = 2
+    var c = 3
+    var d i32
+    b = 4
+    u.คะแนน = 5
+    *p = 6
+}
+"#;
+        let ast = parse_src(src).unwrap();
+        let TopDecl::Func(f) = &ast.decls()[0] else {
+            panic!("expected func");
+        };
+        assert_eq!(f.body.stmts.len(), 7);
+        assert!(matches!(f.body.stmts[0], Stmt::ShortVarDecl { .. }));
+        assert!(matches!(f.body.stmts[1], Stmt::VarDecl { .. }));
+        assert!(matches!(f.body.stmts[4], Stmt::Assign { .. }));
+        assert!(matches!(f.body.stmts[5], Stmt::Assign { .. }));
+        assert!(matches!(f.body.stmts[6], Stmt::Assign { .. }));
+
+        let err = parse_src("package main\nfunc main() { 1 + 2 = 3 }\n").unwrap_err();
+        assert_eq!(err.code, "E0151");
+        assert_eq!(err.kind, "invalid_assign_target");
+    }
+
+    #[test]
+    fn parses_if_else_and_all_three_for_forms() {
+        let src = r#"package main
+func main() {
+    if a == 1 {
+        return 1
+    } else if a == 2 {
+        return 2
+    } else {
+        return
+    }
+    for {
+        break
+    }
+    for x < 10 {
+        continue
+    }
+    for i := 0; i < 10; i = i + 1 {
+        x = x + i
+    }
+}
+"#;
+        let ast = parse_src(src).unwrap();
+        let TopDecl::Func(f) = &ast.decls()[0] else {
+            panic!("expected func");
+        };
+        assert!(matches!(f.body.stmts[0], Stmt::If(_)));
+        assert!(matches!(
+            f.body.stmts[1],
+            Stmt::For(ForStmt::Infinite { .. })
+        ));
+        assert!(matches!(f.body.stmts[2], Stmt::For(ForStmt::While { .. })));
+        assert!(matches!(
+            f.body.stmts[3],
+            Stmt::For(ForStmt::Classic { .. })
+        ));
+    }
+
+    #[test]
+    fn pratt_precedence_and_non_associative_comparisons() {
+        let src =
+            "package main\nfunc main() { x := 1 + 2 * 3\ny := a +% b *% c\nz := !a && b || c }\n";
+        let ast = parse_src(src).unwrap();
+        let TopDecl::Func(f) = &ast.decls()[0] else {
+            panic!("expected func");
+        };
+        // 1 + (2 * 3)
+        let Stmt::ShortVarDecl { value, .. } = &f.body.stmts[0] else {
+            panic!("expected short var");
+        };
+        assert!(matches!(
+            value.kind,
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                ..
+            }
+        ));
+        // a +% (b *% c)
+        let Stmt::ShortVarDecl { value, .. } = &f.body.stmts[1] else {
+            panic!("expected short var");
+        };
+        assert!(matches!(
+            value.kind,
+            ExprKind::Binary {
+                op: BinaryOp::AddWrap,
+                ..
+            }
+        ));
+        // ((!a) && b) || c
+        let Stmt::ShortVarDecl { value, .. } = &f.body.stmts[2] else {
+            panic!("expected short var");
+        };
+        assert!(matches!(
+            value.kind,
+            ExprKind::Binary {
+                op: BinaryOp::Or,
+                ..
+            }
+        ));
+
+        let err = parse_src("package main\nfunc main() { x := a < b < c }\n").unwrap_err();
+        assert_eq!(err.code, "E0151");
+        assert_eq!(err.kind, "chained_comparison");
+    }
+
+    #[test]
+    fn struct_literal_and_header_disambiguation() {
+        let src = r#"package main
+func main() {
+    u := ผู้ใช้ { ชื่อ: "สมชาย", คะแนน: 10 }
+    if x {
+        return u
+    }
+    if (ผู้ใช้ { ชื่อ: "ก", คะแนน: 1 }) == u {
+        return u
+    }
+}
+"#;
+        let ast = parse_src(src).unwrap();
+        let TopDecl::Func(f) = &ast.decls()[0] else {
+            panic!("expected func");
+        };
+        let Stmt::ShortVarDecl { value, .. } = &f.body.stmts[0] else {
+            panic!("expected struct lit");
+        };
+        assert!(matches!(value.kind, ExprKind::StructLit { .. }));
+        assert!(matches!(f.body.stmts[1], Stmt::If(_)));
+        assert!(matches!(f.body.stmts[2], Stmt::If(_)));
+    }
+
+    #[test]
+    fn dbg_arity_and_unsafe_expr() {
+        let src = r#"package main
+func main() {
+    a := dbg(1 + 2)
+    b := unsafe { puts("สวัสดี") }
+    unsafe {
+        puts("hi")
+    }
+}
+"#;
+        let ast = parse_src(src).unwrap();
+        let TopDecl::Func(f) = &ast.decls()[0] else {
+            panic!("expected func");
+        };
+        let Stmt::ShortVarDecl { value, .. } = &f.body.stmts[0] else {
+            panic!("expected dbg");
+        };
+        assert!(matches!(value.kind, ExprKind::Dbg { .. }));
+        let Stmt::ShortVarDecl { value, .. } = &f.body.stmts[1] else {
+            panic!("expected unsafe expr");
+        };
+        assert!(matches!(value.kind, ExprKind::UnsafeBlock(_)));
+        assert!(matches!(f.body.stmts[2], Stmt::Unsafe { .. }));
+
+        assert_eq!(
+            parse_src("package main\nfunc main() { dbg() }\n")
+                .unwrap_err()
+                .kind,
+            "invalid_dbg_arity"
+        );
+        assert_eq!(
+            parse_src("package main\nfunc main() { dbg(1, 2) }\n")
+                .unwrap_err()
+                .kind,
+            "invalid_dbg_arity"
+        );
+    }
+
+    #[test]
+    fn parses_full_phase1_program_with_thai_identifiers() {
+        let src = r#"package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+pub type ผู้ใช้ struct {
+    pub ชื่อ str
+    คะแนน u64
+}
+
+pub func เพิ่มคะแนน(u ผู้ใช้, delta u64) u64 {
+    รวม := dbg(u.คะแนน +% delta)
+    if รวม > 100 {
+        return 100
+    }
+    return รวม
+}
+
+pub func main() {
+    u := ผู้ใช้ { ชื่อ: "สมชาย", คะแนน: 10 }
+    var i u64 = 0
+    for i < 3 {
+        i = i + 1
+    }
+    unsafe {
+        puts("สวัสดี")
+    }
+    _ = เพิ่มคะแนน(u, i)
+}
+"#;
+        let ast = parse_src(src).unwrap();
+        assert_eq!(ast.package(), "main");
+        assert_eq!(ast.decls().len(), 4);
     }
 }

@@ -1,0 +1,286 @@
+//! โครงสร้าง AST สำหรับภาษา Vex Phase 1 (`docs/spec/01-mvp.md` §3)
+//!
+//! ทุกโหนดเก็บ `Span` จริงจากซอร์สโค้ดเพื่อให้ `vex-sema` และ `vex-diag`
+//! ชี้ตำแหน่ง `file:line:col (bytes start..end)` ได้อย่างแม่นยำ (`P4`)
+
+use vex_diag::Span;
+use vex_lexer::SizeUnit;
+
+/// รายการประกาศระดับบนสุดภายในหนึ่งไฟล์ (Top-level declaration)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopDecl {
+    /// การประกาศฟังก์ชัน (`pub? func ...`)
+    Func(FuncDecl),
+    /// การประกาศ struct (`pub? type Name struct { ... }`)
+    Struct(StructDecl),
+    /// บล็อกประกาศฟังก์ชันภายนอก (`extern "C" { ... }`)
+    Extern(ExternBlock),
+}
+
+/// การประกาศฟังก์ชัน
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuncDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+/// พารามิเตอร์ของฟังก์ชัน (`name Type`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+/// การประกาศชนิด `struct`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+/// ฟิลด์ภายใน `struct` (`pub? name Type`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+/// บล็อก `extern "<abi>" { ... }`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternBlock {
+    pub abi: String,
+    pub abi_span: Span,
+    pub fns: Vec<ExternFn>,
+    pub span: Span,
+}
+
+/// การประกาศฟังก์ชันภายในบล็อก `extern`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternFn {
+    pub name: String,
+    pub name_span: Span,
+    pub params: Vec<Param>,
+    /// `true` เมื่อลงท้ายด้วย `...` (เช่น `printf`)
+    pub is_variadic: bool,
+    pub return_type: Option<TypeExpr>,
+    pub span: Span,
+}
+
+/// นิพจน์ชนิดข้อมูล (Type expression)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeExpr {
+    pub kind: TypeKind,
+    pub span: Span,
+}
+
+/// รูปแบบชนิดข้อมูลที่รองรับใน Phase 1
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeKind {
+    /// ชนิดพื้นฐานหรือชื่อ `struct`
+    Named(String),
+    /// ตัวชี้แบบอ่านได้อย่างเดียว (`*const T`)
+    ConstPtr(Box<TypeExpr>),
+    /// ตัวชี้แบบแก้ไขได้ (`*mut T`)
+    MutPtr(Box<TypeExpr>),
+}
+
+/// บล็อกของคำสั่ง `{ stmt* }`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub span: Span,
+}
+
+/// คำสั่ง (Statement) ในภาษา Vex Phase 1
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stmt {
+    /// การประกาศตัวแปรแบบ immutable (`x := expr`)
+    ShortVarDecl {
+        name: String,
+        value: Expr,
+        span: Span,
+    },
+    /// การประกาศตัวแปรแบบ mutable (`var x [T] [= expr]`)
+    VarDecl {
+        name: String,
+        ty: Option<TypeExpr>,
+        value: Option<Expr>,
+        span: Span,
+    },
+    /// การกำหนดค่าใหม่ให้ตำแหน่งที่แก้ไขได้ (`place = expr`)
+    Assign {
+        target: Expr,
+        value: Expr,
+        span: Span,
+    },
+    /// คำสั่งเงื่อนไข `if` / `else if` / `else`
+    If(IfStmt),
+    /// คำสั่งวนลูป `for` (3 รูปแบบตาม Go)
+    For(ForStmt),
+    /// การคืนค่าจากฟังก์ชัน (`return [expr]`)
+    Return { value: Option<Expr>, span: Span },
+    /// ออกจากลูป `for` ชั้นในสุด
+    Break { span: Span },
+    /// ข้ามไปรอบถัดไปของลูป `for` ชั้นในสุด
+    Continue { span: Span },
+    /// ขอบเขต `unsafe { ... }` ในรูปคำสั่ง
+    Unsafe { body: Block, span: Span },
+    /// นิพจน์ที่ใช้เป็นคำสั่ง
+    Expr { expr: Expr, span: Span },
+}
+
+/// โครงสร้างคำสั่ง `if`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IfStmt {
+    pub cond: Expr,
+    pub then_block: Block,
+    pub else_branch: Option<ElseBranch>,
+    pub span: Span,
+}
+
+/// แขนง `else` ของคำสั่ง `if`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElseBranch {
+    /// `else if ...`
+    If(Box<IfStmt>),
+    /// `else { ... }`
+    Block(Block),
+}
+
+/// รูปแบบของคำสั่งวนลูป `for` ทั้ง 3 แบบ
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForStmt {
+    /// ลูปไม่มีเงื่อนไข: `for { ... }`
+    Infinite { body: Block, span: Span },
+    /// ลูปแบบ while: `for cond { ... }`
+    While { cond: Expr, body: Block, span: Span },
+    /// ลูป 3 ส่วน: `for init; cond; post { ... }`
+    Classic {
+        init: Option<Box<Stmt>>,
+        cond: Option<Expr>,
+        post: Option<Box<Stmt>>,
+        body: Block,
+        span: Span,
+    },
+}
+
+/// นิพจน์ (Expression) พร้อมตำแหน่งจริงในไฟล์ซอร์ส
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+/// รายการชนิดของนิพจน์ใน Phase 1
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExprKind {
+    IntLit(u64),
+    UnitLit {
+        value: u64,
+        unit: SizeUnit,
+    },
+    FloatLit(String),
+    StrLit(String),
+    BoolLit(bool),
+    Ident(String),
+    /// นิพจน์ unary (`-x`, `!x`, `*p`, `&x`)
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    /// นิพจน์ binary (Pratt precedence)
+    Binary {
+        op: BinaryOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    /// การเรียกฟังก์ชันหรือ explicit cast (`f(a, b)` หรือ `u64(x)`)
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    /// built-in `dbg(expr)` สำหรับ dev build (บล็อกใน `--release`)
+    Dbg {
+        expr: Box<Expr>,
+    },
+    /// การเข้าถึงฟิลด์ (`u.คะแนน`)
+    Field {
+        base: Box<Expr>,
+        name: String,
+    },
+    /// Struct literal (`ผู้ใช้ { ชื่อ: "สมชาย", คะแนน: 10 }`)
+    StructLit {
+        name: String,
+        fields: Vec<FieldInit>,
+    },
+    /// ขอบเขต `unsafe { ... }` ในรูปนิพจน์
+    UnsafeBlock(Block),
+}
+
+/// การกำหนดค่าฟิลด์ภายใน struct literal (`name: expr`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldInit {
+    pub name: String,
+    pub value: Expr,
+    pub span: Span,
+}
+
+/// ตัวดำเนินการแบบ unary
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+    Deref,
+    AddrOf,
+}
+
+/// ตัวดำเนินการแบบ binary
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    /// บวกแบบ wrap ชัดเจน (`+%`)
+    AddWrap,
+    /// ลบแบบ wrap ชัดเจน (`-%`)
+    SubWrap,
+    BitOr,
+    BitXor,
+    Mul,
+    Div,
+    Rem,
+    /// คูณแบบ wrap ชัดเจน (`*%`)
+    MulWrap,
+    Shl,
+    Shr,
+    BitAnd,
+}
+
+impl BinaryOp {
+    /// ตรวจว่าเป็นตัวดำเนินการเปรียบเทียบ (บังคับ non-associative เพื่อกัน `a < b < c`)
+    #[must_use]
+    pub const fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge
+        )
+    }
+}
