@@ -199,6 +199,52 @@ check_secrets() {
     if [[ -n "$hits" ]]; then fail secrets "พบสิ่งที่ดูเหมือน secret (INH-002):"$'\n'"$hits"; else ok secrets; fi
 }
 
+check_supply_chain() {
+    if (( FILES_OK == 0 )); then
+        fail supply-chain "ตรวจไม่ได้เพราะ git ls-files ล้มเหลว (D-054)"
+        return
+    fi
+    local bad="" f build_hits="" proc_hits="" mk_out=""
+    while IFS= read -r -d '' f; do
+        if [[ "$f" =~ ^crates/.*/build\.rs$ ]]; then
+            build_hits+="$f"$'\n'
+        fi
+    done <"$FILE_LIST_PATH"
+
+    proc_hits="$(scan '^[[:space:]]*proc-macro[[:space:]]*=[[:space:]]*true([^A-Za-z0-9_]|$)' '^crates/[^/]+/Cargo\.toml$')"
+
+    if [[ ! -f "$ROOT/Makefile" ]]; then
+        bad+="Makefile หายไป (ต้องบังคับ --locked ตาม D-014)"$'\n'
+    elif ! mk_out="$(awk '
+        /^[[:space:]]*cargo[[:space:]]+(check|test|clippy)([^A-Za-z0-9_-]|$)/ {
+            seen=1
+            if ($0 !~ /(^|[^A-Za-z0-9_-])--locked([^A-Za-z0-9_-]|$)/) {
+                print "line " NR ": missing --locked: " $0
+                bad=1
+            }
+        }
+        END {
+            if (!seen) { print "missing cargo check/test/clippy --locked recipe (D-054)"; bad=1 }
+            exit bad ? 1 : 0
+        }
+    ' "$ROOT/Makefile")"; then
+        bad+="$mk_out"$'\n'
+    fi
+
+    if [[ -n "$build_hits" ]]; then
+        bad+="พบ build.rs ที่ยังไม่ได้รับอนุมัติ (D-014):"$'\n'"$build_hits"
+    fi
+    if [[ -n "$proc_hits" ]]; then
+        bad+="พบ proc-macro = true ที่ยังไม่ได้รับอนุมัติ (D-014):"$'\n'"$proc_hits"$'\n'
+    fi
+
+    if [[ -n "$bad" ]]; then
+        fail supply-chain "supply-chain policy ผิด (D-014):"$'\n'"$bad"
+    else
+        ok supply-chain
+    fi
+}
+
 run_all_checks() {
     REPORT=""
     FAILURES=0
@@ -208,10 +254,25 @@ run_all_checks() {
     check_bare_ignore
     check_retries
     check_secrets
+    check_supply_chain
     if [[ -n "$FILE_LIST_PATH" ]]; then
         rm -f "$FILE_LIST_PATH"
         FILE_LIST_PATH=""
     fi
+}
+
+write_clean_makefile() {
+    local target="$1"
+    cat >"$target" <<'EOF'
+check:
+	cargo check --locked --workspace
+
+test:
+	cargo test --locked --workspace
+
+lint:
+	cargo clippy --locked --workspace --all-targets -- -D warnings
+EOF
 }
 
 write_clean_nextest() {
@@ -252,6 +313,7 @@ workspace = true
 EOF
     printf 'fn ok() -> bool { false }\n' >"$tmp/crates/demo/src/lib.rs"
     write_clean_nextest "$tmp/.config/nextest.toml"
+    write_clean_makefile "$tmp/Makefile"
 
     # 1) repo สะอาดต้องผ่าน
     ROOT="$tmp" run_all_checks
@@ -366,7 +428,53 @@ EOF
     [[ "$REPORT" != *"$fake_tok"* ]] || { echo "self-test FAIL: secrets leaked token value (INH-002)" >&2; exit 1; }
     rm -f "$tmp/leak.txt"
 
-    # 12) non-git directory with synthetic secret (must fail git-files and secrets, never OK)
+    # 12) supply-chain: build.rs in crates/*
+    printf 'fn main() {}\n' >"$tmp/crates/demo/build.rs"
+    ROOT="$tmp" run_all_checks
+    assert_fail supply-chain "build.rs in crates/*"
+    rm -f "$tmp/crates/demo/build.rs"
+
+    # 13) supply-chain: proc-macro = true in crates/*/Cargo.toml
+    cat >"$tmp/crates/demo/Cargo.toml" <<'EOF'
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true
+EOF
+    ROOT="$tmp" run_all_checks
+    assert_fail supply-chain "proc-macro = true"
+    cat >"$tmp/crates/demo/Cargo.toml" <<'EOF'
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+EOF
+
+    # 14) supply-chain: cargo test without --locked in Makefile
+    cat >"$tmp/Makefile" <<'EOF'
+check:
+	cargo check --locked --workspace
+
+test:
+	cargo test --workspace
+
+lint:
+	cargo clippy --locked --workspace --all-targets -- -D warnings
+EOF
+    ROOT="$tmp" run_all_checks
+    assert_fail supply-chain "cargo test without --locked"
+    write_clean_makefile "$tmp/Makefile"
+
+    # 15) non-git directory with synthetic secret (must fail git-files, secrets, and supply-chain, never OK)
     printf 'TOKEN=%s\n' "$fake_tok" >"$NON_GIT_TMP/leak.txt"
     ROOT="$NON_GIT_TMP" run_all_checks
     assert_fail git-files "non-git directory"
@@ -374,8 +482,9 @@ EOF
     assert_fail lints "non-git directory must fail lints check"
     assert_fail default-allow "non-git directory must fail default-allow check"
     assert_fail bare-ignore "non-git directory must fail bare-ignore check"
+    assert_fail supply-chain "non-git directory must fail supply-chain check"
 
-    echo "[PASS] auto-audit self-test: clean pass + 14/14 injected violations caught without leaking secret"
+    echo "[PASS] auto-audit self-test: clean pass + 18/18 injected violations caught without leaking secret"
 }
 
 case "${1:-}" in

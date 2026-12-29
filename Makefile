@@ -29,13 +29,13 @@ fmt-check:
 	cargo fmt --all -- --check
 
 lint:
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --locked --workspace --all-targets -- -D warnings
 
 check:
-	cargo check --workspace
+	cargo check --locked --workspace
 
 test:
-	cargo test --workspace
+	cargo test --locked --workspace
 
 audit:
 	bash scripts/auto-audit.sh

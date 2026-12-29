@@ -1,4 +1,4 @@
-# VexLang — Architecture Decisions (`D-001`–`D-013`)
+# VexLang — Architecture Decisions (`D-001`–`D-014`)
 
 > ห้ามรื้อการตัดสินใจที่บันทึกไว้แล้ว หากเห็นว่าควรเปลี่ยน ให้เสนอเป็น decision ใหม่ต่อท้ายรายการ
 
@@ -69,3 +69,15 @@
      - `vex test --format=json` ล็อกโครงสร้าง `{ "ok", "tests_discovered", "tests_ran", "passed", "failed", "skipped", "cases": [...] }` พร้อม **Positive Evidence on Green (`D-003`/`INH-001`)**: หาก `tests_ran == 0` ต้องคืน `ok: false` และ exit non-zero เสมอ
      - Error Return Trace (`?`, `D-010` #2) ใช้ fixed stack ring buffer ขนาดคงที่ **16 เฟรม** เก็บเฉพาะ `file:line:col` ของจุดสร้าง `Err` และทุกจุด `?` (zero heap allocation) และ **ห้ามเก็บค่า payload หรือข้อมูลใดๆ จาก `@arena(..., zero_on_free)`** (`INH-002`)
   4. **P8 Type-State ภายใน `vex-sema` (`Ast<Unchecked>` → `TypeCheckedAst` → `OwnedAst` / `TypedAst` → `IrModule<Verified>`):** บังคับให้ทุก AST ที่ส่งเข้า `vex_ir::lower` ต้องผ่านทั้ง type-check และ ownership/exclusivity + arena-escape + defer verifier โดยให้ `TypeCheckedAst` เป็น private ภายใน `vex-sema` เพื่อกันการข้าม ownership pass และคงความเข้ากันได้ของ `vex_ir::lower` กับเทสต์เดิมใน `vac-check` `L2a`
+
+## D-014 — Supply Chain Hardening (Host Compiler & Language Package Capabilities)
+- **สถานะ:** Accepted
+- **ตัดสินใจ:** ป้องกัน Supply Chain Attack ทั้ง 2 ชั้น (ตัวคอมไพเลอร์และระบบแพ็กเกจของภาษา Vex):
+  1. **ฝั่งตัวคอมไพเลอร์ VexLang (Rust workspace — มีผลทันที):**
+     - บังคับใช้ `--locked` กับคำสั่ง `cargo check`, `cargo test` และ `cargo clippy` ใน `Makefile` เพื่อยึด `Cargo.lock` เป็นแหล่งความจริงเดียว ห้ามเปลี่ยนเวอร์ชัน transitive crate เงียบๆ
+     - ห้ามเพิ่ม `build.rs` หรือ `proc-macro = true` ใน `crates/*` โดยไม่ผ่านการอนุมัติเป็น decision ใหม่ (บังคับตรวจด้วยกฎ `supply-chain` ใน `scripts/auto-audit.sh` พร้อม `--self-test` ตาม `P5`)
+     - คงนโยบาย 0 third-party crates ใน 6 safe crates (`vex-diag`, `vex-lexer`, `vex-parser`, `vex-sema`, `vex-ir`, `vex-cli`) ตาม `D-012`
+  2. **ฝั่งภาษาและ Toolchain VexLang (`vex.toml` / `vex.lock` — Phase 3):**
+     - **Zero Build-Time Code Execution:** ห้าม dependency รันสคริปต์ใดๆ ระหว่าง `vex fetch` หรือ `vex build` (ไม่มี install scripts, ไม่มี `build.rs`, ไม่มี AST-mutating macros)
+     - **Capability-Based Permissions (Fail-Closed `P1`):** ค่าเริ่มต้นของทุก dependency คือ Pure Safe Vex (`allow = []`); ห้ามใช้ `unsafe`, `extern "C"`, `std/net`, `std/os` เว้นแต่ผู้ใช้ระบุสิทธิ์ใน `vex.toml` อย่างชัดเจน และตรวจสอบ diff สิทธิ์ได้ผ่าน `vex inspect --unsafe --json`
+     - **Content-Addressed `vex.lock`:** ตรวจ SHA-256 ทั้ง source tree ของทุก dependency และบังคับ `--locked` ใน CI
