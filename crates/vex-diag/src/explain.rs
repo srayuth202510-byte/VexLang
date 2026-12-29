@@ -1,0 +1,319 @@
+//! ทะเบียนคำอธิบายรหัสข้อผิดพลาด (Error Code Explanations) สำหรับ `vex explain <code>`
+//!
+//! ช่วยให้ทั้งคนและ AI Agent เข้าใจกติกาภาษาและเห็นตัวอย่างโค้ดที่ผิด/ถูกได้ในรอบเดียว (`D-007`)
+
+use crate::{Lang, escape_json_str};
+
+/// คำอธิบายรายละเอียดของรหัสข้อผิดพลาดหนึ่งรหัส
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorExplanation {
+    pub code: &'static str,
+    pub title_en: &'static str,
+    pub title_th: &'static str,
+    pub summary_en: &'static str,
+    pub summary_th: &'static str,
+    pub bad_example: &'static str,
+    pub good_example: &'static str,
+}
+
+impl ErrorExplanation {
+    /// แสดงคำอธิบายเป็นข้อความธรรมดาตามภาษาที่เลือก
+    #[must_use]
+    pub fn to_text(&self, lang: Lang) -> String {
+        match lang {
+            Lang::En => format!(
+                "[{}] {}\n\n{}\n\nIncorrect:\n{}\n\nCorrect:\n{}",
+                self.code, self.title_en, self.summary_en, self.bad_example, self.good_example
+            ),
+            Lang::Th => format!(
+                "[{}] {}\n\n{}\n\nตัวอย่างที่ผิด:\n{}\n\nตัวอย่างที่ถูก:\n{}",
+                self.code, self.title_th, self.summary_th, self.bad_example, self.good_example
+            ),
+        }
+    }
+
+    /// แสดงคำอธิบายเป็น JSON payload มาตรฐานสำหรับ CLI / AI Agent
+    #[must_use]
+    pub fn to_json(&self, lang: Lang) -> String {
+        let (title, summary) = match lang {
+            Lang::En => (self.title_en, self.summary_en),
+            Lang::Th => (self.title_th, self.summary_th),
+        };
+        format!(
+            "{{\"ok\":true,\"command\":\"explain\",\"code\":\"{}\",\"title\":\"{}\",\"summary\":\"{}\",\"bad_example\":\"{}\",\"good_example\":\"{}\"}}",
+            escape_json_str(self.code),
+            escape_json_str(title),
+            escape_json_str(summary),
+            escape_json_str(self.bad_example),
+            escape_json_str(self.good_example),
+        )
+    }
+}
+
+const KNOWN_CODES: &[&str] = &[
+    "E0001", "E0002", "E0003", "E0101", "E0102", "E0103", "E0104", "E0105", "E0106", "E0150",
+    "E0151", "E0200", "E0201", "E0202", "E0203", "E0205", "E0206", "E0207", "E0210", "E0211",
+    "E0220", "E0300", "E0301", "E0401", "E0402", "E0900", "E0910",
+];
+
+const EXPLANATIONS: &[ErrorExplanation] = &[
+    ErrorExplanation {
+        code: "E0001",
+        title_en: "Invalid CLI argument",
+        title_th: "อาร์กิวเมนต์ CLI ไม่ถูกต้อง",
+        summary_en: "An unknown flag, invalid option value, unexpected positional argument, or unknown error code was passed to `vex`.",
+        summary_th: "มีการส่ง flag, ค่า option, อาร์กิวเมนต์ตำแหน่งเกิน หรือรหัส error ที่ไม่รู้จักให้คำสั่ง `vex`",
+        bad_example: "vex check main.vex --bogus",
+        good_example: "vex check main.vex --format=json --lang=th",
+    },
+    ErrorExplanation {
+        code: "E0002",
+        title_en: "Missing required CLI command or argument",
+        title_th: "ขาดคำสั่งหรืออาร์กิวเมนต์ที่จำเป็น",
+        summary_en: "A command, input `.vex` file path, or error code for `vex explain` was omitted.",
+        summary_th: "ไม่ได้ระบุคำสั่ง ไฟล์ `.vex` หรือรหัสข้อผิดพลาดสำหรับ `vex explain`",
+        bad_example: "vex check",
+        good_example: "vex check main.vex",
+    },
+    ErrorExplanation {
+        code: "E0003",
+        title_en: "Source file IO error",
+        title_th: "อ่านไฟล์ซอร์สโค้ดไม่สำเร็จ",
+        summary_en: "The compiler failed to open or read the specified `.vex` file from disk.",
+        summary_th: "คอมไพเลอร์ไม่สามารถเปิดหรืออ่านไฟล์ `.vex` ที่ระบุได้",
+        bad_example: "vex check missing.vex",
+        good_example: "vex check tests/spec/hello_printf.vex",
+    },
+    ErrorExplanation {
+        code: "E0101",
+        title_en: "Invalid UTF-8 source bytes",
+        title_th: "ไฟล์ซอร์สไม่ใช่ UTF-8 ที่ถูกต้อง",
+        summary_en: "Vex source files must be valid UTF-8 (`D-008`). Invalid byte sequences are rejected at lexing.",
+        summary_th: "ไฟล์ซอร์สโค้ด Vex ต้องเข้ารหัสเป็น UTF-8 ที่ถูกต้องเสมอ (`D-008`) เพื่อความปลอดภัยของสตริงและชื่อภาษาไทย",
+        bad_example: "// raw invalid bytes: 0xFF 0xFE",
+        good_example: "// บันทึกไฟล์เป็น UTF-8 เช่น \"สวัสดี Vex\"",
+    },
+    ErrorExplanation {
+        code: "E0102",
+        title_en: "Unclosed block comment",
+        title_th: "บล็อกคอมเมนต์ไม่ปิด",
+        summary_en: "Block comments `/* ... */` in Vex support nesting, so every `/*` must have a matching `*/`.",
+        summary_th: "คอมเมนต์แบบ `/* ... */` ใน Vex ซ้อนกันได้ ทุก `/*` จึงต้องมี `*/` ปิดให้ครบคู่",
+        bad_example: "/* outer /* inner */",
+        good_example: "/* outer /* inner */ */",
+    },
+    ErrorExplanation {
+        code: "E0103",
+        title_en: "Invalid or unclosed string literal",
+        title_th: "สตริงไม่ปิดหรือมี escape sequence ไม่ถูกต้อง",
+        summary_en: "String literals must end with `\"` on the same line and use valid escape sequences such as `\\n`, `\\t`, or `\\u{...}`.",
+        summary_th: "สตริงต้องปิดด้วย `\"` ภายในบรรทัดเดียวกัน และใช้ escape ที่ถูกต้อง เช่น `\\n`, `\\t`, หรือ `\\u{0E01}`",
+        bad_example: "s := \"hello\nworld\"",
+        good_example: "s := \"hello\\nworld\"",
+    },
+    ErrorExplanation {
+        code: "E0104",
+        title_en: "Integer or unit literal overflow",
+        title_th: "ค่าตัวเลขหรือหน่วยขนาดเกินขอบเขต `u64`",
+        summary_en: "Integer literals and IEC size unit literals (`B`, `KB`, `MB`, `GB`) must fit in an unsigned 64-bit integer.",
+        summary_th: "ค่าจำนวนเต็มและหน่วยขนาด (`B`, `KB`, `MB`, `GB`) ต้องไม่เกินขอบเขตสูงสุดของ `u64`",
+        bad_example: "huge := 99999999999999999GB",
+        good_example: "buf_size := 64KB",
+    },
+    ErrorExplanation {
+        code: "E0105",
+        title_en: "Unexpected character",
+        title_th: "พบอักขระที่ไม่คาดคิด",
+        summary_en: "The lexer encountered a character that is not part of any valid Vex token or identifier (`UAX #31`).",
+        summary_th: "พบอักขระที่ไม่ใช่ส่วนหนึ่งของ token หรือชื่อ identifier ที่ถูกต้องตาม `UAX #31`",
+        bad_example: "x := 1 $ 2",
+        good_example: "x := 1 + 2",
+    },
+    ErrorExplanation {
+        code: "E0106",
+        title_en: "Reserved keyword used as identifier",
+        title_th: "ใช้คำสงวนเป็นชื่อตัวแปรหรือฟังก์ชัน",
+        summary_en: "Keywords reserved for future phases (`import`, `enum`, `interface`, `switch`, `case`, `default`, `range`, `inout`, `move`, `defer`) cannot be used as identifiers.",
+        summary_th: "คำสงวนที่จองไว้สำหรับ Phase 2–3 (`import`, `enum`, `interface`, `switch`, `case`, `default`, `range`, `inout`, `move`, `defer`) ห้ามนำมาตั้งเป็นชื่อ",
+        bad_example: "defer := 1",
+        good_example: "should_defer := 1",
+    },
+    ErrorExplanation {
+        code: "E0150",
+        title_en: "Invalid token stream",
+        title_th: "ลำดับ token ไม่ถูกต้อง",
+        summary_en: "The parser received an empty token slice or a stream that does not terminate with `Eof`.",
+        summary_th: "parser ได้รับรายการ token ที่ว่างหรือไม่ได้ปิดท้ายด้วย `Eof`",
+        bad_example: "// empty source file with no package header",
+        good_example: "package main\n\nfunc main() {}",
+    },
+    ErrorExplanation {
+        code: "E0151",
+        title_en: "Syntax error / unexpected token",
+        title_th: "ไวยากรณ์ไม่ถูกต้องหรือพบ token ผิดตำแหน่ง",
+        summary_en: "The source code did not match the Phase 1 Go-style Vex grammar (for example missing `package`, malformed block, or bare struct literal in `if`/`for` header).",
+        summary_th: "โค้ดไม่ตรงกับไวยากรณ์ Vex (เช่น ลืม `package`, วงเล็บไม่ครบ หรือวาง struct literal เปลือยในเงื่อนไข `if`/`for`)",
+        bad_example: "if Point { x: 1 } == p {}",
+        good_example: "if (Point { x: 1 }) == p {}",
+    },
+    ErrorExplanation {
+        code: "E0200",
+        title_en: "Missing package name",
+        title_th: "ไม่ได้ระบุชื่อ package",
+        summary_en: "Every Vex source file must start with a non-empty `package <name>` declaration.",
+        summary_th: "ไฟล์ซอร์สโค้ด Vex ทุกไฟล์ต้องขึ้นต้นด้วยการประกาศ `package <ชื่อ>` ที่ไม่ว่าง",
+        bad_example: "func main() {}",
+        good_example: "package main\n\nfunc main() {}",
+    },
+    ErrorExplanation {
+        code: "E0201",
+        title_en: "Unknown or duplicate identifier/type/field",
+        title_th: "ไม่รู้จักหรือประกาศชื่อ/ชนิด/ฟิลด์ซ้ำ",
+        summary_en: "A referenced variable, function, type, or struct field does not exist, or a name is redeclared in the same scope (including NFC/NFD-equivalent identifiers).",
+        summary_th: "มีการอ้างอิงชื่อที่ไม่ถูกประกาศ หรือประกาศชื่อซ้ำใน scope เดียวกัน (รวมชื่อภาษาไทย/ละตินที่ normalize NFC แล้วชนกัน)",
+        bad_example: "var x i32 = 1\nvar x i32 = 2",
+        good_example: "var x i32 = 1\nx = 2",
+    },
+    ErrorExplanation {
+        code: "E0202",
+        title_en: "Type mismatch",
+        title_th: "ชนิดข้อมูลไม่ตรงกัน",
+        summary_en: "Vex forbids implicit numeric conversions (`D-006`) and rejects mismatched types, invalid casts, recursive value structs, or out-of-range literals.",
+        summary_th: "Vex ไม่อนุญาต implicit numeric conversion (`D-006`) ต้องแปลงชนิดชัดเจนด้วย `T(expr)` และห้าม struct วนลูปเก็บค่าตัวเองตรงๆ",
+        bad_example: "func add(a u64, b u32) u64 { return a + b }",
+        good_example: "func add(a u64, b u32) u64 { return a + u64(b) }",
+    },
+    ErrorExplanation {
+        code: "E0203",
+        title_en: "Invalid return statement",
+        title_th: "คำสั่ง return ไม่ถูกต้อง",
+        summary_en: "Non-void functions must return a value on every control-flow path, and void functions must not return a value.",
+        summary_th: "ฟังก์ชันที่ระบุชนิดคืนค่าต้อง `return` ให้ครบทุกเส้นทาง และฟังก์ชัน `void` ต้องไม่คืนค่า",
+        bad_example: "func answer() i32 { return }",
+        good_example: "func answer() i32 { return 42 }",
+    },
+    ErrorExplanation {
+        code: "E0205",
+        title_en: "Cannot assign to immutable place",
+        title_th: "ไม่สามารถแก้ไขค่าที่เปลี่ยนแปลงไม่ได้ (immutable หรือ `*const`)",
+        summary_en: "Bindings declared with `:=` are immutable by default. Use `var` for mutable variables, and use `*mut T` (inside `unsafe`) to mutate through a raw pointer.",
+        summary_th: "ตัวแปรที่ประกาศด้วย `:=` เป็น immutable โดยค่าเริ่มต้น หากต้องการแก้ไขค่าให้ประกาศด้วย `var` และหากแก้ผ่าน pointer ต้องเป็น `*mut T` ภายใน `unsafe`",
+        bad_example: "x := 1\nx = 2",
+        good_example: "var x = 1\nx = 2",
+    },
+    ErrorExplanation {
+        code: "E0206",
+        title_en: "Uninitialized variable or missing struct field",
+        title_th: "ไม่ได้กำหนดค่าเริ่มต้นหรือขาดฟิลด์ใน struct literal",
+        summary_en: "Every `var` declaration and every field in a struct literal must be initialized explicitly to prevent uninitialized reads.",
+        summary_th: "ทุกคำสั่ง `var` และทุกฟิลด์ใน struct literal ต้องกำหนดค่าให้ครบ เพื่อป้องกันการอ่านหน่วยความจำที่ยังไม่ถูกกำหนดค่า",
+        bad_example: "var x i32\np := Point { x: 1 }",
+        good_example: "var x i32 = 0\np := Point { x: 1, y: 2 }",
+    },
+    ErrorExplanation {
+        code: "E0207",
+        title_en: "Loop control statement outside loop",
+        title_th: "ใช้ `break` หรือ `continue` นอกลูป `for`",
+        summary_en: "`break` and `continue` may only appear inside the body of a `for` loop.",
+        summary_th: "`break` และ `continue` ใช้ได้เฉพาะภายในบล็อกของลูป `for` เท่านั้น",
+        bad_example: "func main() { break }",
+        good_example: "func main() { for { break } }",
+    },
+    ErrorExplanation {
+        code: "E0210",
+        title_en: "`unsafe` block required",
+        title_th: "ต้องอยู่ภายในบล็อก `unsafe { ... }`",
+        summary_en: "Calling `extern \"C\"` functions or dereferencing raw pointers (`*p`) must be explicitly isolated inside an `unsafe { ... }` block (`D-005`).",
+        summary_th: "การเรียกฟังก์ชัน `extern \"C\"` หรือ dereference raw pointer (`*p`) ต้องล้อมไว้ในบล็อก `unsafe { ... }` อย่างชัดเจน (`D-005`)",
+        bad_example: "puts(\"hello\")",
+        good_example: "unsafe { puts(\"hello\") }",
+    },
+    ErrorExplanation {
+        code: "E0211",
+        title_en: "Unsupported extern ABI",
+        title_th: "ไม่รองรับ extern ABI ที่ระบุ",
+        summary_en: "Phase 1 supports only `extern \"C\"` blocks for FFI declarations.",
+        summary_th: "Phase 1 รองรับเฉพาะ `extern \"C\"` เท่านั้นสำหรับการเชื่อมฟังก์ชันภายนอก",
+        bad_example: "extern \"stdcall\" { func foo() }",
+        good_example: "extern \"C\" { func foo() }",
+    },
+    ErrorExplanation {
+        code: "E0220",
+        title_en: "`dbg(...)` forbidden in `--release`",
+        title_th: "ห้ามใช้ `dbg(...)` ในโหมด `--release`",
+        summary_en: "The built-in `dbg(expr)` helper is dev-only (`D-010`). Remove it before compiling with `--release`.",
+        summary_th: "`dbg(expr)` มีไว้สำหรับดีบักใน dev build เท่านั้น (`D-010`) ต้องนำออกก่อนคอมไพล์ด้วย `--release`",
+        bad_example: "x := dbg(a + b) // compiled with --release",
+        good_example: "x := a + b",
+    },
+    ErrorExplanation {
+        code: "E0300",
+        title_en: "IR module has empty package name",
+        title_th: "ชื่อ package ของ IR module ว่าง",
+        summary_en: "The IR verifier refuses to produce `IrModule<Verified>` when the package name is empty.",
+        summary_th: "ตัวตรวจ IR ปฏิเสธการสร้าง `IrModule<Verified>` เมื่อชื่อ package เป็นค่าว่าง",
+        bad_example: "package \"\"",
+        good_example: "package main",
+    },
+    ErrorExplanation {
+        code: "E0301",
+        title_en: "IR lowering or verification failed",
+        title_th: "การแปลงหรือตรวจสอบ SSA IR ล้มเหลว",
+        summary_en: "Internal compiler invariant violation in SSA dominance, block terminators, type consistency, or release `DbgPrint` ban.",
+        summary_th: "พบการละเมิด invariant ภายในของ SSA IR เช่น block ไม่มี terminator, ค่าไม่ dominate จุดใช้ หรือพบ `DbgPrint` ในโหมด release",
+        bad_example: "// internal malformed IR state",
+        good_example: "// report bug with the minimal `.vex` reproducer",
+    },
+    ErrorExplanation {
+        code: "E0401",
+        title_en: "Cranelift backend lowering failed",
+        title_th: "การสร้างโค้ดด้วย Cranelift ล้มเหลว",
+        summary_en: "Code generation failed—most commonly because `func main()` is missing, has parameters, returns an unsupported type, or an `extern \"C\"` signature uses aggregates.",
+        summary_th: "สร้างโค้ดเครื่องไม่สำเร็จ เช่น ไม่มี `func main()`, `main` รับพารามิเตอร์/คืนชนิดที่ไม่รองรับ หรือ `extern \"C\"` ใช้ struct/str",
+        bad_example: "func run() i32 { return 0 }",
+        good_example: "func main() i32 { return 0 }",
+    },
+    ErrorExplanation {
+        code: "E0402",
+        title_en: "Native linker failed",
+        title_th: "การ link ไฟล์ native executable ล้มเหลว",
+        summary_en: "Invoking `cc` to link the emitted object file with the Vex C99 runtime shim failed or wrote to an invalid output path.",
+        summary_th: "เรียก `cc` เพื่อ link ไฟล์ `.o` เข้ากับ runtime shim ของ Vex ไม่สำเร็จ หรือ path ปลายทางเขียนไม่ได้",
+        bad_example: "vex build main.vex -o /nonexistent_dir/app",
+        good_example: "vex build main.vex -o ./app",
+    },
+    ErrorExplanation {
+        code: "E0900",
+        title_en: "Command not implemented yet",
+        title_th: "คำสั่งนี้ยังไม่ได้พัฒนาใน Phase 1 MVP",
+        summary_en: "Planned subcommands (`test`, `fmt`, `inspect`, `graph`) fail closed with exit code `70` until their target phase ships.",
+        summary_th: "คำสั่งที่อยู่ในแผนเฟสถัดไป (`test`, `fmt`, `inspect`, `graph`) จะปฏิเสธแบบ fail-closed (exit `70`) จนกว่าจะพัฒนาเสร็จ",
+        bad_example: "vex test",
+        good_example: "vex check main.vex",
+    },
+    ErrorExplanation {
+        code: "E0910",
+        title_en: "Runtime panic (overflow or division by zero)",
+        title_th: "เกิด runtime panic (overflow หรือหารด้วยศูนย์)",
+        summary_en: "Checked arithmetic (`+`, `-`, `*`) overflowed in dev build, or integer division/remainder divided by zero (or `MIN / -1`). Use `+%`/`-%`/`*%` when wrapping is intended.",
+        summary_th: "เกิด integer overflow ใน dev build หรือหาร/หารเอาเศษด้วยศูนย์ (หรือ `MIN / -1`) หากตั้งใจให้ wrap-around ให้ใช้ `+%`, `-%`, `*%`",
+        bad_example: "var x i64 = 9223372036854775807\n_ = x + 1",
+        good_example: "var x i64 = 9223372036854775807\n_ = x +% 1",
+    },
+];
+
+/// คืนรายชื่อรหัสข้อผิดพลาดทั้งหมดที่มีคำอธิบายใน Phase 1
+#[must_use]
+pub fn known_error_codes() -> &'static [&'static str] {
+    KNOWN_CODES
+}
+
+/// ค้นหาคำอธิบายสำหรับรหัสข้อผิดพลาด (ไม่สนตัวพิมพ์เล็ก/ใหญ่และตัดช่องว่างหัวท้าย)
+#[must_use]
+pub fn explain_code(code: &str) -> Option<ErrorExplanation> {
+    let normalized = code.trim().to_ascii_uppercase();
+    EXPLANATIONS
+        .iter()
+        .find(|entry| entry.code == normalized)
+        .copied()
+}

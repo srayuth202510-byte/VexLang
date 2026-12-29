@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use vex_backend_cranelift::{build_executable, run_jit};
-use vex_diag::{Diagnostic, DiagnosticsReport, Lang, Severity, escape_json_str};
+use vex_diag::{Diagnostic, DiagnosticsReport, Lang, Severity, escape_json_str, explain_code};
 use vex_ir::{IrModule, Verified, lower};
 use vex_lexer::tokenize_bytes;
 use vex_parser::parse;
@@ -29,6 +29,7 @@ enum Command {
     Check,
     Build,
     Run,
+    Explain,
     Test,
     Fmt,
     Inspect,
@@ -43,6 +44,7 @@ impl Command {
             Self::Check => "check",
             Self::Build => "build",
             Self::Run => "run",
+            Self::Explain => "explain",
             Self::Test => "test",
             Self::Fmt => "fmt",
             Self::Inspect => "inspect",
@@ -68,6 +70,7 @@ fn usage_text() -> &'static str {
        check <file>      Type-check and verify IR\n\
        build <file>      Build a native binary (cranelift-object + cc)\n\
        run <file>        Execute via cranelift-jit\n\
+       explain <code>    Explain a Vex error code with examples (en/th)\n\
        test              Run *_test.vex suites with Positive Evidence (planned)\n\
        fmt               Format source files canonically (planned)\n\
        inspect           Inspect signatures, layouts, and unsafe blocks (planned)\n\
@@ -151,6 +154,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             "check" if command.is_none() => command = Some(Command::Check),
             "build" if command.is_none() => command = Some(Command::Build),
             "run" if command.is_none() => command = Some(Command::Run),
+            "explain" if command.is_none() => command = Some(Command::Explain),
             "test" if command.is_none() => command = Some(Command::Test),
             "fmt" if command.is_none() => command = Some(Command::Fmt),
             "inspect" if command.is_none() => command = Some(Command::Inspect),
@@ -184,6 +188,15 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             "ไม่ได้ระบุคำสั่ง โปรดรัน `vex --help` เพื่อดูวิธีใช้งาน",
         ));
     };
+
+    if resolved == Command::Explain && input.is_none() {
+        return Err(cli_err(
+            "E0002",
+            "missing_error_code",
+            "missing error code for `vex explain` (e.g. `vex explain E0205`)",
+            "ไม่ได้ระบุรหัสข้อผิดพลาดสำหรับคำสั่ง `vex explain` (เช่น `vex explain E0205`)",
+        ));
+    }
 
     if matches!(resolved, Command::Check | Command::Run | Command::Build) && input.is_none() {
         return Err(cli_err(
@@ -437,6 +450,45 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                 }
             }
         }
+        Command::Explain => {
+            let Some(code) = parsed.input.as_deref() else {
+                let diag = *cli_err(
+                    "E0002",
+                    "missing_error_code",
+                    "missing error code for `vex explain` (e.g. `vex explain E0205`)",
+                    "ไม่ได้ระบุรหัสข้อผิดพลาดสำหรับคำสั่ง `vex explain` (เช่น `vex explain E0205`)",
+                );
+                let to_stdout = parsed.format == OutputFormat::Json;
+                return (
+                    EXIT_USAGE,
+                    render_diagnostics(vec![diag], parsed.format, parsed.lang),
+                    to_stdout,
+                );
+            };
+            match explain_code(code) {
+                Some(exp) => {
+                    let out = match parsed.format {
+                        OutputFormat::Text => exp.to_text(parsed.lang),
+                        OutputFormat::Json => exp.to_json(parsed.lang),
+                    };
+                    (0, out, true)
+                }
+                None => {
+                    let diag = *cli_err(
+                        "E0001",
+                        "unknown_error_code",
+                        format!("unknown error code `{code}`"),
+                        format!("ไม่รู้จักรหัสข้อผิดพลาด `{code}`"),
+                    );
+                    let to_stdout = parsed.format == OutputFormat::Json;
+                    (
+                        EXIT_USAGE,
+                        render_diagnostics(vec![diag], parsed.format, parsed.lang),
+                        to_stdout,
+                    )
+                }
+            }
+        }
         cmd => {
             let diag = Diagnostic {
                 code: "E0900",
@@ -560,5 +612,39 @@ mod tests {
         assert!(out.contains("\"code\":\"E0002\""));
         assert!(out.contains("\"file\":null,\"span\":null"));
         assert!(out.contains("ไม่ได้ระบุคำสั่ง"));
+    }
+
+    #[test]
+    fn explain_known_code_succeeds_in_text_th_and_json_en() {
+        let (code, out, to_stdout) =
+            run_with_args(&s(&["explain", "E0205", "--format=text", "--lang=th"]));
+        assert_eq!(code, 0);
+        assert!(to_stdout);
+        assert!(out.contains("[E0205]"));
+        assert!(out.contains("var x = 1"));
+
+        let (code, out, to_stdout) =
+            run_with_args(&s(&["explain", "e0210", "--format=json", "--lang=en"]));
+        assert_eq!(code, 0);
+        assert!(to_stdout);
+        assert!(out.starts_with("{\"ok\":true,\"command\":\"explain\",\"code\":\"E0210\""));
+        assert!(out.contains("\"bad_example\""));
+        assert!(out.contains("\"good_example\""));
+    }
+
+    #[test]
+    fn explain_missing_or_unknown_code_fails_closed_with_exit_64() {
+        let (code, out, to_stdout) = run_with_args(&s(&["explain", "--format=json", "--lang=th"]));
+        assert_eq!(code, EXIT_USAGE);
+        assert!(to_stdout);
+        assert!(out.contains("\"code\":\"E0002\""));
+        assert!(out.contains("\"file\":null,\"span\":null"));
+
+        let (code, out, to_stdout) =
+            run_with_args(&s(&["explain", "E9999", "--format=json", "--lang=th"]));
+        assert_eq!(code, EXIT_USAGE);
+        assert!(to_stdout);
+        assert!(out.contains("\"code\":\"E0001\""));
+        assert!(out.contains("\"file\":null,\"span\":null"));
     }
 }

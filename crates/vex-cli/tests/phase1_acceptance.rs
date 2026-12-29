@@ -367,16 +367,60 @@ fn overflow_panic_reports_real_span_in_jit_and_aot() {
 #[test]
 fn compile_fail_suite_matches_codes_spans_and_languages() {
     let cases = [
-        ("tests/compile_fail/implicit_cast.vex", "E0202", false),
-        ("tests/compile_fail/assign_immutable.vex", "E0205", false),
-        ("tests/compile_fail/unsafe_extern.vex", "E0210", false),
-        ("tests/compile_fail/dbg_in_release.vex", "E0220", true),
-        ("tests/compile_fail/invalid_utf8.vex", "E0101", false),
-        ("tests/compile_fail/unit_overflow.vex", "E0104", false),
-        ("tests/compile_fail/reserved_keyword.vex", "E0106", false),
+        ("tests/compile_fail/implicit_cast.vex", "E0202", false, true),
+        (
+            "tests/compile_fail/assign_immutable.vex",
+            "E0205",
+            false,
+            true,
+        ),
+        ("tests/compile_fail/unsafe_extern.vex", "E0210", false, true),
+        (
+            "tests/compile_fail/dbg_in_release.vex",
+            "E0220",
+            true,
+            false,
+        ),
+        ("tests/compile_fail/invalid_utf8.vex", "E0101", false, false),
+        (
+            "tests/compile_fail/unit_overflow.vex",
+            "E0104",
+            false,
+            false,
+        ),
+        (
+            "tests/compile_fail/reserved_keyword.vex",
+            "E0106",
+            false,
+            false,
+        ),
+        (
+            "tests/compile_fail/const_ptr_field_mut.vex",
+            "E0205",
+            false,
+            false,
+        ),
+        (
+            "tests/compile_fail/const_ptr_launder.vex",
+            "E0202",
+            false,
+            false,
+        ),
+        (
+            "tests/compile_fail/duplicate_var.vex",
+            "E0201",
+            false,
+            false,
+        ),
+        (
+            "tests/compile_fail/nfc_nfd_collision.vex",
+            "E0201",
+            false,
+            false,
+        ),
     ];
 
-    for (rel, code, release) in cases {
+    for (rel, code, release, expect_suggested_edit) in cases {
         let path = repo_root().join(rel);
         let p_str = path_str(&path);
         let Some(file_name) = Path::new(rel).file_name().and_then(|s| s.to_str()) else {
@@ -430,6 +474,12 @@ fn compile_fail_suite_matches_codes_spans_and_languages() {
                 json.contains(file_name),
                 "{rel} ({lang}) missing file {file_name}: {json}"
             );
+            if expect_suggested_edit {
+                assert!(
+                    json.contains("\"suggested_edits\":[{"),
+                    "{rel} ({lang}) expected suggested_edits: {json}"
+                );
+            }
             let line = extract_u64_field(json, "line").unwrap_or(0);
             let col = extract_u64_field(json, "col").unwrap_or(0);
             let byte_start = extract_u64_field(json, "byte_start").unwrap_or(0);
@@ -444,4 +494,35 @@ fn compile_fail_suite_matches_codes_spans_and_languages() {
             );
         }
     }
+}
+
+#[test]
+fn vex_explain_supports_en_th_and_json_and_fails_closed_on_unknown() {
+    let text_th =
+        run_cmd(Command::new(vex_bin()).args(["explain", "E0205", "--format=text", "--lang=th"]));
+    assert_eq!(text_th.status.code(), Some(0));
+    let text_stdout = String::from_utf8_lossy(&text_th.stdout);
+    assert!(text_stdout.contains("[E0205]"), "stdout: {text_stdout}");
+    assert!(text_stdout.contains("var"), "stdout: {text_stdout}");
+
+    let json_en =
+        run_cmd(Command::new(vex_bin()).args(["explain", "e0210", "--format=json", "--lang=en"]));
+    assert_eq!(json_en.status.code(), Some(0));
+    let json_s = String::from_utf8_lossy(&json_en.stdout);
+    let json = json_s.trim();
+    assert!(is_valid_json(json), "invalid JSON: {json}");
+    assert!(json.contains("\"ok\":true"), "{json}");
+    assert!(json.contains("\"command\":\"explain\""), "{json}");
+    assert!(json.contains("\"code\":\"E0210\""), "{json}");
+    assert!(json.contains("\"bad_example\""), "{json}");
+    assert!(json.contains("\"good_example\""), "{json}");
+
+    let unknown =
+        run_cmd(Command::new(vex_bin()).args(["explain", "E9999", "--format=json", "--lang=th"]));
+    assert_eq!(unknown.status.code(), Some(64));
+    let unk_s = String::from_utf8_lossy(&unknown.stdout);
+    let unk = unk_s.trim();
+    assert!(is_valid_json(unk), "invalid JSON: {unk}");
+    assert!(unk.contains("\"ok\":false"), "{unk}");
+    assert!(unk.contains("\"code\":\"E0001\""), "{unk}");
 }

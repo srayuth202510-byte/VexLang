@@ -105,6 +105,8 @@ pub fn check_with_options(
 struct VarBinding {
     ty: Type,
     mutable: bool,
+    /// เก็บตำแหน่งประกาศ `:=` เพื่อแนบ `suggested_edits` เปลี่ยนเป็น `var` เมื่อเกิด `E0205`
+    short_decl_span: Option<Span>,
 }
 
 /// สถานะภายในของตัวตรวจ semantic แบบ 2-pass
@@ -150,6 +152,43 @@ impl Checker {
             message_th: message_th.into(),
             suggested_edits: Vec::new(),
         });
+    }
+
+    fn emit_unsafe_required(
+        &mut self,
+        span: Span,
+        snippet: String,
+        message_en: impl Into<String>,
+        message_th: impl Into<String>,
+    ) {
+        let edit = SuggestedEdit {
+            span: span.clone(),
+            replacement: format!("unsafe {{ {snippet} }}"),
+            description: "ครอบคำสั่งนี้ด้วยบล็อก `unsafe { ... }`".to_string(),
+        };
+        self.emit_with_edits(
+            "E0210",
+            "unsafe_required",
+            span,
+            message_en,
+            message_th,
+            vec![edit],
+        );
+    }
+
+    fn root_ident_name(expr: &Expr) -> Option<&str> {
+        match &expr.kind {
+            ExprKind::Ident(name) => Some(name.as_str()),
+            ExprKind::Field { base, .. } => Self::root_ident_name(base),
+            _ => None,
+        }
+    }
+
+    fn deref_snippet(operand: &Expr) -> String {
+        match &operand.kind {
+            ExprKind::Ident(name) => format!("*{name}"),
+            _ => "*...".to_string(),
+        }
     }
 
     fn emit_with_edits(
@@ -491,8 +530,25 @@ impl Checker {
     }
 
     fn bind_var(&mut self, name: String, ty: Type, mutable: bool) {
+        self.bind_var_with_span(name, ty, mutable, None);
+    }
+
+    fn bind_var_with_span(
+        &mut self,
+        name: String,
+        ty: Type,
+        mutable: bool,
+        short_decl_span: Option<Span>,
+    ) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, VarBinding { ty, mutable });
+            scope.insert(
+                name,
+                VarBinding {
+                    ty,
+                    mutable,
+                    short_decl_span,
+                },
+            );
         }
     }
 
@@ -548,7 +604,7 @@ impl Checker {
                             "ไม่สามารถผูกค่านิพจน์ชนิด `void` ให้กับตัวแปรได้",
                         );
                     } else if name != "_" {
-                        self.bind_var(name.clone(), ty, false);
+                        self.bind_var_with_span(name.clone(), ty, false, Some(span.clone()));
                     }
                 }
                 false
@@ -777,10 +833,10 @@ impl Checker {
                 operand,
             } => {
                 if self.unsafe_depth == 0 {
-                    self.emit(
-                        "E0210",
-                        "unsafe_required",
+                    let snippet = Self::deref_snippet(operand);
+                    self.emit_unsafe_required(
                         expr.span.clone(),
+                        snippet,
                         "dereferencing a raw pointer requires an `unsafe` block",
                         "การ dereference raw pointer ต้องอยู่ภายในบล็อก `unsafe { ... }`",
                     );
@@ -852,7 +908,29 @@ impl Checker {
                     "ไม่สามารถกำหนดค่าผ่าน `*const` pointer ได้".to_string(),
                 ),
             };
-            self.emit("E0205", "assign_to_immutable", target.span.clone(), en, th);
+            let edits = Self::root_ident_name(target)
+                .and_then(|root| {
+                    self.lookup_var(root)
+                        .and_then(|binding| binding.short_decl_span.clone())
+                        .map(|decl_span| {
+                            vec![SuggestedEdit {
+                                span: decl_span,
+                                replacement: format!("var {root} = ..."),
+                                description: format!(
+                                    "เปลี่ยนการประกาศ `{root}` จาก `:=` เป็น `var` เพื่อให้แก้ไขค่าได้"
+                                ),
+                            }]
+                        })
+                })
+                .unwrap_or_default();
+            self.emit_with_edits(
+                "E0205",
+                "assign_to_immutable",
+                target.span.clone(),
+                en,
+                th,
+                edits,
+            );
             return None;
         }
         Some(ty)
@@ -1120,10 +1198,10 @@ impl Checker {
             }
             UnaryOp::Deref => {
                 if self.unsafe_depth == 0 {
-                    self.emit(
-                        "E0210",
-                        "unsafe_required",
+                    let snippet = Self::deref_snippet(operand);
+                    self.emit_unsafe_required(
                         span.clone(),
+                        snippet,
                         "dereferencing a raw pointer requires an `unsafe` block",
                         "การ dereference raw pointer ต้องอยู่ภายในบล็อก `unsafe { ... }`",
                     );
@@ -1326,10 +1404,9 @@ impl Checker {
         };
 
         if sig.is_extern && self.unsafe_depth == 0 {
-            self.emit(
-                "E0210",
-                "unsafe_required",
+            self.emit_unsafe_required(
                 span.clone(),
+                format!("{name}(...)"),
                 format!("calling extern function `{name}` requires an `unsafe` block"),
                 format!("การเรียกฟังก์ชัน extern `{name}` ต้องอยู่ภายในบล็อก `unsafe {{ ... }}`"),
             );
@@ -1471,7 +1548,28 @@ impl Checker {
 
         for field_info in &info.fields {
             if !seen.contains(&field_info.name) {
-                self.emit(
+                let close_span = Span {
+                    file: span.file.clone(),
+                    line: span.line,
+                    col: span.col,
+                    byte_start: span.byte_end.saturating_sub(1),
+                    byte_end: span.byte_end,
+                };
+                let prefix = if inits.is_empty() { " " } else { ", " };
+                let edit = SuggestedEdit {
+                    span: close_span,
+                    replacement: format!(
+                        "{prefix}{}: <{}> }}",
+                        field_info.name,
+                        field_info.ty.display_name()
+                    ),
+                    description: format!(
+                        "เพิ่มฟิลด์ `{}` ชนิด `{}` ใน `{name}`",
+                        field_info.name,
+                        field_info.ty.display_name()
+                    ),
+                };
+                self.emit_with_edits(
                     "E0206",
                     "missing_field",
                     span.clone(),
@@ -1480,6 +1578,7 @@ impl Checker {
                         "ยังไม่ได้กำหนดค่าฟิลด์ `{}` ใน struct literal `{name}`",
                         field_info.name
                     ),
+                    vec![edit],
                 );
             }
         }
@@ -1803,5 +1902,77 @@ func main() {
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].code, "E0202");
         assert_eq!(errs[0].span.as_ref().map(|s| s.line), Some(3));
+    }
+
+    #[test]
+    fn suggested_edits_cover_e0205_e0210_and_missing_struct_field() {
+        // E0205: แก้ค่าตัวแปร `:=` และฟิลด์ของ `:=` ต้องแนะนำเปลี่ยนเป็น `var`
+        let src_imm = "package main\ntype P struct { x i32 }\nfunc main() {\n    a := 1\n    a = 2\n    p := P { x: 1 }\n    p.x = 2\n}\n";
+        let errs = check_src(src_imm, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs.len(), 2);
+        assert_eq!(errs[0].code, "E0205");
+        assert!(errs[0].suggested_edits[0].replacement.contains("var a"));
+        assert_eq!(errs[1].code, "E0205");
+        assert!(errs[1].suggested_edits[0].replacement.contains("var p"));
+
+        // E0205 จาก *const pointer ต้องไม่แนะนำเปลี่ยนเป็น `var` แบบผิดๆ
+        let src_cptr = "package main\ntype P struct { x i32 }\nfunc f(p *const P) {\n    unsafe { (*p).x = 1 }\n}\n";
+        let errs_cptr = check_src(src_cptr, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs_cptr.len(), 1);
+        assert_eq!(errs_cptr[0].code, "E0205");
+        assert!(errs_cptr[0].suggested_edits.is_empty());
+
+        // E0210: extern call และ raw pointer deref ต้องแนะนำครอบ `unsafe { ... }`
+        let src_unsafe = "package main\nextern \"C\" { func puts(s *const u8) i32 }\nfunc f(p *const i32) i32 {\n    puts(\"hi\")\n    return *p\n}\n";
+        let errs_u = check_src(src_unsafe, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs_u.len(), 2);
+        assert_eq!(errs_u[0].code, "E0210");
+        assert!(
+            errs_u[0].suggested_edits[0]
+                .replacement
+                .contains("unsafe { puts(...) }")
+        );
+        assert_eq!(errs_u[1].code, "E0210");
+        assert!(
+            errs_u[1].suggested_edits[0]
+                .replacement
+                .contains("unsafe { *p }")
+        );
+
+        // E0206: missing field ใน struct literal ต้องแนะนำเติมฟิลด์ที่ขาด
+        let src_miss = "package main\ntype P struct { x i32\n    y u64 }\nfunc main() {\n    p := P { x: 1 }\n    _ = p\n}\n";
+        let errs_m = check_src(src_miss, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs_m.len(), 1);
+        assert_eq!(errs_m[0].code, "E0206");
+        assert_eq!(errs_m[0].suggested_edits.len(), 1);
+        assert!(
+            errs_m[0].suggested_edits[0]
+                .replacement
+                .contains("y: <u64>")
+        );
+    }
+
+    #[test]
+    fn nfc_nfd_duplicate_identifiers_collide_with_e0201() {
+        // คู่ไทย: สระอู (ccc 103) + ไม้โท (ccc 107) สลับลำดับกันต้องชนเป็นตัวแปรเดียวกัน
+        let thai_src = "package main\nfunc main() {\n    ผ\u{0E39}\u{0E49}ใช้ := 1\n    ผ\u{0E49}\u{0E39}ใช้ := 2\n    _ = ผ\u{0E39}\u{0E49}ใช้\n}\n";
+        let errs_th = check_src(thai_src, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs_th.len(), 1);
+        assert_eq!(errs_th[0].code, "E0201");
+        assert_eq!(errs_th[0].kind, "redeclared_variable");
+
+        // คู่ละติน NFC vs NFD
+        let latin_src = "package main\nfunc main() {\n    caf\u{00E9} := 1\n    cafe\u{0301} := 2\n    _ = caf\u{00E9}\n}\n";
+        let errs_lat = check_src(latin_src, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs_lat.len(), 1);
+        assert_eq!(errs_lat[0].code, "E0201");
+        assert_eq!(errs_lat[0].kind, "redeclared_variable");
+
+        // ชื่อฟังก์ชันไทยที่สลับลำดับ combining mark ต้องชนกันเป็น duplicate_function
+        let fn_src = "package main\nfunc ผ\u{0E39}\u{0E49}ใช้() {}\nfunc ผ\u{0E49}\u{0E39}ใช้() {}\n";
+        let errs_fn = check_src(fn_src, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs_fn.len(), 1);
+        assert_eq!(errs_fn[0].code, "E0201");
+        assert_eq!(errs_fn[0].kind, "duplicate_function");
     }
 }

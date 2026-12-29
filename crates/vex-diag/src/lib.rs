@@ -6,6 +6,10 @@
 
 use std::fmt::Write;
 
+mod explain;
+
+pub use explain::{ErrorExplanation, explain_code, known_error_codes};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Span {
     pub file: String,
@@ -303,5 +307,24 @@ mod tests {
     fn escape_json_handles_special_and_control_chars() {
         let escaped = escape_json_str("a\"b\\c\nd\te\u{0001}กี้");
         assert_eq!(escaped, "a\\\"b\\\\c\\nd\\te\\u0001กี้");
+    }
+
+    #[test]
+    fn explain_covers_all_known_codes_in_en_and_th() {
+        for code in known_error_codes() {
+            let exp = explain_code(code).unwrap();
+            assert_eq!(exp.code, *code);
+            let lower = code.to_ascii_lowercase();
+            assert_eq!(explain_code(&lower), Some(exp));
+            let text_en = exp.to_text(Lang::En);
+            let text_th = exp.to_text(Lang::Th);
+            let json_en = exp.to_json(Lang::En);
+            let json_th = exp.to_json(Lang::Th);
+            assert!(text_en.contains(code));
+            assert!(text_th.contains("ตัวอย่างที่ผิด:"));
+            assert!(json_en.starts_with("{\"ok\":true,\"command\":\"explain\",\"code\":\""));
+            assert!(json_th.contains("\"good_example\":\""));
+        }
+        assert_eq!(explain_code("E9999"), None);
     }
 }

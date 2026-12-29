@@ -1,0 +1,7 @@
+package main
+
+pub func main() {
+    ผู้ใช้ := 1
+    ผู้ใช้ := 2
+    _ = ผู้ใช้
+}

@@ -1,0 +1,11 @@
+package main
+
+type Point struct {
+    x i32
+}
+
+pub func f(p *const Point) {
+    unsafe {
+        (*p).x = 1
+    }
+}
