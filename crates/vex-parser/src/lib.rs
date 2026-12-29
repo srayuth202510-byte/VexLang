@@ -7,8 +7,9 @@
 mod ast;
 
 pub use ast::{
-    BinaryOp, Block, CallArg, DeferBody, ElseBranch, Expr, ExprKind, ExternBlock, ExternFn,
-    FieldDecl, FieldInit, ForStmt, FuncDecl, IfStmt, Param, ParamMode, Stmt, StructDecl, TopDecl,
+    BinaryOp, Block, CallArg, ContractClause, ContractKind, DeferBody, ElseBranch, EnumDecl,
+    EnumVariantDecl, Expr, ExprKind, ExternBlock, ExternFn, FieldDecl, FieldInit, ForStmt,
+    FuncDecl, GenericParam, IfStmt, ImportDecl, Param, ParamMode, Stmt, StructDecl, TopDecl,
     TypeExpr, TypeKind, UnaryOp,
 };
 
@@ -33,6 +34,7 @@ pub struct Unchecked;
 pub struct Ast<State> {
     package: String,
     package_span: Span,
+    imports: Vec<ImportDecl>,
     decls: Vec<TopDecl>,
     span: Span,
     _state: PhantomData<State>,
@@ -49,6 +51,12 @@ impl<State> Ast<State> {
     #[must_use]
     pub fn package_span(&self) -> &Span {
         &self.package_span
+    }
+
+    /// คืนรายการ import ทั้งหมดในไฟล์ (`D-018`)
+    #[must_use]
+    pub fn imports(&self) -> &[ImportDecl] {
+        &self.imports
     }
 
     /// คืนรายการประกาศระดับบนสุดทั้งหมดในไฟล์
@@ -71,7 +79,27 @@ impl Ast<Unchecked> {
         Self {
             package: package.into(),
             package_span: span.clone(),
+            imports: Vec::new(),
             decls: Vec::new(),
+            span,
+            _state: PhantomData,
+        }
+    }
+
+    /// สร้าง `Ast<Unchecked>` ใหม่จากส่วนประกอบ (ใช้โดย `vex-sema` หลัง monomorphization)
+    #[must_use]
+    pub fn from_parts_unchecked(
+        package: String,
+        package_span: Span,
+        imports: Vec<ImportDecl>,
+        decls: Vec<TopDecl>,
+        span: Span,
+    ) -> Self {
+        Self {
+            package,
+            package_span,
+            imports,
+            decls,
             span,
             _state: PhantomData,
         }
@@ -253,6 +281,29 @@ impl<'a> Parser<'a> {
         let (package, package_span) = self.expect_ident("package name")?;
         self.expect_term()?;
 
+        let mut imports = Vec::new();
+        while self.check(&TokenKind::KwImport) {
+            let kw = self.bump();
+            let tok = self.current();
+            let TokenKind::StrLit(path) = &tok.kind else {
+                return Err(parse_error(
+                    "E0151",
+                    "syntax_error",
+                    tok.span.clone(),
+                    "expected string literal after `import`",
+                    "คาดว่าจะพบสตริง path หลัง `import`",
+                ));
+            };
+            let path = path.clone();
+            let end = tok.span.clone();
+            let _ = self.bump();
+            self.expect_term()?;
+            imports.push(ImportDecl {
+                path,
+                span: merge_span(&kw.span, &end),
+            });
+        }
+
         let mut decls = Vec::new();
         while !self.check(&TokenKind::Eof) {
             self.skip_semis();
@@ -266,6 +317,7 @@ impl<'a> Parser<'a> {
         Ok(Ast {
             package,
             package_span,
+            imports,
             decls,
             span: file_span,
             _state: PhantomData,
@@ -282,7 +334,7 @@ impl<'a> Parser<'a> {
 
         match &self.current().kind {
             TokenKind::KwFunc => Ok(TopDecl::Func(self.parse_func_decl(pub_span)?)),
-            TokenKind::KwType => Ok(TopDecl::Struct(self.parse_struct_decl(pub_span)?)),
+            TokenKind::KwType => self.parse_type_decl(pub_span),
             TokenKind::KwExtern => {
                 if let Some(span) = pub_span {
                     return Err(parse_error(
@@ -308,26 +360,153 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// อ่านการประกาศฟังก์ชัน: `func name(params) [RetType] { ... }`
+    /// อ่าน generic parameter list `[T, U]` หลังชื่อ declaration (Phase 3)
+    fn parse_generic_params(&mut self) -> Result<Vec<GenericParam>, Box<Diagnostic>> {
+        if !self.check(&TokenKind::LBracket) {
+            return Ok(Vec::new());
+        }
+        let _ = self.bump();
+        let mut params = Vec::new();
+        while !self.check(&TokenKind::RBracket) {
+            let (name, span) = self.expect_ident("generic type parameter")?;
+            params.push(GenericParam { name, span });
+            if self.check(&TokenKind::Comma) {
+                let _ = self.bump();
+            } else {
+                break;
+            }
+        }
+        let _ = self.expect(&TokenKind::RBracket, "`]` in generic parameter list")?;
+        Ok(params)
+    }
+
+    /// ตรวจล่วงหน้าว่าประกาศ `type ...` เป็น `enum` หรือไม่
+    fn enum_decl_ahead(&self) -> bool {
+        let mut i = self.pos + 1;
+        if !matches!(
+            self.tokens.get(i).map(|t| &t.kind),
+            Some(TokenKind::Ident(_))
+        ) {
+            return false;
+        }
+        i += 1;
+        if matches!(
+            self.tokens.get(i).map(|t| &t.kind),
+            Some(TokenKind::LBracket)
+        ) {
+            let mut depth = 1i32;
+            i += 1;
+            while i < self.tokens.len() && depth > 0 {
+                match self.tokens[i].kind {
+                    TokenKind::LBracket => depth += 1,
+                    TokenKind::RBracket => depth -= 1,
+                    TokenKind::Eof => return false,
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::KwEnum))
+    }
+
+    /// อ่าน variety หลัง `type Name[...]`: `struct` หรือ `enum`
+    fn parse_type_decl(&mut self, pub_span: Option<Span>) -> Result<TopDecl, Box<Diagnostic>> {
+        if self.enum_decl_ahead() {
+            return Ok(TopDecl::Enum(self.parse_enum_decl(pub_span)?));
+        }
+        Ok(TopDecl::Struct(self.parse_struct_decl(pub_span)?))
+    }
+
+    /// อ่าน `type Name[T] enum { Variant(T1, T2) ... }`
+    fn parse_enum_decl(&mut self, pub_span: Option<Span>) -> Result<EnumDecl, Box<Diagnostic>> {
+        let kw_tok = self.expect(&TokenKind::KwType, "`type`")?;
+        let start_span = pub_span.as_ref().unwrap_or(&kw_tok.span).clone();
+        let (name, name_span) = self.expect_ident("enum name")?;
+        let generics = self.parse_generic_params()?;
+        let _ = self.expect(&TokenKind::KwEnum, "`enum`")?;
+        let _ = self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut variants = Vec::new();
+        while !self.check(&TokenKind::RBrace) {
+            self.skip_semis();
+            if self.check(&TokenKind::RBrace) {
+                break;
+            }
+            let (vname, vspan) = self.expect_ident("enum variant name")?;
+            let mut fields = Vec::new();
+            let mut end_span = vspan.clone();
+            if self.check(&TokenKind::LParen) {
+                let _ = self.bump();
+                while !self.check(&TokenKind::RParen) {
+                    let ty = self.parse_type_expr()?;
+                    fields.push(ty);
+                    if self.check(&TokenKind::Comma) {
+                        let _ = self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                let close = self.expect(&TokenKind::RParen, "`)` after enum variant fields")?;
+                end_span = close.span.clone();
+            }
+            if end_span == vspan {
+                end_span = vspan.clone();
+            }
+            self.expect_term()?;
+            variants.push(EnumVariantDecl {
+                name: vname,
+                name_span: vspan.clone(),
+                fields,
+                span: merge_span(&vspan, &end_span),
+            });
+        }
+        let end_tok = self.expect(&TokenKind::RBrace, "`}`")?;
+        self.expect_term()?;
+        Ok(EnumDecl {
+            is_pub: pub_span.is_some(),
+            name,
+            name_span,
+            generics,
+            variants,
+            span: merge_span(&start_span, &end_tok.span),
+        })
+    }
+
+    /// อ่านการประกาศฟังก์ชัน: `func name[T](params) [RetType] [contracts] { ... }`
     fn parse_func_decl(&mut self, pub_span: Option<Span>) -> Result<FuncDecl, Box<Diagnostic>> {
         let kw_tok = self.expect(&TokenKind::KwFunc, "`func`")?;
         let start_span = pub_span.as_ref().unwrap_or(&kw_tok.span).clone();
         let (name, name_span) = self.expect_ident("function name")?;
-        if self.check(&TokenKind::LBracket) {
-            return Err(parse_error(
-                "E0212",
-                "generics_not_supported_in_phase2",
-                self.current().span.clone(),
-                "user-defined generic functions are not supported in Phase 2 (scheduled for Phase 3)",
-                "ยังไม่รองรับการประกาศฟังก์ชัน generic ใน Phase 2 (อยู่ในแผน Phase 3)",
-            ));
-        }
+        let generics = self.parse_generic_params()?;
         let (params, _) = self.parse_param_list(false)?;
-        let return_type = if self.check(&TokenKind::LBrace) {
+        let return_type = if self.check(&TokenKind::LBrace)
+            || matches!(&self.current().kind, TokenKind::Ident(s) if s == "requires" || s == "ensures")
+        {
             None
         } else {
             Some(self.parse_type_expr()?)
         };
+        // ASI อาจใส่ `;` ปิดบรรทัดหัวฟังก์ชันก่อน `requires`/`ensures`/`{`
+        self.skip_semis();
+        let mut contracts = Vec::new();
+        while let TokenKind::Ident(kw) = &self.current().kind {
+            let kind = match kw.as_str() {
+                "requires" => ContractKind::Requires,
+                "ensures" => ContractKind::Ensures,
+                _ => break,
+            };
+            let kw_tok = self.bump();
+            let expr = self.parse_expr(false)?;
+            let span = merge_span(&kw_tok.span, &expr.span);
+            contracts.push(ContractClause { kind, expr, span });
+            if self.check(&TokenKind::Semi) {
+                self.skip_semis();
+            } else if !self.check(&TokenKind::LBrace)
+                && !matches!(&self.current().kind, TokenKind::Ident(s) if s == "requires" || s == "ensures")
+            {
+                self.expect_term()?;
+            }
+            self.skip_semis();
+        }
         let body = self.parse_block()?;
         self.expect_term()?;
         let span = merge_span(&start_span, &body.span);
@@ -335,8 +514,10 @@ impl<'a> Parser<'a> {
             is_pub: pub_span.is_some(),
             name,
             name_span,
+            generics,
             params,
             return_type,
+            contracts,
             body,
             span,
         })
@@ -407,15 +588,7 @@ impl<'a> Parser<'a> {
         let kw_tok = self.expect(&TokenKind::KwType, "`type`")?;
         let start_span = pub_span.as_ref().unwrap_or(&kw_tok.span).clone();
         let (name, name_span) = self.expect_ident("struct name")?;
-        if self.check(&TokenKind::LBracket) {
-            return Err(parse_error(
-                "E0212",
-                "generics_not_supported_in_phase2",
-                self.current().span.clone(),
-                "user-defined generic structs are not supported in Phase 2 (scheduled for Phase 3)",
-                "ยังไม่รองรับการประกาศ struct แบบ generic ใน Phase 2 (อยู่ในแผน Phase 3)",
-            ));
-        }
+        let generics = self.parse_generic_params()?;
         let _ = self.expect(&TokenKind::KwStruct, "`struct`")?;
         let _ = self.expect(&TokenKind::LBrace, "`{`")?;
 
@@ -450,6 +623,7 @@ impl<'a> Parser<'a> {
             is_pub: pub_span.is_some(),
             name,
             name_span,
+            generics,
             fields,
             span,
         })
@@ -593,36 +767,50 @@ impl<'a> Parser<'a> {
                     });
                 }
                 _ => {
-                    return Err(parse_error(
-                        "E0212",
-                        "generics_not_supported_in_phase2",
-                        lbracket_span,
-                        format!(
-                            "generic type `{name}[...]` is not supported in Phase 2 (only built-in `Result`, `SlotMap`, `Handle`, `[]T`)"
-                        ),
-                        format!(
-                            "ยังไม่รองรับชนิด generic `{name}[...]` ใน Phase 2 (รองรับเฉพาะ `Result`, `SlotMap`, `Handle`, `[]T`)"
-                        ),
-                    ));
+                    let _ = lbracket_span;
+                    let _ = self.bump();
+                    let mut args = Vec::new();
+                    while !self.check(&TokenKind::RBracket) {
+                        args.push(self.parse_type_expr()?);
+                        if self.check(&TokenKind::Comma) {
+                            let _ = self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    let close = self.expect(&TokenKind::RBracket, "`]` in generic type")?;
+                    if args.is_empty() {
+                        return Err(parse_error(
+                            "E0212",
+                            "empty_generic_type",
+                            merge_span(&name_span, &close.span),
+                            format!("generic type `{name}[]` requires at least one type argument"),
+                            format!("ชนิด generic `{name}[]` ต้องมี type argument อย่างน้อยหนึ่งตัว"),
+                        ));
+                    }
+                    return Ok(TypeExpr {
+                        kind: TypeKind::UserGeneric { name, args },
+                        span: merge_span(&name_span, &close.span),
+                    });
                 }
             }
         }
-        if name == "testing" && self.check(&TokenKind::Dot) {
+        if self.check(&TokenKind::Dot) {
             let _ = self.bump();
-            let (member, member_span) = self.expect_ident("type name after `testing.`")?;
-            if member == "T" {
-                return Ok(TypeExpr {
-                    kind: TypeKind::Named("testing.T".to_string()),
-                    span: merge_span(&name_span, &member_span),
-                });
+            let (member, member_span) = self.expect_ident("qualified type name")?;
+            if name == "testing" && member != "T" {
+                return Err(parse_error(
+                    "E0151",
+                    "unknown_type",
+                    member_span,
+                    format!("unknown type `testing.{member}` (expected `testing.T`)"),
+                    format!("ไม่รู้จักชนิด `testing.{member}` (คาดว่า `testing.T`)"),
+                ));
             }
-            return Err(parse_error(
-                "E0151",
-                "unknown_type",
-                member_span,
-                format!("unknown type `testing.{member}` (expected `testing.T`)"),
-                format!("ไม่รู้จักชนิด `testing.{member}` (คาดว่า `testing.T`)"),
-            ));
+            return Ok(TypeExpr {
+                kind: TypeKind::Named(format!("{name}.{member}")),
+                span: merge_span(&name_span, &member_span),
+            });
         }
         Ok(TypeExpr {
             kind: TypeKind::Named(name),
@@ -1143,6 +1331,12 @@ impl<'a> Parser<'a> {
                 if allow_struct_lit && self.check(&TokenKind::LBrace) {
                     return self.parse_struct_lit(name, start_span);
                 }
+                if allow_struct_lit
+                    && self.check(&TokenKind::LBracket)
+                    && self.generic_struct_lit_ahead()
+                {
+                    return self.parse_generic_struct_lit(name, start_span);
+                }
                 Ok(Expr {
                     kind: ExprKind::Ident(name),
                     span: start_span,
@@ -1159,6 +1353,22 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::LParen => {
+                // ตรวจจับ pointer cast `(*const T)(expr)` / `(*mut T)(expr)` (`D-024`)
+                if self.pointer_cast_ahead() {
+                    let open = self.bump();
+                    let target = self.parse_type_expr()?;
+                    let _ = self.expect(&TokenKind::RParen, "`)` after pointer cast type")?;
+                    let _ = self.expect(&TokenKind::LParen, "`(` before cast operand")?;
+                    let inner = self.parse_expr(true)?;
+                    let close = self.expect(&TokenKind::RParen, "`)` after cast operand")?;
+                    return Ok(Expr {
+                        kind: ExprKind::PointerCast {
+                            target,
+                            expr: Box::new(inner),
+                        },
+                        span: merge_span(&open.span, &close.span),
+                    });
+                }
                 let _ = self.bump();
                 // ภายในวงเล็บเปิดให้ใช้ StructLit ได้เสมอ แม้จะอยู่กลาง header ของ `if`/`for`
                 let inner = self.parse_expr(true)?;
@@ -1204,6 +1414,88 @@ impl<'a> Parser<'a> {
                 expr: Box::new(inner),
             },
             span: merge_span(&kw.span, &close.span),
+        })
+    }
+
+    /// ตรวจว่า `(` ปัจจุบันเริ่มต้น pointer cast `(*const|mut ...)` หรือไม่
+    fn pointer_cast_ahead(&self) -> bool {
+        matches!(
+            self.tokens.get(self.pos + 1).map(|t| &t.kind),
+            Some(TokenKind::Star)
+        ) && matches!(self.tokens.get(self.pos + 2).map(|t| &t.kind), Some(TokenKind::Ident(s)) if s == "const" || s == "mut")
+    }
+
+    /// ตรวจว่า `Name[...]` ที่ตามด้วย `{` เป็น generic struct literal
+    fn generic_struct_lit_ahead(&self) -> bool {
+        let mut depth = 0i32;
+        let mut i = self.pos;
+        while i < self.tokens.len() {
+            match &self.tokens[i].kind {
+                TokenKind::LBracket => depth += 1,
+                TokenKind::RBracket => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return matches!(
+                            self.tokens.get(i + 1).map(|t| &t.kind),
+                            Some(TokenKind::LBrace)
+                        );
+                    }
+                }
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// อ่าน `Type[Args...] { field: value, ... }`
+    fn parse_generic_struct_lit(
+        &mut self,
+        name: String,
+        start_span: Span,
+    ) -> Result<Expr, Box<Diagnostic>> {
+        let _ = self.expect(&TokenKind::LBracket, "`[`")?;
+        let mut type_args = Vec::new();
+        while !self.check(&TokenKind::RBracket) {
+            type_args.push(self.parse_type_expr()?);
+            if self.check(&TokenKind::Comma) {
+                let _ = self.bump();
+            } else {
+                break;
+            }
+        }
+        let _ = self.expect(&TokenKind::RBracket, "`]` in generic struct literal")?;
+        let _ = self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut fields = Vec::new();
+        while !self.check(&TokenKind::RBrace) {
+            self.skip_semis();
+            if self.check(&TokenKind::RBrace) {
+                break;
+            }
+            let (fname, fspan) = self.expect_ident("field name in struct literal")?;
+            let _ = self.expect(&TokenKind::Colon, "`:`")?;
+            let fval = self.parse_expr(true)?;
+            let span = merge_span(&fspan, &fval.span);
+            fields.push(FieldInit {
+                name: fname,
+                value: fval,
+                span,
+            });
+            if self.check(&TokenKind::Comma) {
+                let _ = self.bump();
+            } else {
+                break;
+            }
+        }
+        let close = self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(Expr {
+            kind: ExprKind::GenericStructLit {
+                name,
+                type_args,
+                fields,
+            },
+            span: merge_span(&start_span, &close.span),
         })
     }
 
@@ -1664,24 +1956,76 @@ func work(xs []u8, m SlotMap[u64], h Handle[u64]) Result[u64, str] {
 
     #[test]
     fn rejects_user_defined_generics_with_e0212() {
+        // Phase 3 (`D-018`) รองรับ generic แบบ declaration; แต่ generic ที่ใช้ความขัดกันหรือขาด type argument ยัง fail-closed
+        assert!(parse_src("package main\ntype Box[T] struct { val T }\n").is_ok());
+        assert!(parse_src("package main\nfunc id[T](x T) T { return x }\n").is_ok());
+        assert!(parse_src("package main\nfunc f(x Custom[i32]) {}\n").is_ok());
         assert_eq!(
-            parse_src("package main\ntype Box[T] struct { val T }\n")
+            parse_src("package main\nfunc f(x Custom[]) {}\n")
                 .unwrap_err()
                 .code,
             "E0212"
         );
+    }
+
+    #[test]
+    fn parses_user_defined_generics_enums_imports_and_contracts() {
+        let src = r#"package main
+import "std/text"
+type Box[T] struct { val T }
+type Shape enum {
+    Unit
+    Circle(i64)
+    Rect(i64, i64)
+}
+func id[T](x T) T requires true ensures true { return x }
+"#;
+        let ast = parse_src(src).unwrap();
+        assert_eq!(ast.imports().len(), 1);
+        assert_eq!(ast.imports()[0].path, "std/text");
+        assert!(matches!(ast.decls()[0], TopDecl::Struct(_)));
+        assert!(matches!(ast.decls()[1], TopDecl::Enum(_)));
+        let TopDecl::Func(f) = &ast.decls()[2] else {
+            panic!("expected func");
+        };
+        assert_eq!(f.generics.len(), 1);
+        assert_eq!(f.contracts.len(), 2);
+        let _ = parse_src("package main\nfunc f(x Custom[i32]) {}\n").unwrap();
         assert_eq!(
-            parse_src("package main\nfunc id[T](x T) T { return x }\n")
+            parse_src("package main\nfunc f(x Custom[]) {}\n")
                 .unwrap_err()
                 .code,
             "E0212"
         );
-        assert_eq!(
-            parse_src("package main\nfunc f(x Custom[i32]) {}\n")
-                .unwrap_err()
-                .code,
-            "E0212"
-        );
+    }
+
+    #[test]
+    fn parses_pointer_cast_and_generic_struct_literal() {
+        let src = r#"package main
+func f(p *mut i32) i32 {
+    q := (*const i32)(p)
+    return *q
+}
+func g() i64 {
+    b := Box[i64] { val: 1 }
+    return b.val
+}
+"#;
+        let ast = parse_src(src).unwrap();
+        let TopDecl::Func(f) = &ast.decls()[0] else {
+            panic!()
+        };
+        let Stmt::ShortVarDecl { value, .. } = &f.body.stmts[0] else {
+            panic!()
+        };
+        assert!(matches!(value.kind, ExprKind::PointerCast { .. }));
+        let TopDecl::Func(g) = &ast.decls()[1] else {
+            panic!()
+        };
+        let Stmt::ShortVarDecl { value, .. } = &g.body.stmts[0] else {
+            panic!()
+        };
+        assert!(matches!(value.kind, ExprKind::GenericStructLit { .. }));
     }
 
     #[test]

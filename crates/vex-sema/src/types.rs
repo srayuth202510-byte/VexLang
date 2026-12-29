@@ -1,6 +1,6 @@
 //! ชนิดข้อมูลและตารางสัญลักษณ์ที่ผ่านการตรวจสอบจาก `vex-sema` (`docs/spec/01-mvp.md` §4)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use vex_diag::Span;
 use vex_parser::ParamMode;
 
@@ -12,9 +12,20 @@ pub enum BuildProfile {
 }
 
 /// ตัวเลือกสำหรับการตรวจ semantic
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckOptions {
     pub profile: BuildProfile,
+    /// `Some(set)` เมื่อตรวจใน project mode (`vex.toml`); `None` = single-file mode
+    pub allowed_capabilities: Option<BTreeSet<String>>,
+}
+
+impl CheckOptions {
+    /// กำหนดชุด capability ที่อนุญาตจาก manifest (`D-019`)
+    #[must_use]
+    pub fn with_capabilities(mut self, caps: BTreeSet<String>) -> Self {
+        self.allowed_capabilities = Some(caps);
+        self
+    }
 }
 
 impl CheckOptions {
@@ -23,6 +34,7 @@ impl CheckOptions {
     pub const fn dev() -> Self {
         Self {
             profile: BuildProfile::Dev,
+            allowed_capabilities: None,
         }
     }
 
@@ -31,6 +43,7 @@ impl CheckOptions {
     pub const fn release() -> Self {
         Self {
             profile: BuildProfile::Release,
+            allowed_capabilities: None,
         }
     }
 }
@@ -61,6 +74,7 @@ pub enum Type {
     Handle(Box<Type>),
     TestingT,
     Struct(String),
+    Enum(String),
 }
 
 impl Type {
@@ -174,6 +188,8 @@ impl Type {
             Self::Result { ok, err } => {
                 ok.can_hold_region_ref(structs) || err.can_hold_region_ref(structs)
             }
+            // enum อาจเก็บ slice/str/pointer ใน variant ได้ — conservative fail-safe
+            Self::Enum(_) => true,
             Self::Struct(name) => structs.get(name).is_some_and(|info| {
                 info.fields
                     .iter()
@@ -223,7 +239,7 @@ impl Type {
             | Self::ConstPtr(_)
             | Self::MutPtr(_)
             | Self::Handle(_) => true,
-            Self::Slice(_) | Self::SlotMap(_) | Self::TestingT => false,
+            Self::Slice(_) | Self::SlotMap(_) | Self::TestingT | Self::Enum(_) => false,
             Self::Result { ok, err } => ok.is_copy(structs) && err.is_copy(structs),
             Self::Struct(name) => structs.get(name).is_some_and(|info| {
                 // ป้องกัน recursion กรณี struct ผิดพลาดก่อนผ่านการตรวจวงจร
@@ -260,7 +276,7 @@ impl Type {
             Self::SlotMap(elem) => format!("SlotMap[{}]", elem.display_name()),
             Self::Handle(elem) => format!("Handle[{}]", elem.display_name()),
             Self::TestingT => "testing.T".to_string(),
-            Self::Struct(name) => name.clone(),
+            Self::Struct(name) | Self::Enum(name) => name.clone(),
         }
     }
 }
@@ -284,6 +300,23 @@ pub struct StructInfo {
     pub span: Span,
 }
 
+/// ข้อมูล variant ของ enum (`D-018`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumVariantInfo {
+    pub name: String,
+    pub fields: Vec<Type>,
+    pub span: Span,
+}
+
+/// ข้อมูล tagged union `enum` ที่ผ่านการตรวจแล้ว
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumInfo {
+    pub name: String,
+    pub is_pub: bool,
+    pub variants: Vec<EnumVariantInfo>,
+    pub span: Span,
+}
+
 /// ลายเซ็น (signature) ของฟังก์ชันและฟังก์ชัน `extern "C"`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuncSig {
@@ -301,20 +334,27 @@ pub struct FuncSig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedProgram {
     structs: BTreeMap<String, StructInfo>,
+    enums: BTreeMap<String, EnumInfo>,
     functions: BTreeMap<String, FuncSig>,
     profile: BuildProfile,
+    /// capability ที่ผู้ใช้ประกาศใน `vex.toml` (`D-019`); `None` = single-file mode
+    allowed_capabilities: Option<BTreeSet<String>>,
 }
 
 impl CheckedProgram {
     pub(crate) fn new(
         structs: BTreeMap<String, StructInfo>,
+        enums: BTreeMap<String, EnumInfo>,
         functions: BTreeMap<String, FuncSig>,
         profile: BuildProfile,
+        allowed_capabilities: Option<BTreeSet<String>>,
     ) -> Self {
         Self {
             structs,
+            enums,
             functions,
             profile,
+            allowed_capabilities,
         }
     }
 
@@ -324,8 +364,27 @@ impl CheckedProgram {
     }
 
     #[must_use]
+    pub fn enums(&self) -> &BTreeMap<String, EnumInfo> {
+        &self.enums
+    }
+
+    #[must_use]
     pub fn functions(&self) -> &BTreeMap<String, FuncSig> {
         &self.functions
+    }
+
+    /// capability ที่อนุญาต (`None` = single-file mode ไม่จำกัด)
+    #[must_use]
+    pub fn allowed_capabilities(&self) -> Option<&BTreeSet<String>> {
+        self.allowed_capabilities.as_ref()
+    }
+
+    /// ตรวจสิทธิ์ capability แบบ fail-closed (`D-019`)
+    #[must_use]
+    pub fn has_capability(&self, cap: &str) -> bool {
+        self.allowed_capabilities
+            .as_ref()
+            .is_none_or(|set| set.contains(cap))
     }
 
     #[must_use]

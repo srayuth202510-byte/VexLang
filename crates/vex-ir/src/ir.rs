@@ -22,6 +22,10 @@ pub struct SlotId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StructId(pub u32);
 
+/// ตัวระบุ `enum` ในตารางโมดูล (`D-018`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EnumId(pub u32);
+
 /// ตัวระบุฟังก์ชันภาษา Vex ในตารางโมดูล
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FuncId(pub u32);
@@ -59,6 +63,7 @@ pub enum IrType {
     Slice,
     Result(ResultId),
     Struct(StructId),
+    Enum(EnumId),
     Void,
 }
 
@@ -105,12 +110,17 @@ impl IrType {
     /// คำนวณ `(size, align)` หน่วยเป็นไบต์ตามการจัดวางแบบ C (เป้าหมาย 64-bit)
     #[must_use]
     pub fn size_and_align(self, structs: &[IrStruct]) -> (u32, u32) {
-        self.size_and_align_with(structs, &[])
+        self.size_and_align_with(structs, &[], &[])
     }
 
-    /// คำนวณ `(size, align)` โดยรองรับตาราง layout ของ `Result[T, E]` ด้วย
+    /// คำนวณ `(size, align)` โดยรองรับตาราง layout ของ `Result[T, E]` และ `enum` ด้วย
     #[must_use]
-    pub fn size_and_align_with(self, structs: &[IrStruct], results: &[IrResult]) -> (u32, u32) {
+    pub fn size_and_align_with(
+        self,
+        structs: &[IrStruct],
+        results: &[IrResult],
+        enums: &[IrEnum],
+    ) -> (u32, u32) {
         match self {
             Self::Void => (0, 1),
             Self::I8 | Self::U8 | Self::Bool => (1, 1),
@@ -125,6 +135,9 @@ impl IrType {
             Self::Struct(id) => structs
                 .get(id.0 as usize)
                 .map_or((0, 1), |st| (st.size, st.align)),
+            Self::Enum(id) => enums
+                .get(id.0 as usize)
+                .map_or((0, 1), |en| (en.size, en.align)),
         }
     }
 
@@ -158,6 +171,8 @@ impl IrType {
             Type::TestingT => Some(Self::U64),
             Type::Result { .. } => None,
             Type::Struct(name) => struct_ids.get(name).copied().map(Self::Struct),
+            // Enum ถูก resolve ใน ModuleLowerer เช่นเดียวกับ Result
+            Type::Enum(_) => None,
         }
     }
 }
@@ -225,6 +240,27 @@ pub struct IrResult {
     pub payload_offset: u32,
     pub size: u32,
     pub align: u32,
+}
+
+/// หนึ่ง variant ของ `enum` พร้อม offset ของแต่ละฟิลด์
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrEnumVariant {
+    pub name: String,
+    pub tag: u32,
+    pub fields: Vec<IrType>,
+    pub field_offsets: Vec<u32>,
+}
+
+/// Layout ของ `enum` แบบ tagged union (`tag: u8` offset 0 + payload)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrEnum {
+    pub id: EnumId,
+    pub name: String,
+    pub variants: Vec<IrEnumVariant>,
+    pub payload_offset: u32,
+    pub size: u32,
+    pub align: u32,
+    pub span: Span,
 }
 
 /// ลายเซ็นฟังก์ชัน `extern "C"` ระดับ IR
@@ -332,6 +368,17 @@ pub enum IrInstKind {
     StructInit {
         struct_id: StructId,
         fields: Vec<ValueId>,
+    },
+    /// สร้างค่า `enum` ตาม variant (tag = ลำดับ variant)
+    EnumInit {
+        enum_id: EnumId,
+        variant: u32,
+        fields: Vec<ValueId>,
+    },
+    /// อ่าน tag (`u32`) ของ `enum`
+    EnumTag {
+        val: ValueId,
+        enum_id: EnumId,
     },
     FieldGet {
         base: ValueId,

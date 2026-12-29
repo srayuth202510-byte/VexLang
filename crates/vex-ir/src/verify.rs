@@ -13,7 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use vex_diag::{Diagnostic, Severity, Span};
 use vex_sema::BuildProfile;
 
-use crate::ir::{IrFunction, IrInst, IrInstKind, IrTerminator, IrType, RawIrModule, ValueId};
+use crate::ir::{
+    IrEnum, IrFunction, IrInst, IrInstKind, IrTerminator, IrType, RawIrModule, ValueId,
+};
 
 /// บริบทการตรวจของฟังก์ชันหนึ่ง (เก็บ def_map และ CFG dominator sets)
 struct FnCheckCtx<'f> {
@@ -24,8 +26,14 @@ struct FnCheckCtx<'f> {
 
 /// ตรวจโมดูล IR ทั้งหมดแล้วคืนรายการข้อผิดพลาด (ว่าง = ผ่านทุก invariant)
 pub(crate) fn verify_raw_module(raw: &RawIrModule) -> Vec<Diagnostic> {
+    verify_raw_module_with_enums(raw, &[])
+}
+
+/// ตรวจ IR รวม enum table (ใช้โดย `vex-ir::lower` เมื่อ lowering enum)
+pub(crate) fn verify_raw_module_with_enums(raw: &RawIrModule, enums: &[IrEnum]) -> Vec<Diagnostic> {
     let mut verifier = Verifier {
         raw,
+        enums,
         diagnostics: Vec::new(),
     };
     verifier.verify();
@@ -34,6 +42,7 @@ pub(crate) fn verify_raw_module(raw: &RawIrModule) -> Vec<Diagnostic> {
 
 struct Verifier<'a> {
     raw: &'a RawIrModule,
+    enums: &'a [IrEnum],
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -451,6 +460,79 @@ impl<'a> Verifier<'a> {
                         format!("struct id {} เกินขอบเขต", struct_id.0),
                     );
                 }
+            }
+            IrInstKind::EnumInit {
+                enum_id,
+                variant,
+                fields,
+            } => {
+                if let Some(en) = self.enums.get(enum_id.0 as usize).cloned() {
+                    if let Some(v) = en.variants.get(*variant as usize).cloned() {
+                        if fields.len() != v.fields.len() {
+                            self.emit(
+                                "E0301",
+                                "ir_enum_init_arity",
+                                span,
+                                format!(
+                                    "EnumInit `{}.{}` expects {} fields, found {}",
+                                    en.name,
+                                    v.name,
+                                    v.fields.len(),
+                                    fields.len()
+                                ),
+                                format!(
+                                    "EnumInit `{}.{}` ต้องการ {} ฟิลด์ แต่พบ {}",
+                                    en.name,
+                                    v.name,
+                                    v.fields.len(),
+                                    fields.len()
+                                ),
+                            );
+                        } else {
+                            for (val, expected_ty) in fields.iter().zip(v.fields.iter()) {
+                                if let Some(vt) =
+                                    self.check_value_use(ctx, *val, b_idx, use_pos, span)
+                                {
+                                    self.verify_type_eq(vt, *expected_ty, span, "EnumInit.field");
+                                }
+                            }
+                        }
+                    } else {
+                        self.emit(
+                            "E0301",
+                            "ir_invalid_enum_variant",
+                            span,
+                            format!("enum `{}` has no variant index {variant}", en.name),
+                            format!("enum `{}` ไม่มี variant ลำดับ {variant}", en.name),
+                        );
+                    }
+                    self.verify_type_eq(inst.result_ty, IrType::Enum(*enum_id), span, "EnumInit");
+                } else if !self.enums.is_empty() {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_enum_id",
+                        span,
+                        format!("enum id {} out of bounds", enum_id.0),
+                        format!("enum id {} เกินขอบเขต", enum_id.0),
+                    );
+                }
+            }
+            IrInstKind::EnumTag { val, enum_id } => {
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Enum(*enum_id), span, "EnumTag.val");
+                }
+                if (enum_id.0 as usize) >= self.enums.len()
+                    && !self.enums.is_empty()
+                {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_enum_id",
+                        span,
+                        format!("enum id {} out of bounds", enum_id.0),
+                        format!("enum id {} เกินขอบเขต", enum_id.0),
+                    );
+                }
+                self.verify_type_eq(inst.result_ty, IrType::U32, span, "EnumTag.result");
             }
             IrInstKind::FieldGet {
                 base,

@@ -4,15 +4,20 @@
 //! [`TypedAst`] เป็นชนิดที่สร้างได้ทางเดียวผ่าน [`check`] หรือ [`check_with_options`] เท่านั้น (`P8`)
 
 mod ownership;
+mod transform;
 mod types;
 
-pub use types::{BuildProfile, CheckOptions, CheckedProgram, FieldInfo, FuncSig, StructInfo, Type};
+pub use types::{
+    BuildProfile, CheckOptions, CheckedProgram, EnumInfo, EnumVariantInfo, FieldInfo, FuncSig,
+    StructInfo, Type,
+};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use vex_diag::{Diagnostic, Severity, Span, SuggestedEdit};
 use vex_parser::{
-    Ast, BinaryOp, Block, CallArg, DeferBody, ElseBranch, Expr, ExprKind, ExternBlock, ForStmt,
-    FuncDecl, IfStmt, ParamMode, Stmt, StructDecl, TopDecl, TypeExpr, TypeKind, UnaryOp, Unchecked,
+    Ast, BinaryOp, Block, CallArg, DeferBody, ElseBranch, EnumDecl, Expr, ExprKind, ExternBlock,
+    ForStmt, FuncDecl, IfStmt, ParamMode, Stmt, StructDecl, TopDecl, TypeExpr, TypeKind, UnaryOp,
+    Unchecked,
 };
 
 /// ชื่อ alias ที่ชัดเจนสำหรับ AST ซึ่งผ่านทั้ง Type-Check และ Ownership/Exclusivity (`D-013`)
@@ -64,6 +69,11 @@ impl TypedAst {
     #[must_use]
     pub fn structs(&self) -> &BTreeMap<String, StructInfo> {
         self.program.structs()
+    }
+
+    #[must_use]
+    pub fn enums(&self) -> &BTreeMap<String, EnumInfo> {
+        self.program.enums()
     }
 
     #[must_use]
@@ -128,14 +138,32 @@ fn typecheck(
         }]);
     }
 
+    let package = ast.package().to_string();
+    let package_span = ast.package_span().clone();
+    let imports = ast.imports().to_vec();
+    let file_span = ast.span().clone();
+
+    let allowed_caps_before = options.allowed_capabilities.clone();
+    let profile_before = options.profile;
     let mut checker = Checker::new(options);
     checker.pass1_collect_decls(ast.decls());
     checker.check_recursive_structs();
-    checker.pass2_check_bodies(ast.decls());
+    let concrete_decls = checker.pass2_check_bodies(ast.decls());
 
     if checker.diagnostics.is_empty() {
-        let program = CheckedProgram::new(checker.structs, checker.functions, options.profile);
-        Ok(TypeCheckedAst { ast, program })
+        let concrete_ast =
+            Ast::from_parts_unchecked(package, package_span, imports, concrete_decls, file_span);
+        let program = CheckedProgram::new(
+            checker.structs,
+            checker.enums,
+            checker.functions,
+            profile_before,
+            allowed_caps_before,
+        );
+        Ok(TypeCheckedAst {
+            ast: concrete_ast,
+            program,
+        })
     } else {
         dedupe_diagnostics(&mut checker.diagnostics);
         Err(checker.diagnostics)
@@ -158,7 +186,20 @@ struct VarBinding {
 struct Checker {
     options: CheckOptions,
     structs: BTreeMap<String, StructInfo>,
+    enums: BTreeMap<String, EnumInfo>,
     functions: BTreeMap<String, FuncSig>,
+    generic_structs: BTreeMap<String, StructDecl>,
+    generic_enums: BTreeMap<String, EnumDecl>,
+    generic_funcs: BTreeMap<String, FuncDecl>,
+    /// เก็บ concrete type arguments ของ generic type ที่ instantiate แล้ว (สำหรับ structural unification)
+    generic_type_args: BTreeMap<String, Vec<Type>>,
+    /// specialization ที่รอตรวจ body (deterministic queue)
+    pending_funcs: BTreeMap<String, FuncDecl>,
+    pending_order: VecDeque<String>,
+    /// กัน instantiation recursion ไม่สิ้นสุด
+    instantiating_types: BTreeSet<String>,
+    /// rewrite ของ specialization ที่กำลังตรวจอยู่
+    rewrites: transform::Rewrites,
     scopes: Vec<BTreeMap<String, VarBinding>>,
     loop_depth: usize,
     defer_depth: usize,
@@ -173,7 +214,16 @@ impl Checker {
         Self {
             options,
             structs: BTreeMap::new(),
+            enums: BTreeMap::new(),
             functions: BTreeMap::new(),
+            generic_structs: BTreeMap::new(),
+            generic_enums: BTreeMap::new(),
+            generic_funcs: BTreeMap::new(),
+            generic_type_args: BTreeMap::new(),
+            pending_funcs: BTreeMap::new(),
+            pending_order: VecDeque::new(),
+            instantiating_types: BTreeSet::new(),
+            rewrites: transform::Rewrites::new(),
             scopes: Vec::new(),
             loop_depth: 0,
             defer_depth: 0,
@@ -280,53 +330,314 @@ impl Checker {
         });
     }
 
-    /// Pass 1: เก็บชื่อ `struct`, resolve ฟิลด์ และเก็บ signature ของ `func` / `extern "C"`
-    fn pass1_collect_decls(&mut self, decls: &[TopDecl]) {
-        // รอบแรกเก็บเฉพาะชื่อ struct ก่อนเพื่อให้ฟิลด์อ้างถึง struct ที่ประกาศทีหลังได้
-        for decl in decls {
-            if let TopDecl::Struct(st) = decl {
-                if Type::from_primitive_name(&st.name).is_some() {
-                    self.emit(
-                        "E0201",
-                        "shadow_primitive_type",
-                        st.name_span.clone(),
-                        format!("struct name `{}` cannot shadow a primitive type", st.name),
-                        format!("ชื่อ struct `{}` ซ้ำกับชนิดพื้นฐานของภาษาไม่ได้", st.name),
-                    );
-                    continue;
+    /// ตรวจ capability ของ project mode (`D-019`) แบบ fail-closed (`E0242`)
+    fn require_capability(&mut self, cap: &str, span: &Span, what_en: &str, what_th: &str) {
+        let Some(allowed) = &self.options.allowed_capabilities else {
+            return;
+        };
+        if allowed.contains(cap) {
+            return;
+        }
+        let edit = SuggestedEdit {
+            span: span.clone(),
+            replacement: format!("/* add \"{cap}\" to capabilities in vex.toml */"),
+            description: format!("เพิ่ม capability `{cap}` ใน `vex.toml`"),
+        };
+        self.emit_with_edits(
+            "E0242",
+            "capability_denied",
+            span.clone(),
+            format!("capability `{cap}` is required for {what_en} (add to vex.toml capabilities)"),
+            format!("ต้องมี capability `{cap}` สำหรับ{what_th} (เพิ่มใน vex.toml)"),
+            vec![edit],
+        );
+    }
+
+    /// ตรวจชื่อ generic parameter ซ้ำและชนิดใน template โดยไม่ instantiate
+    fn validate_generic_type_expr(&mut self, ty: &TypeExpr, params: &BTreeSet<String>) {
+        match &ty.kind {
+            TypeKind::Named(name) => {
+                if params.contains(name)
+                    || name == "testing.T"
+                    || Type::from_primitive_name(name).is_some()
+                    || self.structs.contains_key(name)
+                    || self.enums.contains_key(name)
+                    || self.generic_structs.contains_key(name)
+                    || self.generic_enums.contains_key(name)
+                {
+                    return;
                 }
-                if self.structs.contains_key(&st.name) {
+                self.emit(
+                    "E0201",
+                    "unknown_type",
+                    ty.span.clone(),
+                    format!("unknown type `{name}`"),
+                    format!("ไม่รู้จักชนิดข้อมูล `{name}`"),
+                );
+            }
+            TypeKind::ConstPtr(inner)
+            | TypeKind::MutPtr(inner)
+            | TypeKind::Slice(inner)
+            | TypeKind::SlotMap(inner)
+            | TypeKind::Handle(inner) => self.validate_generic_type_expr(inner, params),
+            TypeKind::Result { ok, err } => {
+                self.validate_generic_type_expr(ok, params);
+                self.validate_generic_type_expr(err, params);
+                if matches!(&err.kind, TypeKind::Named(n) if n == "void") {
                     self.emit(
-                        "E0201",
-                        "duplicate_struct",
-                        st.name_span.clone(),
-                        format!("duplicate struct declaration `{}`", st.name),
-                        format!("พบการประกาศ struct `{}` ซ้ำ", st.name),
+                        "E0202",
+                        "invalid_result_error_type",
+                        err.span.clone(),
+                        "`Result[T, E]` error type `E` cannot be `void`",
+                        "ชนิดข้อผิดพลาด `E` ใน `Result[T, E]` เป็น `void` ไม่ได้",
                     );
-                    continue;
                 }
-                self.structs.insert(
-                    st.name.clone(),
-                    StructInfo {
-                        name: st.name.clone(),
-                        is_pub: st.is_pub,
-                        fields: Vec::new(),
-                        span: st.span.clone(),
-                    },
+            }
+            TypeKind::UserGeneric { name, args } => {
+                for a in args {
+                    self.validate_generic_type_expr(a, params);
+                }
+                let expected = self
+                    .generic_structs
+                    .get(name)
+                    .map(|d| d.generics.len())
+                    .or_else(|| self.generic_enums.get(name).map(|d| d.generics.len()));
+                match expected {
+                    Some(n) if n != args.len() => {
+                        self.emit(
+                            "E0212",
+                            "generic_arity_mismatch",
+                            ty.span.clone(),
+                            format!(
+                                "generic type `{name}` expects {n} type argument(s), found {}",
+                                args.len()
+                            ),
+                            format!(
+                                "ชนิด generic `{name}` ต้องการ type argument {n} ตัว แต่พบ {}",
+                                args.len()
+                            ),
+                        );
+                    }
+                    Some(_) => {}
+                    None => self.emit(
+                        "E0201",
+                        "unknown_type",
+                        ty.span.clone(),
+                        format!("unknown generic type `{name}`"),
+                        format!("ไม่รู้จักชนิด generic `{name}`"),
+                    ),
+                }
+            }
+        }
+    }
+
+    fn validate_generic_params(
+        &mut self,
+        generics: &[vex_parser::GenericParam],
+    ) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for g in generics {
+            if !out.insert(g.name.clone()) {
+                self.emit(
+                    "E0201",
+                    "duplicate_generic_param",
+                    g.span.clone(),
+                    format!("duplicate generic type parameter `{}`", g.name),
+                    format!("พบ generic type parameter `{}` ซ้ำ", g.name),
                 );
             }
         }
+        out
+    }
 
-        // รอบสอง resolve ฟิลด์ของ struct และ signature ของฟังก์ชัน
+    /// Pass 1: เก็บชื่อ type (struct/enum/generic template), resolve ฟิลด์/variant และ signature
+    fn pass1_collect_decls(&mut self, decls: &[TopDecl]) {
+        // รอบที่ 1: เก็บชื่อทั้งหมดก่อนเพื่อให้อ้างถึงกันได้ทั้งไฟล์ (รวม generic templates)
         for decl in decls {
             match decl {
-                TopDecl::Struct(st) => self.resolve_struct_fields(st),
+                TopDecl::Struct(st) if st.generics.is_empty() => {
+                    if Type::from_primitive_name(&st.name).is_some() {
+                        self.emit(
+                            "E0201",
+                            "shadow_primitive_type",
+                            st.name_span.clone(),
+                            format!("struct name `{}` cannot shadow a primitive type", st.name),
+                            format!("ชื่อ struct `{}` ซ้ำกับชนิดพื้นฐานของภาษาไม่ได้", st.name),
+                        );
+                        continue;
+                    }
+                    if self.name_exists(&st.name) {
+                        self.emit(
+                            "E0201",
+                            "duplicate_struct",
+                            st.name_span.clone(),
+                            format!("duplicate struct declaration `{}`", st.name),
+                            format!("พบการประกาศ struct `{}` ซ้ำ", st.name),
+                        );
+                        continue;
+                    }
+                    self.structs.insert(
+                        st.name.clone(),
+                        StructInfo {
+                            name: st.name.clone(),
+                            is_pub: st.is_pub,
+                            fields: Vec::new(),
+                            span: st.span.clone(),
+                        },
+                    );
+                }
+                TopDecl::Struct(st) => {
+                    if self.name_exists(&st.name) {
+                        self.emit(
+                            "E0201",
+                            "duplicate_struct",
+                            st.name_span.clone(),
+                            format!("duplicate generic struct declaration `{}`", st.name),
+                            format!("พบการประกาศ generic struct `{}` ซ้ำ", st.name),
+                        );
+                    } else {
+                        self.generic_structs.insert(st.name.clone(), st.clone());
+                    }
+                }
+                TopDecl::Enum(en) if en.generics.is_empty() => {
+                    if self.name_exists(&en.name) {
+                        self.emit(
+                            "E0201",
+                            "duplicate_enum",
+                            en.name_span.clone(),
+                            format!("duplicate enum declaration `{}`", en.name),
+                            format!("พบการประกาศ enum `{}` ซ้ำ", en.name),
+                        );
+                        continue;
+                    }
+                    self.enums.insert(
+                        en.name.clone(),
+                        EnumInfo {
+                            name: en.name.clone(),
+                            is_pub: en.is_pub,
+                            variants: Vec::new(),
+                            span: en.span.clone(),
+                        },
+                    );
+                }
+                TopDecl::Enum(en) => {
+                    if self.name_exists(&en.name) {
+                        self.emit(
+                            "E0201",
+                            "duplicate_enum",
+                            en.name_span.clone(),
+                            format!("duplicate generic enum declaration `{}`", en.name),
+                            format!("พบการประกาศ generic enum `{}` ซ้ำ", en.name),
+                        );
+                    } else {
+                        self.generic_enums.insert(en.name.clone(), en.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // รอบที่ 2: resolve field/variant และ signature
+        for decl in decls {
+            match decl {
+                TopDecl::Struct(st) if st.generics.is_empty() => self.resolve_struct_fields(st),
+                TopDecl::Struct(st) => {
+                    let params = self.validate_generic_params(&st.generics);
+                    let mut seen = BTreeSet::new();
+                    for field in &st.fields {
+                        if !seen.insert(field.name.clone()) {
+                            self.emit(
+                                "E0201",
+                                "duplicate_field",
+                                field.span.clone(),
+                                format!("duplicate field `{}` in struct `{}`", field.name, st.name),
+                                format!("พบฟิลด์ `{}` ซ้ำใน struct `{}`", field.name, st.name),
+                            );
+                        }
+                        self.validate_generic_type_expr(&field.ty, &params);
+                    }
+                }
+                TopDecl::Enum(en) if en.generics.is_empty() => self.resolve_enum_variants(en),
+                TopDecl::Enum(en) => {
+                    let params = self.validate_generic_params(&en.generics);
+                    let mut seen = BTreeSet::new();
+                    for v in &en.variants {
+                        if !seen.insert(v.name.clone()) {
+                            self.emit(
+                                "E0201",
+                                "duplicate_variant",
+                                v.name_span.clone(),
+                                format!("duplicate variant `{}` in enum `{}`", v.name, en.name),
+                                format!("พบ variant `{}` ซ้ำใน enum `{}`", v.name, en.name),
+                            );
+                        }
+                        for fty in &v.fields {
+                            if matches!(&fty.kind, TypeKind::Named(n) if n == "void") {
+                                self.emit(
+                                    "E0202",
+                                    "invalid_variant_field_type",
+                                    fty.span.clone(),
+                                    "enum variant field cannot have type `void`",
+                                    "ฟิลด์ของ enum variant ใช้ชนิด `void` ไม่ได้",
+                                );
+                            }
+                            self.validate_generic_type_expr(fty, &params);
+                        }
+                    }
+                }
                 TopDecl::Func(func) => self.register_func_sig(func),
                 TopDecl::Extern(ext) => self.register_extern_block(ext),
             }
         }
     }
 
+    fn name_exists(&self, name: &str) -> bool {
+        self.structs.contains_key(name)
+            || self.enums.contains_key(name)
+            || self.generic_structs.contains_key(name)
+            || self.generic_enums.contains_key(name)
+    }
+
+    fn resolve_enum_variants(&mut self, en: &EnumDecl) {
+        let mut seen = BTreeSet::new();
+        let mut variants = Vec::new();
+        for v in &en.variants {
+            if !seen.insert(v.name.clone()) {
+                self.emit(
+                    "E0201",
+                    "duplicate_variant",
+                    v.name_span.clone(),
+                    format!("duplicate variant `{}` in enum `{}`", v.name, en.name),
+                    format!("พบ variant `{}` ซ้ำใน enum `{}`", v.name, en.name),
+                );
+                continue;
+            }
+            let mut fields = Vec::new();
+            for fty in &v.fields {
+                if let Some(t) = self.resolve_type_expr(fty) {
+                    if t == Type::Void {
+                        self.emit(
+                            "E0202",
+                            "invalid_variant_field_type",
+                            fty.span.clone(),
+                            "enum variant field cannot have type `void`",
+                            "ฟิลด์ของ enum variant ใช้ชนิด `void` ไม่ได้",
+                        );
+                    } else {
+                        fields.push(t);
+                    }
+                }
+            }
+            variants.push(EnumVariantInfo {
+                name: v.name.clone(),
+                fields,
+                span: v.span.clone(),
+            });
+        }
+        if let Some(info) = self.enums.get_mut(&en.name) {
+            info.variants = variants;
+        }
+    }
     fn resolve_struct_fields(&mut self, st: &StructDecl) {
         let mut seen = BTreeSet::new();
         let mut fields = Vec::new();
@@ -366,7 +677,30 @@ impl Checker {
     }
 
     fn register_func_sig(&mut self, func: &FuncDecl) {
-        if self.functions.contains_key(&func.name) {
+        if !func.generics.is_empty() {
+            if self.functions.contains_key(&func.name)
+                || self.generic_funcs.contains_key(&func.name)
+            {
+                self.emit(
+                    "E0201",
+                    "duplicate_function",
+                    func.name_span.clone(),
+                    format!("duplicate function declaration `{}`", func.name),
+                    format!("พบการประกาศฟังก์ชัน `{}` ซ้ำ", func.name),
+                );
+            } else {
+                let params = self.validate_generic_params(&func.generics);
+                for p in &func.params {
+                    self.validate_generic_type_expr(&p.ty, &params);
+                }
+                if let Some(rt) = &func.return_type {
+                    self.validate_generic_type_expr(rt, &params);
+                }
+                self.generic_funcs.insert(func.name.clone(), func.clone());
+            }
+            return;
+        }
+        if self.functions.contains_key(&func.name) || self.generic_funcs.contains_key(&func.name) {
             self.emit(
                 "E0201",
                 "duplicate_function",
@@ -427,6 +761,12 @@ impl Checker {
     }
 
     fn register_extern_block(&mut self, ext: &ExternBlock) {
+        self.require_capability(
+            "ffi",
+            &ext.span,
+            "`extern \"C\"` declarations",
+            "การประกาศ `extern \"C\"`",
+        );
         if ext.abi != "C" {
             self.emit(
                 "E0211",
@@ -486,6 +826,8 @@ impl Checker {
                     Some(prim)
                 } else if self.structs.contains_key(name) {
                     Some(Type::Struct(name.clone()))
+                } else if self.enums.contains_key(name) {
+                    Some(Type::Enum(name.clone()))
                 } else {
                     self.emit(
                         "E0201",
@@ -529,7 +871,204 @@ impl Checker {
             TypeKind::Handle(elem) => self
                 .resolve_type_expr(elem)
                 .map(|t| Type::Handle(Box::new(t))),
+            TypeKind::UserGeneric { name, args } => {
+                let mut arg_types = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_types.push(self.resolve_type_expr(a)?);
+                }
+                let args_exprs: Vec<TypeExpr> = arg_types
+                    .iter()
+                    .map(|t| Self::type_to_type_expr(t, ty_expr.span.clone()))
+                    .collect();
+                self.instantiate_generic_type(name, &arg_types, &args_exprs, &ty_expr.span)
+            }
         }
+    }
+
+    /// แปลง `Type` กลับเป็น `TypeExpr` สำหรับสร้าง specialization (ใช้ span ต้นทาง)
+    fn type_to_type_expr(ty: &Type, span: Span) -> TypeExpr {
+        let kind = match ty {
+            Type::I8 => TypeKind::Named("i8".to_string()),
+            Type::I16 => TypeKind::Named("i16".to_string()),
+            Type::I32 => TypeKind::Named("i32".to_string()),
+            Type::I64 => TypeKind::Named("i64".to_string()),
+            Type::Isize => TypeKind::Named("isize".to_string()),
+            Type::U8 => TypeKind::Named("u8".to_string()),
+            Type::U16 => TypeKind::Named("u16".to_string()),
+            Type::U32 => TypeKind::Named("u32".to_string()),
+            Type::U64 => TypeKind::Named("u64".to_string()),
+            Type::Usize => TypeKind::Named("usize".to_string()),
+            Type::F32 => TypeKind::Named("f32".to_string()),
+            Type::F64 => TypeKind::Named("f64".to_string()),
+            Type::Bool => TypeKind::Named("bool".to_string()),
+            Type::Str => TypeKind::Named("str".to_string()),
+            Type::Void => TypeKind::Named("void".to_string()),
+            Type::TestingT => TypeKind::Named("testing.T".to_string()),
+            Type::Struct(name) | Type::Enum(name) => TypeKind::Named(name.clone()),
+            Type::ConstPtr(inner) => {
+                TypeKind::ConstPtr(Box::new(Self::type_to_type_expr(inner, span.clone())))
+            }
+            Type::MutPtr(inner) => {
+                TypeKind::MutPtr(Box::new(Self::type_to_type_expr(inner, span.clone())))
+            }
+            Type::Slice(elem) => {
+                TypeKind::Slice(Box::new(Self::type_to_type_expr(elem, span.clone())))
+            }
+            Type::Result { ok, err } => TypeKind::Result {
+                ok: Box::new(Self::type_to_type_expr(ok, span.clone())),
+                err: Box::new(Self::type_to_type_expr(err, span.clone())),
+            },
+            Type::SlotMap(elem) => {
+                TypeKind::SlotMap(Box::new(Self::type_to_type_expr(elem, span.clone())))
+            }
+            Type::Handle(elem) => {
+                TypeKind::Handle(Box::new(Self::type_to_type_expr(elem, span.clone())))
+            }
+        };
+        TypeExpr { kind, span }
+    }
+
+    fn mangle_generic_name(name: &str, args: &[Type]) -> String {
+        let joined = args
+            .iter()
+            .map(Type::display_name)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{name}${joined}")
+    }
+
+    fn instantiate_generic_type(
+        &mut self,
+        name: &str,
+        arg_types: &[Type],
+        arg_exprs: &[TypeExpr],
+        span: &Span,
+    ) -> Option<Type> {
+        let is_struct = self.generic_structs.contains_key(name);
+        let is_enum = self.generic_enums.contains_key(name);
+        if !is_struct && !is_enum {
+            self.emit(
+                "E0201",
+                "unknown_type",
+                span.clone(),
+                format!("unknown generic type `{name}`"),
+                format!("ไม่รู้จักชนิด generic `{name}`"),
+            );
+            return None;
+        }
+        let params_len = if is_struct {
+            self.generic_structs
+                .get(name)
+                .map_or(0, |d| d.generics.len())
+        } else {
+            self.generic_enums.get(name).map_or(0, |d| d.generics.len())
+        };
+        if params_len != arg_types.len() {
+            self.emit(
+                "E0212",
+                "generic_arity_mismatch",
+                span.clone(),
+                format!(
+                    "generic type `{name}` expects {params_len} type argument(s), found {}",
+                    arg_types.len()
+                ),
+                format!(
+                    "ชนิด generic `{name}` ต้องการ type argument {params_len} ตัว แต่พบ {}",
+                    arg_types.len()
+                ),
+            );
+            return None;
+        }
+        let mangled = Self::mangle_generic_name(name, arg_types);
+        if self.structs.contains_key(&mangled) {
+            return Some(Type::Struct(mangled));
+        }
+        if self.enums.contains_key(&mangled) {
+            return Some(Type::Enum(mangled));
+        }
+        if !self.instantiating_types.insert(mangled.clone()) {
+            self.emit(
+                "E0202",
+                "recursive_generic_instantiation",
+                span.clone(),
+                format!("recursive generic instantiation of `{name}` is not allowed"),
+                format!("ไม่อนุญาตให้ instantiate ชนิด generic `{name}` ซ้ำแบบวนไม่สิ้นสุด"),
+            );
+            return None;
+        }
+        let before = self.diagnostics.len();
+        let result = if let Some(template) = self.generic_structs.get(name).cloned() {
+            let subst: BTreeMap<String, TypeExpr> = template
+                .generics
+                .iter()
+                .zip(arg_exprs.iter())
+                .map(|(p, a)| (p.name.clone(), a.clone()))
+                .collect();
+            let mut fields = Vec::new();
+            for f in &template.fields {
+                let sub = transform::substitute_type_expr(&f.ty, &subst);
+                if let Some(t) = self.resolve_type_expr(&sub) {
+                    fields.push(FieldInfo {
+                        name: f.name.clone(),
+                        ty: t,
+                        is_pub: f.is_pub,
+                        span: f.span.clone(),
+                    });
+                }
+            }
+            self.structs.insert(
+                mangled.clone(),
+                StructInfo {
+                    name: mangled.clone(),
+                    is_pub: template.is_pub,
+                    fields,
+                    span: template.span.clone(),
+                },
+            );
+            Some(Type::Struct(mangled.clone()))
+        } else {
+            let template = self.generic_enums.get(name).cloned()?;
+            let subst: BTreeMap<String, TypeExpr> = template
+                .generics
+                .iter()
+                .zip(arg_exprs.iter())
+                .map(|(p, a)| (p.name.clone(), a.clone()))
+                .collect();
+            let mut variants = Vec::new();
+            for v in &template.variants {
+                let mut fields = Vec::new();
+                for f in &v.fields {
+                    let sub = transform::substitute_type_expr(f, &subst);
+                    if let Some(t) = self.resolve_type_expr(&sub) {
+                        fields.push(t);
+                    }
+                }
+                variants.push(EnumVariantInfo {
+                    name: v.name.clone(),
+                    fields,
+                    span: v.span.clone(),
+                });
+            }
+            self.enums.insert(
+                mangled.clone(),
+                EnumInfo {
+                    name: mangled.clone(),
+                    is_pub: template.is_pub,
+                    variants,
+                    span: template.span.clone(),
+                },
+            );
+            Some(Type::Enum(mangled.clone()))
+        };
+        let _ = self.instantiating_types.remove(&mangled);
+        if self.diagnostics.len() > before {
+            return None;
+        }
+        if result.is_some() {
+            self.generic_type_args
+                .insert(mangled.clone(), arg_types.to_vec());
+        }
+        result
     }
 
     /// ตรวจจับวงจร value recursion ของ struct (เช่น `type A struct { a A }`) โดยไม่รวม pointer
@@ -588,13 +1127,42 @@ impl Checker {
         }
     }
 
-    /// Pass 2: ตรวจเนื้อหาของทุกฟังก์ชันในไฟล์
-    fn pass2_check_bodies(&mut self, decls: &[TopDecl]) {
+    /// Pass 2: ตรวจเนื้อหา concrete functions + specialization ของ generic functions
+    fn pass2_check_bodies(&mut self, decls: &[TopDecl]) -> Vec<TopDecl> {
+        let mut out = Vec::new();
         for decl in decls {
-            if let TopDecl::Func(func) = decl {
-                self.check_func_body(func);
+            match decl {
+                TopDecl::Func(func) if !func.generics.is_empty() => {}
+                TopDecl::Func(func) => {
+                    self.rewrites.clear();
+                    self.check_func_body(func);
+                    let rewritten = transform::apply_rewrites(func.clone(), &self.rewrites);
+                    let final_func = if self.options.profile == BuildProfile::Dev {
+                        transform::inject_contracts(&rewritten)
+                    } else {
+                        rewritten
+                    };
+                    out.push(TopDecl::Func(final_func));
+                }
+                TopDecl::Struct(st) if !st.generics.is_empty() => {}
+                TopDecl::Enum(en) if !en.generics.is_empty() => {}
+                other => out.push(other.clone()),
             }
         }
+        while let Some(name) = self.pending_order.pop_front() {
+            if let Some(func) = self.pending_funcs.remove(&name) {
+                self.rewrites.clear();
+                self.check_func_body(&func);
+                let rewritten = transform::apply_rewrites(func, &self.rewrites);
+                let final_func = if self.options.profile == BuildProfile::Dev {
+                    transform::inject_contracts(&rewritten)
+                } else {
+                    rewritten
+                };
+                out.push(TopDecl::Func(final_func));
+            }
+        }
+        out
     }
 
     fn check_func_body(&mut self, func: &FuncDecl) {
@@ -618,6 +1186,13 @@ impl Checker {
                 is_mutable,
                 param_ast.span.clone(),
             );
+        }
+        for clause in &func.contracts {
+            if let Some(ty) = self.check_expr(&clause.expr, Some(&Type::Bool))
+                && ty != Type::Bool
+            {
+                self.emit_type_mismatch(&clause.expr, &Type::Bool, &ty);
+            }
         }
 
         let returns = self.check_block(&func.body, false);
@@ -899,7 +1474,13 @@ impl Checker {
                 }
                 false
             }
-            Stmt::Unsafe { body, .. } => {
+            Stmt::Unsafe { body, span } => {
+                self.require_capability(
+                    "unsafe",
+                    span,
+                    "`unsafe { ... }` blocks",
+                    "บล็อก `unsafe { ... }`",
+                );
                 self.unsafe_depth += 1;
                 let returns = self.check_block(body, true);
                 self.unsafe_depth -= 1;
@@ -926,6 +1507,23 @@ impl Checker {
                 }
                 self.defer_depth -= 1;
                 self.loop_depth = prev_loop_depth;
+                false
+            }
+            Stmt::ContractCheck { cond, span, .. } => {
+                if let Some(ty) = self.check_expr(cond, Some(&Type::Bool))
+                    && ty != Type::Bool
+                {
+                    self.emit(
+                        "E0214",
+                        "invalid_contract_type",
+                        span.clone(),
+                        format!(
+                            "contract condition must be `bool`, found `{}`",
+                            ty.display_name()
+                        ),
+                        format!("เงื่อนไข contract ต้องเป็น `bool` แต่พบ `{}`", ty.display_name()),
+                    );
+                }
                 false
             }
             Stmt::Expr { expr, .. } => {
@@ -1348,7 +1946,141 @@ impl Checker {
                 }
                 ty
             }
-            ExprKind::Field { base, name } => self.check_field_type(base, name, &expr.span)?,
+            ExprKind::Field { base, name } => {
+                // Unit variant ของ generic enum: ต้องอนุมาน concrete enum จากบริบท (`D-018`)
+                if let ExprKind::Ident(enum_name) = &base.kind
+                    && let Some(template) = self.generic_enums.get(enum_name).cloned()
+                {
+                    let Some(v) = template.variants.iter().find(|v| v.name == *name) else {
+                        self.emit(
+                            "E0201",
+                            "unknown_variant",
+                            expr.span.clone(),
+                            format!("enum `{enum_name}` has no variant `{name}`"),
+                            format!("enum `{enum_name}` ไม่มี variant `{name}`"),
+                        );
+                        return None;
+                    };
+                    if !v.fields.is_empty() {
+                        self.emit(
+                            "E0202",
+                            "enum_variant_needs_args",
+                            expr.span.clone(),
+                            format!(
+                                "enum variant `{enum_name}.{name}` expects {} field value(s); construct it with `{enum_name}.{name}(...)`",
+                                v.fields.len()
+                            ),
+                            format!(
+                                "variant `{enum_name}.{name}` ต้องระบุค่า {} ตัวผ่าน `{enum_name}.{name}(...)`",
+                                v.fields.len()
+                            ),
+                        );
+                        return None;
+                    }
+                    let Some(expected_ty) = expected else {
+                        self.emit(
+                            "E0212",
+                            "cannot_infer_type_argument",
+                            expr.span.clone(),
+                            format!(
+                                "cannot infer type arguments for generic enum `{enum_name}`; add a contextual type"
+                            ),
+                            format!(
+                                "ไม่สามารถอนุมาน type argument ของ generic enum `{enum_name}` ได้; ต้องมีชนิดจากบริบท"
+                            ),
+                        );
+                        return None;
+                    };
+                    let Type::Enum(mangled) = expected_ty else {
+                        self.emit_type_mismatch(expr, expected_ty, &Type::Enum(enum_name.clone()));
+                        return None;
+                    };
+                    let is_instance = mangled.strip_prefix(&format!("{enum_name}$")).is_some();
+                    if !is_instance || !self.enums.contains_key(mangled) {
+                        self.emit(
+                            "E0212",
+                            "generic_type_mismatch",
+                            expr.span.clone(),
+                            format!(
+                                "expected `{enum_name}[...]` contextual type, found `{}`",
+                                expected_ty.display_name()
+                            ),
+                            format!(
+                                "คาดว่าบริบทเป็นชนิด `{enum_name}[...]` แต่พบ `{}`",
+                                expected_ty.display_name()
+                            ),
+                        );
+                        return None;
+                    }
+                    let concrete_ok = self
+                        .enums
+                        .get(mangled)
+                        .is_some_and(|info| info.variants.iter().any(|v| v.name == *name));
+                    if !concrete_ok {
+                        self.emit(
+                            "E0201",
+                            "unknown_variant",
+                            expr.span.clone(),
+                            format!("enum `{mangled}` has no variant `{name}`"),
+                            format!("enum `{mangled}` ไม่มี variant `{name}`"),
+                        );
+                        return None;
+                    }
+                    self.rewrites.enum_units.push((
+                        expr.span.clone(),
+                        mangled.clone(),
+                        name.clone(),
+                    ));
+                    return Some(Type::Enum(mangled.clone()));
+                }
+                if let ExprKind::Ident(enum_name) = &base.kind
+                    && let Some(info) = self.enums.get(enum_name).cloned()
+                {
+                    if name == "tag" {
+                        self.emit(
+                            "E0202",
+                            "enum_tag_needs_value",
+                            expr.span.clone(),
+                            "`.tag` must be accessed on an enum value, not the type name",
+                            "`.tag` ต้องอ่านจากค่าของ enum ไม่ใช่ชื่อชนิด",
+                        );
+                        return None;
+                    }
+                    if let Some(v) = info.variants.iter().find(|v| v.name == *name) {
+                        if !v.fields.is_empty() {
+                            self.emit(
+                                "E0202",
+                                "enum_variant_needs_args",
+                                expr.span.clone(),
+                                format!(
+                                    "enum variant `{enum_name}.{name}` expects {} field value(s); construct it with `{enum_name}.{name}(...)`",
+                                    v.fields.len()
+                                ),
+                                format!(
+                                    "variant `{enum_name}.{name}` ต้องระบุค่า {} ตัวผ่าน `{enum_name}.{name}(...)`",
+                                    v.fields.len()
+                                ),
+                            );
+                            return None;
+                        }
+                        self.rewrites.enum_units.push((
+                            expr.span.clone(),
+                            enum_name.clone(),
+                            name.clone(),
+                        ));
+                        return Some(Type::Enum(enum_name.clone()));
+                    }
+                    self.emit(
+                        "E0201",
+                        "unknown_variant",
+                        expr.span.clone(),
+                        format!("enum `{enum_name}` has no variant `{name}`"),
+                        format!("enum `{enum_name}` ไม่มี variant `{name}`"),
+                    );
+                    return None;
+                }
+                self.check_field_type(base, name, &expr.span)?
+            }
             ExprKind::Try { expr: inner } => {
                 if self.defer_depth > 0 {
                     self.emit_invalid_defer_control_flow(expr.span.clone(), "?");
@@ -1441,10 +2173,141 @@ impl Checker {
                 self.check_struct_lit(name, fields, &expr.span)?
             }
             ExprKind::UnsafeBlock(block) => {
+                self.require_capability(
+                    "unsafe",
+                    &expr.span,
+                    "`unsafe { ... }` blocks",
+                    "บล็อก `unsafe { ... }`",
+                );
                 self.unsafe_depth += 1;
                 let ty = self.check_unsafe_expr_block(block, expected);
                 self.unsafe_depth -= 1;
                 ty?
+            }
+            ExprKind::GenericStructLit {
+                name,
+                type_args,
+                fields,
+            } => {
+                let te = TypeExpr {
+                    kind: TypeKind::UserGeneric {
+                        name: name.clone(),
+                        args: type_args.clone(),
+                    },
+                    span: expr.span.clone(),
+                };
+                let resolved = self.resolve_type_expr(&te)?;
+                let Type::Struct(mangled) = resolved.clone() else {
+                    self.emit(
+                        "E0202",
+                        "generic_literal_not_struct",
+                        expr.span.clone(),
+                        format!("`{name}[...]` is not a struct type"),
+                        format!("`{name}[...]` ไม่ใช่ชนิด struct"),
+                    );
+                    return None;
+                };
+                let _ = self.check_struct_lit(&mangled, fields, &expr.span)?;
+                self.rewrites
+                    .literals
+                    .push((expr.span.clone(), mangled.clone()));
+                resolved
+            }
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                args,
+            } => {
+                let info = self.enums.get(enum_name)?.clone();
+                let Some(v) = info.variants.iter().find(|v| v.name == *variant) else {
+                    self.emit(
+                        "E0201",
+                        "unknown_variant",
+                        expr.span.clone(),
+                        format!("enum `{enum_name}` has no variant `{variant}`"),
+                        format!("enum `{enum_name}` ไม่มี variant `{variant}`"),
+                    );
+                    return None;
+                };
+                if args.len() != v.fields.len() {
+                    self.emit(
+                        "E0202",
+                        "wrong_arity",
+                        expr.span.clone(),
+                        format!(
+                            "enum variant `{enum_name}.{variant}` expects {} argument(s), found {}",
+                            v.fields.len(),
+                            args.len()
+                        ),
+                        format!(
+                            "variant `{enum_name}.{variant}` ต้องการ {} อาร์กิวเมนต์ แต่พบ {}",
+                            v.fields.len(),
+                            args.len()
+                        ),
+                    );
+                    return None;
+                }
+                for (a, fty) in args.iter().zip(v.fields.iter()) {
+                    let _ = self.check_expr(a, Some(fty));
+                }
+                Type::Enum(enum_name.clone())
+            }
+            ExprKind::PointerCast {
+                target,
+                expr: inner,
+            } => {
+                if self.unsafe_depth == 0 {
+                    self.emit_unsafe_required(
+                        expr.span.clone(),
+                        "(*const T)(p)".to_string(),
+                        "pointer cast requires an `unsafe` block",
+                        "การ cast pointer ต้องอยู่ภายในบล็อก `unsafe { ... }`",
+                    );
+                }
+                let target_ty = self.resolve_type_expr(target)?;
+                if !matches!(target_ty, Type::ConstPtr(_) | Type::MutPtr(_)) {
+                    self.emit(
+                        "E0202",
+                        "invalid_pointer_cast",
+                        expr.span.clone(),
+                        format!(
+                            "pointer cast target must be a pointer type, found `{}`",
+                            target_ty.display_name()
+                        ),
+                        format!(
+                            "ชนิดปลายทางของ pointer cast ต้องเป็น pointer แต่พบ `{}`",
+                            target_ty.display_name()
+                        ),
+                    );
+                    return None;
+                }
+                let src_ty = self.check_expr(inner, None)?;
+                let ok = match (&src_ty, &target_ty) {
+                    (Type::ConstPtr(a), Type::ConstPtr(b))
+                    | (Type::ConstPtr(a), Type::MutPtr(b))
+                    | (Type::MutPtr(a), Type::ConstPtr(b))
+                    | (Type::MutPtr(a), Type::MutPtr(b)) => a == b,
+                    _ => false,
+                };
+                if !ok {
+                    self.emit(
+                        "E0202",
+                        "invalid_pointer_cast",
+                        expr.span.clone(),
+                        format!(
+                            "cannot cast `{}` to `{}` (pointer pointee must match)",
+                            src_ty.display_name(),
+                            target_ty.display_name()
+                        ),
+                        format!(
+                            "ไม่สามารถ cast `{}` เป็น `{}` ได้ (ชนิดปลายทางต้องตรงกัน)",
+                            src_ty.display_name(),
+                            target_ty.display_name()
+                        ),
+                    );
+                    return None;
+                }
+                target_ty
             }
         };
 
@@ -1691,6 +2554,173 @@ impl Checker {
         expected: Option<&Type>,
         span: &Span,
     ) -> Option<Type> {
+        // Enum variant construction `Shape.Circle(7)` (`D-018`)
+        if let ExprKind::Field { base, name } = &callee.kind
+            && let ExprKind::Ident(enum_name) = &base.kind
+            && self.generic_enums.contains_key(enum_name)
+        {
+            let template = self.generic_enums.get(enum_name).cloned()?;
+            let Some(tv) = template.variants.iter().find(|v| v.name == *name).cloned() else {
+                self.emit(
+                    "E0201",
+                    "unknown_variant",
+                    span.clone(),
+                    format!("enum `{enum_name}` has no variant `{name}`"),
+                    format!("enum `{enum_name}` ไม่มี variant `{name}`"),
+                );
+                return None;
+            };
+            if args.len() != tv.fields.len() {
+                self.emit(
+                    "E0202",
+                    "wrong_arity",
+                    span.clone(),
+                    format!(
+                        "enum variant `{enum_name}.{name}` expects {} argument(s), found {}",
+                        tv.fields.len(),
+                        args.len()
+                    ),
+                    format!(
+                        "variant `{enum_name}.{name}` ต้องการ {} อาร์กิวเมนต์ แต่พบ {}",
+                        tv.fields.len(),
+                        args.len()
+                    ),
+                );
+                return None;
+            }
+            if let Some(Type::Enum(mangled)) = expected
+                && mangled.strip_prefix(&format!("{enum_name}$")).is_some()
+                && let Some(info) = self.enums.get(mangled).cloned()
+                && let Some(cv) = info.variants.iter().find(|v| v.name == *name).cloned()
+            {
+                for (arg, expected_ty) in args.iter().zip(cv.fields.iter()) {
+                    let _ = self.check_expr(&arg.expr, Some(expected_ty));
+                }
+                self.rewrites
+                    .enum_calls
+                    .push((span.clone(), mangled.clone(), name.clone()));
+                return Some(Type::Enum(mangled.clone()));
+            }
+            let param_names: BTreeSet<String> =
+                template.generics.iter().map(|g| g.name.clone()).collect();
+            let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
+            let mut failed = false;
+            for (field_ty, arg) in tv.fields.iter().zip(args.iter()) {
+                let concrete_field = Self::type_expr_fully_concrete(field_ty, &param_names);
+                let mut expected_concrete = None;
+                if concrete_field {
+                    expected_concrete = self.resolve_type_expr(field_ty);
+                } else {
+                    let sub = transform::substitute_type_expr(field_ty, &subst);
+                    if Self::is_literal_like(&arg.expr)
+                        && Self::type_expr_fully_concrete(&sub, &param_names)
+                    {
+                        expected_concrete = self.resolve_type_expr(&sub);
+                    }
+                }
+                let actual = self.check_expr(&arg.expr, expected_concrete.as_ref());
+                let Some(actual) = actual else {
+                    failed = true;
+                    continue;
+                };
+                match Self::unify_generic_type(
+                    &self.generic_type_args,
+                    field_ty,
+                    &actual,
+                    &param_names,
+                    &mut subst,
+                ) {
+                    Ok(()) => {}
+                    Err(msg) => {
+                        failed = true;
+                        self.emit(
+                            "E0212",
+                            "conflicting_type_arguments",
+                            arg.expr.span.clone(),
+                            format!(
+                                "conflicting type arguments for generic enum `{enum_name}`: {msg}"
+                            ),
+                            format!("type argument ของ generic enum `{enum_name}` ขัดกัน: {msg}"),
+                        );
+                    }
+                }
+            }
+            if failed {
+                return None;
+            }
+            let mut arg_types = Vec::with_capacity(template.generics.len());
+            let mut arg_exprs = Vec::with_capacity(template.generics.len());
+            for g in &template.generics {
+                let Some(te) = subst.get(&g.name).cloned() else {
+                    self.emit(
+                        "E0212",
+                        "cannot_infer_type_argument",
+                        span.clone(),
+                        format!(
+                            "cannot infer type argument `{}` for generic enum `{enum_name}`",
+                            g.name
+                        ),
+                        format!(
+                            "ไม่สามารถอนุมาน type argument `{}` ของ generic enum `{enum_name}` ได้",
+                            g.name
+                        ),
+                    );
+                    return None;
+                };
+                let ty = self.resolve_type_expr(&te)?;
+                arg_types.push(ty);
+                arg_exprs.push(te);
+            }
+            let Type::Enum(mangled) =
+                self.instantiate_generic_type(enum_name, &arg_types, &arg_exprs, span)?
+            else {
+                return None;
+            };
+            self.rewrites
+                .enum_calls
+                .push((span.clone(), mangled.clone(), name.clone()));
+            return Some(Type::Enum(mangled));
+        }
+        if let ExprKind::Field { base, name } = &callee.kind
+            && let ExprKind::Ident(enum_name) = &base.kind
+            && let Some(info) = self.enums.get(enum_name).cloned()
+        {
+            let Some(v) = info.variants.iter().find(|v| v.name == *name).cloned() else {
+                self.emit(
+                    "E0201",
+                    "unknown_variant",
+                    span.clone(),
+                    format!("enum `{enum_name}` has no variant `{name}`"),
+                    format!("enum `{enum_name}` ไม่มี variant `{name}`"),
+                );
+                return None;
+            };
+            if args.len() != v.fields.len() {
+                self.emit(
+                    "E0202",
+                    "wrong_arity",
+                    span.clone(),
+                    format!(
+                        "enum variant `{enum_name}.{name}` expects {} argument(s), found {}",
+                        v.fields.len(),
+                        args.len()
+                    ),
+                    format!(
+                        "variant `{enum_name}.{name}` ต้องการ {} อาร์กิวเมนต์ แต่พบ {}",
+                        v.fields.len(),
+                        args.len()
+                    ),
+                );
+                return None;
+            }
+            for (arg, expected_ty) in args.iter().zip(v.fields.iter()) {
+                let _ = self.check_expr(&arg.expr, Some(expected_ty));
+            }
+            self.rewrites
+                .enum_calls
+                .push((span.clone(), enum_name.clone(), name.clone()));
+            return Some(Type::Enum(enum_name.clone()));
+        }
         // Method calls บนชนิด built-in `SlotMap[T]` (`Insert`, `Remove`, `Get`, `Len`)
         if let ExprKind::Field { base, name } = &callee.kind {
             return self.check_slotmap_method(base, name, args, span);
@@ -1719,20 +2749,36 @@ impl Checker {
                 );
                 return None;
             };
-            if args.len() != 1 {
+            if args.is_empty() || args.len() > 2 {
                 self.emit(
                     "E0202",
                     "wrong_arity",
                     span.clone(),
                     format!(
-                        "`slotmap_new(...)` expects 1 argument, found {}",
+                        "`slotmap_new(...)` expects 1 or 2 arguments, found {}",
                         args.len()
                     ),
-                    format!("`slotmap_new(...)` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                    format!(
+                        "`slotmap_new(...)` ต้องการ 1 หรือ 2 อาร์กิวเมนต์ แต่พบ {}",
+                        args.len()
+                    ),
                 );
                 return None;
             }
             let _ = self.check_expr(&args[0].expr, Some(&Type::Usize));
+            if let Some(flag) = args.get(1) {
+                let is_ident = matches!(&flag.expr.kind, ExprKind::Ident(n) if n == "zero_on_free");
+                if !is_ident {
+                    self.emit(
+                        "E0202",
+                        "invalid_slotmap_flag",
+                        flag.expr.span.clone(),
+                        "second argument of `slotmap_new` must be the identifier `zero_on_free`",
+                        "อาร์กิวเมนต์ที่สองของ `slotmap_new` ต้องเป็น identifier `zero_on_free` เท่านั้น",
+                    );
+                    return None;
+                }
+            }
             return expected.cloned();
         }
 
@@ -1851,6 +2897,11 @@ impl Checker {
             return Some(target_ty);
         }
 
+        // Generic function monomorphization (`D-018`): infer type args from arguments
+        if self.generic_funcs.contains_key(name) && !self.functions.contains_key(name) {
+            return self.check_generic_call(name, args, span);
+        }
+
         let Some(sig) = self.functions.get(name).cloned() else {
             self.emit(
                 "E0201",
@@ -1868,6 +2919,14 @@ impl Checker {
                 format!("{name}(...)"),
                 format!("calling extern function `{name}` requires an `unsafe` block"),
                 format!("การเรียกฟังก์ชัน extern `{name}` ต้องอยู่ภายในบล็อก `unsafe {{ ... }}`"),
+            );
+        }
+        if sig.is_extern {
+            self.require_capability(
+                "ffi",
+                span,
+                &format!("calling extern function `{name}`"),
+                &format!("การเรียกฟังก์ชัน extern `{name}`"),
             );
         }
 
@@ -1923,6 +2982,360 @@ impl Checker {
         Some(sig.ret)
     }
 
+    fn check_generic_call(&mut self, name: &str, args: &[CallArg], span: &Span) -> Option<Type> {
+        let template = self.generic_funcs.get(name).cloned()?;
+        if template.params.len() != args.len() {
+            self.emit(
+                "E0202",
+                "wrong_arity",
+                span.clone(),
+                format!(
+                    "function `{name}` expects {} argument(s), found {}",
+                    template.params.len(),
+                    args.len()
+                ),
+                format!(
+                    "ฟังก์ชัน `{name}` ต้องการ {} อาร์กิวเมนต์ แต่พบ {}",
+                    template.params.len(),
+                    args.len()
+                ),
+            );
+            return None;
+        }
+        let param_names: BTreeSet<String> =
+            template.generics.iter().map(|g| g.name.clone()).collect();
+        let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
+        let mut failed = false;
+        for (p, arg) in template.params.iter().zip(args.iter()) {
+            let concrete_param = Self::type_expr_fully_concrete(&p.ty, &param_names);
+            let mut expected_concrete = None;
+            if concrete_param {
+                expected_concrete = self.resolve_type_expr(&p.ty);
+            } else {
+                let sub = transform::substitute_type_expr(&p.ty, &subst);
+                if Self::is_literal_like(&arg.expr)
+                    && Self::type_expr_fully_concrete(&sub, &param_names)
+                {
+                    expected_concrete = self.resolve_type_expr(&sub);
+                }
+            }
+            let actual = if p.mode == ParamMode::Inout && arg.mode == ParamMode::Inout {
+                self.check_assign_target(&arg.expr)
+            } else if expected_concrete.is_some() {
+                self.check_expr(&arg.expr, expected_concrete.as_ref())
+            } else {
+                self.check_expr(&arg.expr, None)
+            };
+            let Some(actual) = actual else {
+                failed = true;
+                continue;
+            };
+            if let Some(exp) = &expected_concrete
+                && p.mode != ParamMode::Inout
+                && &actual != exp
+            {
+                failed = true;
+                continue;
+            }
+            match Self::unify_generic_type(
+                &self.generic_type_args,
+                &p.ty,
+                &actual,
+                &param_names,
+                &mut subst,
+            ) {
+                Ok(()) => {}
+                Err(msg) => {
+                    failed = true;
+                    self.emit(
+                        "E0212",
+                        "conflicting_type_arguments",
+                        arg.expr.span.clone(),
+                        format!("conflicting type arguments for generic function `{name}`: {msg}"),
+                        format!("type argument ของฟังก์ชัน generic `{name}` ขัดกัน: {msg}"),
+                    );
+                }
+            }
+        }
+        if failed {
+            return None;
+        }
+        let mut arg_type_names = Vec::with_capacity(template.generics.len());
+        let mut ordered_exprs = Vec::with_capacity(template.generics.len());
+        for g in &template.generics {
+            let Some(te) = subst.get(&g.name).cloned() else {
+                self.emit(
+                    "E0212",
+                    "cannot_infer_type_argument",
+                    span.clone(),
+                    format!(
+                        "cannot infer type argument `{}` for generic function `{name}`",
+                        g.name
+                    ),
+                    format!(
+                        "ไม่สามารถอนุมาน type argument `{}` ของฟังก์ชัน generic `{name}` ได้",
+                        g.name
+                    ),
+                );
+                return None;
+            };
+            let ty = self.resolve_type_expr(&te)?;
+            arg_type_names.push(ty.display_name());
+            ordered_exprs.push(te);
+        }
+        let mangled = format!("{name}${}", arg_type_names.join(","));
+        if !self.functions.contains_key(&mangled) && !self.pending_funcs.contains_key(&mangled) {
+            let spec = transform::specialize_func(&template, &mangled, &subst);
+            let mut params = Vec::new();
+            let mut param_modes = Vec::new();
+            for p in &spec.params {
+                if let Some(t) = self.resolve_type_expr(&p.ty) {
+                    params.push(t);
+                    param_modes.push(p.mode);
+                }
+            }
+            let ret = spec
+                .return_type
+                .as_ref()
+                .and_then(|rt| self.resolve_type_expr(rt))
+                .unwrap_or(Type::Void);
+            self.functions.insert(
+                mangled.clone(),
+                FuncSig {
+                    name: mangled.clone(),
+                    params,
+                    param_modes,
+                    ret,
+                    is_extern: false,
+                    is_variadic: false,
+                    span: spec.span.clone(),
+                },
+            );
+            self.pending_order.push_back(mangled.clone());
+            self.pending_funcs.insert(mangled.clone(), spec);
+        }
+        let sig = self.functions.get(&mangled)?.clone();
+        self.rewrites.calls.push((span.clone(), mangled));
+        Some(sig.ret)
+    }
+
+    fn type_expr_fully_concrete(ty: &TypeExpr, params: &BTreeSet<String>) -> bool {
+        match &ty.kind {
+            TypeKind::Named(n) => !params.contains(n),
+            TypeKind::ConstPtr(inner) | TypeKind::MutPtr(inner) => {
+                Self::type_expr_fully_concrete(inner, params)
+            }
+            TypeKind::Slice(inner) | TypeKind::SlotMap(inner) | TypeKind::Handle(inner) => {
+                Self::type_expr_fully_concrete(inner, params)
+            }
+            TypeKind::Result { ok, err } => {
+                Self::type_expr_fully_concrete(ok, params)
+                    && Self::type_expr_fully_concrete(err, params)
+            }
+            TypeKind::UserGeneric { args, .. } => args
+                .iter()
+                .all(|a| Self::type_expr_fully_concrete(a, params)),
+        }
+    }
+
+    fn is_literal_like(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::IntLit(_)
+            | ExprKind::FloatLit(_)
+            | ExprKind::UnitLit { .. }
+            | ExprKind::StrLit(_)
+            | ExprKind::BoolLit(_) => true,
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                operand,
+            } => matches!(operand.kind, ExprKind::IntLit(_) | ExprKind::FloatLit(_)),
+            _ => false,
+        }
+    }
+
+    fn type_expr_equivalent(a: &TypeExpr, b: &TypeExpr) -> bool {
+        match (&a.kind, &b.kind) {
+            (TypeKind::Named(x), TypeKind::Named(y)) => x == y,
+            (TypeKind::ConstPtr(x), TypeKind::ConstPtr(y)) => Self::type_expr_equivalent(x, y),
+            (TypeKind::MutPtr(x), TypeKind::MutPtr(y)) => Self::type_expr_equivalent(x, y),
+            (TypeKind::Slice(x), TypeKind::Slice(y)) => Self::type_expr_equivalent(x, y),
+            (TypeKind::SlotMap(x), TypeKind::SlotMap(y)) => Self::type_expr_equivalent(x, y),
+            (TypeKind::Handle(x), TypeKind::Handle(y)) => Self::type_expr_equivalent(x, y),
+            (TypeKind::Result { ok: ao, err: ae }, TypeKind::Result { ok: bo, err: be }) => {
+                Self::type_expr_equivalent(ao, bo) && Self::type_expr_equivalent(ae, be)
+            }
+            (
+                TypeKind::UserGeneric { name: an, args: aa },
+                TypeKind::UserGeneric { name: bn, args: ba },
+            ) => {
+                an == bn
+                    && aa.len() == ba.len()
+                    && aa
+                        .iter()
+                        .zip(ba.iter())
+                        .all(|(x, y)| Self::type_expr_equivalent(x, y))
+            }
+            _ => false,
+        }
+    }
+
+    fn format_type_expr_brief(ty: &TypeExpr) -> String {
+        match &ty.kind {
+            TypeKind::Named(n) => n.clone(),
+            TypeKind::ConstPtr(i) => format!("*const {}", Self::format_type_expr_brief(i)),
+            TypeKind::MutPtr(i) => format!("*mut {}", Self::format_type_expr_brief(i)),
+            TypeKind::Slice(i) => format!("[]{}", Self::format_type_expr_brief(i)),
+            TypeKind::Result { ok, err } => format!(
+                "Result[{}, {}]",
+                Self::format_type_expr_brief(ok),
+                Self::format_type_expr_brief(err)
+            ),
+            TypeKind::SlotMap(i) => format!("SlotMap[{}]", Self::format_type_expr_brief(i)),
+            TypeKind::Handle(i) => format!("Handle[{}]", Self::format_type_expr_brief(i)),
+            TypeKind::UserGeneric { name, args } => format!(
+                "{}[{}]",
+                name,
+                args.iter()
+                    .map(Self::format_type_expr_brief)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    fn unify_generic_type(
+        generic_args: &BTreeMap<String, Vec<Type>>,
+        template: &TypeExpr,
+        actual: &Type,
+        params: &BTreeSet<String>,
+        subst: &mut BTreeMap<String, TypeExpr>,
+    ) -> Result<(), String> {
+        match &template.kind {
+            TypeKind::Named(n) if params.contains(n) => {
+                let te = Self::type_to_type_expr(actual, template.span.clone());
+                if let Some(prev) = subst.get(n) {
+                    if !Self::type_expr_equivalent(prev, &te) {
+                        return Err(format!(
+                            "`{n}` inferred as both `{}` and `{}`",
+                            Self::format_type_expr_brief(prev),
+                            Self::format_type_expr_brief(&te)
+                        ));
+                    }
+                } else {
+                    subst.insert(n.clone(), te);
+                }
+                Ok(())
+            }
+            TypeKind::Named(expected_name) => {
+                let expected_ty = if expected_name == "testing.T" {
+                    Some(Type::TestingT)
+                } else {
+                    Type::from_primitive_name(expected_name)
+                };
+                let matches = if let Some(exp) = expected_ty {
+                    actual == &exp
+                } else {
+                    matches!(actual, Type::Struct(n) | Type::Enum(n) if n == expected_name)
+                };
+                if matches {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "expected `{expected_name}`, found `{}`",
+                        actual.display_name()
+                    ))
+                }
+            }
+            TypeKind::ConstPtr(inner) => match actual {
+                Type::ConstPtr(a) | Type::MutPtr(a) => {
+                    Self::unify_generic_type(generic_args, inner, a, params, subst)
+                }
+                _ => Err(format!(
+                    "expected a pointer for `{}`, found `{}`",
+                    Self::format_type_expr_brief(template),
+                    actual.display_name()
+                )),
+            },
+            TypeKind::MutPtr(inner) => match actual {
+                Type::MutPtr(a) => Self::unify_generic_type(generic_args, inner, a, params, subst),
+                _ => Err(format!(
+                    "expected a mutable pointer for `{}`, found `{}`",
+                    Self::format_type_expr_brief(template),
+                    actual.display_name()
+                )),
+            },
+            TypeKind::Slice(elem) => match actual {
+                Type::Slice(a) => Self::unify_generic_type(generic_args, elem, a, params, subst),
+                _ => Err(format!(
+                    "expected slice `{}`, found `{}`",
+                    Self::format_type_expr_brief(template),
+                    actual.display_name()
+                )),
+            },
+            TypeKind::Result { ok, err } => match actual {
+                Type::Result { ok: aok, err: aerr } => {
+                    Self::unify_generic_type(generic_args, ok, aok, params, subst)?;
+                    Self::unify_generic_type(generic_args, err, aerr, params, subst)
+                }
+                _ => Err(format!(
+                    "expected `{}`, found `{}`",
+                    Self::format_type_expr_brief(template),
+                    actual.display_name()
+                )),
+            },
+            TypeKind::SlotMap(elem) => match actual {
+                Type::SlotMap(a) => Self::unify_generic_type(generic_args, elem, a, params, subst),
+                _ => Err(format!(
+                    "expected `{}`, found `{}`",
+                    Self::format_type_expr_brief(template),
+                    actual.display_name()
+                )),
+            },
+            TypeKind::Handle(elem) => match actual {
+                Type::Handle(a) => Self::unify_generic_type(generic_args, elem, a, params, subst),
+                _ => Err(format!(
+                    "expected `{}`, found `{}`",
+                    Self::format_type_expr_brief(template),
+                    actual.display_name()
+                )),
+            },
+            TypeKind::UserGeneric { name: gname, args } => {
+                let actual_name = match actual {
+                    Type::Struct(n) | Type::Enum(n) => n.as_str(),
+                    _ => {
+                        return Err(format!(
+                            "expected `{}`, found `{}`",
+                            Self::format_type_expr_brief(template),
+                            actual.display_name()
+                        ));
+                    }
+                };
+                if actual_name.strip_prefix(&format!("{gname}$")).is_none() {
+                    return Err(format!(
+                        "expected `{gname}[...]`, found `{}`",
+                        actual.display_name()
+                    ));
+                }
+                let Some(actual_args) = generic_args.get(actual_name) else {
+                    return Err(format!(
+                        "missing instantiated type arguments for `{actual_name}`"
+                    ));
+                };
+                if actual_args.len() != args.len() {
+                    return Err(format!(
+                        "expected {} type argument(s) for `{gname}`, found {}",
+                        args.len(),
+                        actual_args.len()
+                    ));
+                }
+                for (arg_tmpl, actual_arg) in args.iter().zip(actual_args.iter()) {
+                    Self::unify_generic_type(generic_args, arg_tmpl, actual_arg, params, subst)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn check_field_type(&mut self, base: &Expr, field_name: &str, span: &Span) -> Option<Type> {
         let base_ty = self.check_expr(base, None)?;
         match base_ty {
@@ -1976,6 +3389,25 @@ impl Checker {
                         span.clone(),
                         format!("type `Handle` has no field `{field_name}`"),
                         format!("ชนิด `Handle` ไม่มีฟิลด์ `{field_name}`"),
+                    );
+                    None
+                }
+            },
+            Type::Enum(_) => match field_name {
+                "tag" => Some(Type::U32),
+                _ => {
+                    self.emit(
+                        "E0201",
+                        "unknown_field",
+                        span.clone(),
+                        format!(
+                            "type `{}` has no field `{field_name}` (only `.tag` is available)",
+                            base_ty.display_name()
+                        ),
+                        format!(
+                            "ชนิด `{}` ไม่มีฟิลด์ `{field_name}` (รองรับเฉพาะ `.tag`)",
+                            base_ty.display_name()
+                        ),
                     );
                     None
                 }

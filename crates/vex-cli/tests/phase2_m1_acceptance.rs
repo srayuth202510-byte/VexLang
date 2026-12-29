@@ -1,4 +1,4 @@
-//! Acceptance test suite สำหรับ Phase 2 Milestone 1 (`docs/spec/02-safety.md` §1–§3, §5.1, §7)
+//! Acceptance test suite สำหรับ Phase 2 Milestone 1 (`docs/spec/02-safety.md` §1–§3, §5.1, §7) — มีแก้ expectation ให้ user generics ถูกรองรับแล้ว (Phase 3)
 //!
 //! ครอบคลุม `defer` LIFO, `Result[T, E]` + `?`, zero-alloc Error Return Trace (16-frame ring buffer,
 //! ไม่รั่ว payload ตาม `INH-002`), และ error codes ใหม่ `E0212` / `E0213` / `E0202`

@@ -15,10 +15,9 @@
   - **Phase 3:** เสียบตาราง Unicode 16 NFC และ API `bytes` / `codepoints` / Grapheme Clusters เต็มรูปแบบผ่าน `std/text` (`D-008`)
   - คง `span.col` และ `byte_start..byte_end` ใน JSON ตามสัญญา `P4` เพื่อไม่ให้ editor/agent เพี้ยน หากจะเพิ่ม `display_col` ให้เสนอเป็น decision ใหม่ก่อน
 
-## KL-002 — `slotmap_new(cap)` ไม่มี flag `zero_on_free` แบบระบุเอง
+## KL-002 — `slotmap_new(cap)` flag `zero_on_free`
 - **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-sema/src/lib.rs](../../crates/vex-sema/src/lib.rs), [crates/vex-ir/src/lower.rs](../../crates/vex-ir/src/lower.rs)
-- **ข้อจำกัด:** ใน Phase 2 `slotmap_new(cap)` รับเฉพาะความจุเริ่มต้น 1 อาร์กิวเมนต์ หากต้องการ `zero_on_free` ต้องสร้างภายในบล็อก `@arena(..., zero_on_free)` (คอมไพเลอร์สืบทอด flag ให้อัตโนมัติ)
-- **แผนแก้ไข:** Phase 3 พิจารณาเปิด option `slotmap_new(cap, zero_on_free)` หรือ allocator config ใน `std/collections`
+- **สถานะ:** ปฏิเสธ (`D-024`): `slotmap_new(cap, zero_on_free)` รองรับ flag `zero_on_free` เป็น identifier เท่านั้น อื่น `E0202`
 
 ## KL-003 — ไม่มีตัวแปร Global (`var` ระดับบนสุด) ใน Phase 1–2
 - **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-parser/src/lib.rs](../../crates/vex-parser/src/lib.rs)
@@ -30,7 +29,6 @@
 - **ข้อจำกัด:** ใน Phase 2 `--release` ปิด checked integer overflow (ใช้ wrapping) แต่ยังคงตรวจ slice bounds check (`E0910`) เสมอเพื่อความปลอดภัยทางหน่วยความจำ (fail-safe)
 - **แผนแก้ไข:** Phase 4 (`vex-backend-llvm`) จะใช้การพิสูจน์ช่วงดัชนีเพื่อตัด bounds check ที่พิสูจน์ได้ว่าปลอดภัยโดยไม่ลดความปลอดภัย
 
-## KL-005 — ยังไม่มี Syntax สำหรับ Explicit Pointer Cast (`*mut T → *const T`)
+## KL-005 — Explicit Pointer Cast Syntax (`*mut T → *const T`)
 - **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-sema/src/types.rs](../../crates/vex-sema/src/types.rs)
-- **ข้อจำกัด:** Branch pointer-to-pointer cast ที่เข้าไม่ถึงใน `Type::can_explicitly_cast` และ `Type::is_pointer()` ถูกลบออกแล้วใน `53496eb`/`4249e88`; ใน Phase 1–2 ยังไม่มี syntax แปลง `*mut T` เป็น `*const T`
-- **แผนแก้ไข:** Phase 3 ออกแบบ syntax แปลงชนิด pointer ที่ชัดเจนและรองรับใน parser/sema/IR ครบชุด
+- **สถานะ:** ปฏิเสธ (`D-024`): syntax `(*const T)(p)` / `(*mut T)(p)` รองรับ pointer↔pointer แบบครอบชนิด pointer และต้องอยู่ใน `unsafe { ... }`

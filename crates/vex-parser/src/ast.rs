@@ -13,8 +13,59 @@ pub enum TopDecl {
     Func(FuncDecl),
     /// การประกาศ struct (`pub? type Name struct { ... }`)
     Struct(StructDecl),
+    /// การประกาศ tagged union (`pub? type Name enum { ... }`) — Phase 3 (`D-018`)
+    Enum(EnumDecl),
     /// บล็อกประกาศฟังก์ชันภายนอก (`extern "C" { ... }`)
     Extern(ExternBlock),
+}
+
+/// พารามิเตอร์ชนิด generic (`[T, U]`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericParam {
+    pub name: String,
+    pub span: Span,
+}
+
+/// ประเภทของสัญญา dev contract (`D-015`, `D-018`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractKind {
+    Requires,
+    Ensures,
+}
+
+/// ข้อความสัญญาของฟังก์ชัน (`requires expr` / `ensures expr`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractClause {
+    pub kind: ContractKind,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+/// คำสั่ง import ระดับไฟล์ (`import "path"`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDecl {
+    pub path: String,
+    pub span: Span,
+}
+
+/// การประกาศ tagged union (`pub? type Name enum { Variant(T1, T2) ... }`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Vec<GenericParam>,
+    pub variants: Vec<EnumVariantDecl>,
+    pub span: Span,
+}
+
+/// หนึ่ง variant ของ enum พร้อมรายการชนิดฟิลด์แบบ tuple
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumVariantDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub fields: Vec<TypeExpr>,
+    pub span: Span,
 }
 
 /// การประกาศฟังก์ชัน
@@ -23,8 +74,10 @@ pub struct FuncDecl {
     pub is_pub: bool,
     pub name: String,
     pub name_span: Span,
+    pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
+    pub contracts: Vec<ContractClause>,
     pub body: Block,
     pub span: Span,
 }
@@ -64,6 +117,7 @@ pub struct StructDecl {
     pub is_pub: bool,
     pub name: String,
     pub name_span: Span,
+    pub generics: Vec<GenericParam>,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
 }
@@ -125,6 +179,8 @@ pub enum TypeKind {
     SlotMap(Box<TypeExpr>),
     /// ชนิด handle คู่กับ `SlotMap[T]` (`Handle[T]`)
     Handle(Box<TypeExpr>),
+    /// generic ที่ผู้ใช้ประกาศ (`Box[T]`) — Phase 3 (`D-018`)
+    UserGeneric { name: String, args: Vec<TypeExpr> },
 }
 
 /// บล็อกของคำสั่ง `{ stmt* }`
@@ -177,6 +233,12 @@ pub enum Stmt {
     },
     /// คำสั่ง `defer` สำหรับรัน cleanup แบบ LIFO ตอนออกจาก scope (`D-013`)
     Defer { body: DeferBody, span: Span },
+    /// จุดตรวจ dev contract ที่ sema ฝังเข้าไป (`D-018`)
+    ContractCheck {
+        kind: ContractKind,
+        cond: Expr,
+        span: Span,
+    },
     /// นิพจน์ที่ใช้เป็นคำสั่ง
     Expr { expr: Expr, span: Span },
 }
@@ -283,6 +345,23 @@ pub enum ExprKind {
     },
     /// ขอบเขต `unsafe { ... }` ในรูปนิพจน์
     UnsafeBlock(Block),
+    /// Generic struct literal (`Box[i64] { val: 1 }`)
+    GenericStructLit {
+        name: String,
+        type_args: Vec<TypeExpr>,
+        fields: Vec<FieldInit>,
+    },
+    /// Enum variant ที่ sema resolve แล้ว (`Shape.Circle(7)`) — Phase 3
+    EnumVariant {
+        enum_name: String,
+        variant: String,
+        args: Vec<Expr>,
+    },
+    /// Explicit pointer cast (`(*const T)(expr)`) — `D-024`
+    PointerCast {
+        target: TypeExpr,
+        expr: Box<Expr>,
+    },
 }
 
 /// การกำหนดค่าฟิลด์ภายใน struct literal (`name: expr`)

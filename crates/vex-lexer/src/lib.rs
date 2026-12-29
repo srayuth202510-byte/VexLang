@@ -848,15 +848,11 @@ mod tests {
             ]
         );
 
-        for reserved in [
-            "import",
-            "enum",
-            "interface",
-            "switch",
-            "case",
-            "default",
-            "range",
-        ] {
+        assert_eq!(
+            kinds("import enum"),
+            vec![TokenKind::KwImport, TokenKind::KwEnum, TokenKind::Eof]
+        );
+        for reserved in ["interface", "switch", "case", "default", "range"] {
             let err = tokenize("res.vex", reserved).unwrap_err();
             assert_eq!(err.code, "E0106", "expected E0106 for `{reserved}`");
         }

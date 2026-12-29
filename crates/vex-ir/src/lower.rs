@@ -12,21 +12,27 @@ use vex_parser::{
 use vex_sema::{FuncSig, Type, TypedAst};
 
 use crate::ir::{
-    BinOpKind, BlockId, CmpOp, ExternId, FuncId, IrBlock, IrExternFn, IrField, IrFunction, IrInst,
-    IrInstKind, IrLocalSlot, IrParam, IrResult, IrStruct, IrTerminator, IrType, OverflowMode,
-    RawIrModule, ResultId, SlotId, StringId, StructId, ValueId, align_up,
+    BinOpKind, BlockId, CmpOp, EnumId, ExternId, FuncId, IrBlock, IrEnum, IrEnumVariant,
+    IrExternFn, IrField, IrFunction, IrInst, IrInstKind, IrLocalSlot, IrParam, IrResult, IrStruct,
+    IrTerminator, IrType, OverflowMode, RawIrModule, ResultId, SlotId, StringId, StructId, ValueId,
+    align_up,
 };
 
 /// แปลง `TypedAst` เป็น `RawIrModule` (คืน `Err` แบบ fail-closed หากพบสภาพไม่คาดคิด)
-pub(crate) fn lower_typed_ast(ast: TypedAst) -> Result<RawIrModule, Vec<Diagnostic>> {
+pub(crate) fn lower_typed_ast(
+    ast: TypedAst,
+) -> Result<(RawIrModule, Vec<IrEnum>), Vec<Diagnostic>> {
     let mut ctx = ModuleLowerer {
         ast_structs: ast.structs().clone(),
+        ast_enums: ast.enums().clone(),
         ast_funcs: ast.functions().clone(),
         struct_ids: BTreeMap::new(),
+        enum_ids: BTreeMap::new(),
         result_map: BTreeMap::new(),
         func_ids: BTreeMap::new(),
         extern_ids: BTreeMap::new(),
         structs: Vec::new(),
+        enums: Vec::new(),
         results: Vec::new(),
         externs: Vec::new(),
         functions: Vec::new(),
@@ -41,7 +47,7 @@ pub(crate) fn lower_typed_ast(ast: TypedAst) -> Result<RawIrModule, Vec<Diagnost
         return Err(ctx.diagnostics);
     }
 
-    Ok(RawIrModule {
+    let raw = RawIrModule {
         package: ast.package().to_string(),
         span: ast.span().clone(),
         profile: ast.profile(),
@@ -50,17 +56,21 @@ pub(crate) fn lower_typed_ast(ast: TypedAst) -> Result<RawIrModule, Vec<Diagnost
         externs: ctx.externs,
         functions: ctx.functions,
         strings: ctx.strings,
-    })
+    };
+    Ok((raw, ctx.enums))
 }
 
 struct ModuleLowerer {
     ast_structs: BTreeMap<String, vex_sema::StructInfo>,
+    ast_enums: BTreeMap<String, vex_sema::EnumInfo>,
     ast_funcs: BTreeMap<String, FuncSig>,
     struct_ids: BTreeMap<String, StructId>,
+    enum_ids: BTreeMap<String, EnumId>,
     result_map: BTreeMap<(IrType, IrType), ResultId>,
     func_ids: BTreeMap<String, FuncId>,
     extern_ids: BTreeMap<String, ExternId>,
     structs: Vec<IrStruct>,
+    enums: Vec<IrEnum>,
     results: Vec<IrResult>,
     externs: Vec<IrExternFn>,
     functions: Vec<IrFunction>,
@@ -96,8 +106,9 @@ impl ModuleLowerer {
         if let Some(&id) = self.result_map.get(&(ok, err)) {
             return id;
         }
-        let (ok_size, ok_align) = ok.size_and_align_with(&self.structs, &self.results);
-        let (err_size, err_align) = err.size_and_align_with(&self.structs, &self.results);
+        let (ok_size, ok_align) = ok.size_and_align_with(&self.structs, &self.results, &self.enums);
+        let (err_size, err_align) =
+            err.size_and_align_with(&self.structs, &self.results, &self.enums);
         let max_align = ok_align.max(err_align).max(1);
         let max_size = ok_size.max(err_size);
         let payload_offset = align_up(1, max_align);
@@ -122,6 +133,9 @@ impl ModuleLowerer {
             let rid = self.intern_result(ok_ir, err_ir);
             return Some(IrType::Result(rid));
         }
+        if let Type::Enum(name) = ty {
+            return self.enum_ids.get(name).copied().map(IrType::Enum);
+        }
         match IrType::from_sema(ty, &self.struct_ids) {
             Some(t) => Some(t),
             None => {
@@ -135,8 +149,26 @@ impl ModuleLowerer {
         }
     }
 
+    fn sema_type_deps_ready(&self, ty: &Type, struct_done: &[bool], enum_done: &[bool]) -> bool {
+        match ty {
+            Type::Struct(name) => self
+                .struct_ids
+                .get(name)
+                .is_some_and(|id| struct_done[id.0 as usize]),
+            Type::Enum(name) => self
+                .enum_ids
+                .get(name)
+                .is_some_and(|id| enum_done[id.0 as usize]),
+            Type::Result { ok, err } => {
+                self.sema_type_deps_ready(ok, struct_done, enum_done)
+                    && self.sema_type_deps_ready(err, struct_done, enum_done)
+            }
+            _ => true,
+        }
+    }
+
     fn lower_decls(&mut self, decls: &[TopDecl]) {
-        // 1) กำหนด StructId ให้ครบก่อนเพื่อให้ layout อ้างข้ามกันได้
+        // 1) กำหนด StructId และ EnumId ให้ครบก่อนเพื่อให้ layout อ้างข้ามกันได้
         let struct_names: Vec<String> = self.ast_structs.keys().cloned().collect();
         for name in &struct_names {
             let id = StructId(self.structs.len() as u32);
@@ -152,25 +184,40 @@ impl ModuleLowerer {
                 });
             }
         }
+        let enum_names: Vec<String> = self.ast_enums.keys().cloned().collect();
+        for name in &enum_names {
+            let id = EnumId(self.enums.len() as u32);
+            self.enum_ids.insert(name.clone(), id);
+            if let Some(info) = self.ast_enums.get(name) {
+                self.enums.push(IrEnum {
+                    id,
+                    name: info.name.clone(),
+                    variants: Vec::new(),
+                    payload_offset: 1,
+                    size: 0,
+                    align: 1,
+                    span: info.span.clone(),
+                });
+            }
+        }
 
         // คำนวณ field offset, size และ align แบบ C (วนแก้จนครบในกรณีประกาศสลับลำดับ)
-        let mut computed = vec![false; self.structs.len()];
-        for _ in 0..=self.structs.len() {
+        let mut struct_done = vec![false; self.structs.len()];
+        let mut enum_done = vec![false; self.enums.len()];
+        let total = struct_names.len() + enum_names.len();
+        for _ in 0..=total {
             let mut progress = false;
             for (idx, name) in struct_names.iter().enumerate() {
-                if computed[idx] {
+                if struct_done[idx] {
                     continue;
                 }
                 let Some(info) = self.ast_structs.get(name).cloned() else {
                     continue;
                 };
-                let deps_ready = info.fields.iter().all(|f| match &f.ty {
-                    Type::Struct(dep) => self
-                        .struct_ids
-                        .get(dep)
-                        .is_some_and(|did| computed[did.0 as usize]),
-                    _ => true,
-                });
+                let deps_ready = info
+                    .fields
+                    .iter()
+                    .all(|f| self.sema_type_deps_ready(&f.ty, &struct_done, &enum_done));
                 if !deps_ready {
                     continue;
                 }
@@ -181,7 +228,8 @@ impl ModuleLowerer {
                     let Some(ir_ty) = self.sema_to_ir(&f.ty, &f.span) else {
                         continue;
                     };
-                    let (fsize, falign) = ir_ty.size_and_align_with(&self.structs, &self.results);
+                    let (fsize, falign) =
+                        ir_ty.size_and_align_with(&self.structs, &self.results, &self.enums);
                     offset = align_up(offset, falign);
                     ir_fields.push(IrField {
                         name: f.name.clone(),
@@ -195,7 +243,66 @@ impl ModuleLowerer {
                 self.structs[idx].fields = ir_fields;
                 self.structs[idx].size = total_size;
                 self.structs[idx].align = max_align;
-                computed[idx] = true;
+                struct_done[idx] = true;
+                progress = true;
+            }
+            for (idx, name) in enum_names.iter().enumerate() {
+                if enum_done[idx] {
+                    continue;
+                }
+                let Some(info) = self.ast_enums.get(name).cloned() else {
+                    continue;
+                };
+                let deps_ready = info.variants.iter().all(|v| {
+                    v.fields
+                        .iter()
+                        .all(|t| self.sema_type_deps_ready(t, &struct_done, &enum_done))
+                });
+                if !deps_ready {
+                    continue;
+                }
+                let mut variants = Vec::with_capacity(info.variants.len());
+                let mut max_align: u32 = 1;
+                let mut max_payload: u32 = 0;
+                let mut rel_offsets_all: Vec<Vec<u32>> = Vec::new();
+                for (tag, v) in info.variants.iter().enumerate() {
+                    let mut rel_off: u32 = 0;
+                    let mut fields = Vec::with_capacity(v.fields.len());
+                    let mut rel_offsets = Vec::with_capacity(v.fields.len());
+                    for fty in &v.fields {
+                        let Some(ir_ty) = self.sema_to_ir(fty, &v.span) else {
+                            continue;
+                        };
+                        let (fsize, falign) =
+                            ir_ty.size_and_align_with(&self.structs, &self.results, &self.enums);
+                        rel_off = align_up(rel_off, falign);
+                        rel_offsets.push(rel_off);
+                        fields.push(ir_ty);
+                        rel_off = rel_off.saturating_add(fsize);
+                        max_align = max_align.max(falign);
+                    }
+                    max_payload = max_payload.max(rel_off);
+                    rel_offsets_all.push(rel_offsets);
+                    variants.push(IrEnumVariant {
+                        name: v.name.clone(),
+                        tag: tag as u32,
+                        fields,
+                        field_offsets: Vec::new(),
+                    });
+                }
+                let payload_offset = align_up(1, max_align);
+                for (v, rels) in variants.iter_mut().zip(rel_offsets_all) {
+                    v.field_offsets = rels
+                        .into_iter()
+                        .map(|r| payload_offset.saturating_add(r))
+                        .collect();
+                }
+                let size = align_up(payload_offset.saturating_add(max_payload), max_align);
+                self.enums[idx].variants = variants;
+                self.enums[idx].payload_offset = payload_offset;
+                self.enums[idx].size = size;
+                self.enums[idx].align = max_align;
+                enum_done[idx] = true;
                 progress = true;
             }
             if !progress {
@@ -801,6 +908,32 @@ impl<'m> FnLowerer<'m> {
                     top.defers.push(body.clone());
                 }
             }
+            Stmt::ContractCheck { kind, cond, span } => {
+                let Some((cond_val, _, _)) = self.lower_expr(cond, Some(&Type::Bool)) else {
+                    return;
+                };
+                let cont_bb = self.new_block();
+                let panic_bb = self.new_block();
+                self.terminate(IrTerminator::CondBr {
+                    cond: cond_val,
+                    then_bb: cont_bb,
+                    else_bb: panic_bb,
+                    span: span.clone(),
+                });
+                self.cur_bb = panic_bb;
+                let code = self.module.intern_string("E0214");
+                let msg = match kind {
+                    vex_parser::ContractKind::Requires => "function requires contract violated",
+                    vex_parser::ContractKind::Ensures => "function ensures contract violated",
+                };
+                let msg_id = self.module.intern_string(msg);
+                self.terminate(IrTerminator::Panic {
+                    code,
+                    msg: msg_id,
+                    span: span.clone(),
+                });
+                self.cur_bb = cont_bb;
+            }
             Stmt::Expr { expr, .. } => {
                 let _ = self.lower_expr(expr, None);
             }
@@ -997,6 +1130,22 @@ impl<'m> FnLowerer<'m> {
                     Some(prim)
                 } else if self.module.ast_structs.contains_key(name) {
                     Some(Type::Struct(name.clone()))
+                } else if self.module.ast_enums.contains_key(name) {
+                    Some(Type::Enum(name.clone()))
+                } else {
+                    None
+                }
+            }
+            vex_parser::TypeKind::UserGeneric { name, args } => {
+                let mut parts = Vec::with_capacity(args.len());
+                for a in args {
+                    parts.push(self.resolve_ast_type(a)?.display_name());
+                }
+                let mangled = format!("{name}${}", parts.join(","));
+                if self.module.ast_structs.contains_key(&mangled) {
+                    Some(Type::Struct(mangled))
+                } else if self.module.ast_enums.contains_key(&mangled) {
+                    Some(Type::Enum(mangled))
                 } else {
                     None
                 }
@@ -1383,6 +1532,18 @@ impl<'m> FnLowerer<'m> {
                         );
                         Some((val, finfo.ty.clone(), f_ir))
                     }
+                    Type::Enum(ename) if name == "tag" => {
+                        let enum_id = *self.module.enum_ids.get(&ename)?;
+                        let val = self.emit_val(
+                            IrType::U32,
+                            IrInstKind::EnumTag {
+                                val: base_val,
+                                enum_id,
+                            },
+                            expr.span.clone(),
+                        );
+                        Some((val, Type::U32, IrType::U32))
+                    }
                     _ => None,
                 }
             }
@@ -1537,6 +1698,44 @@ impl<'m> FnLowerer<'m> {
                 );
                 Some((val, Type::Struct(name.clone()), ir_ty))
             }
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                args,
+            } => {
+                let enum_id = *self.module.enum_ids.get(enum_name)?;
+                let info = self.module.ast_enums.get(enum_name)?.clone();
+                let (tag, vinfo) = info
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| v.name == *variant)?;
+                let mut ordered = Vec::with_capacity(vinfo.fields.len());
+                for (arg, expected_ty) in args.iter().zip(vinfo.fields.iter()) {
+                    let (v, _, _) = self.lower_expr(arg, Some(expected_ty))?;
+                    ordered.push(v);
+                }
+                let ir_ty = IrType::Enum(enum_id);
+                let val = self.emit_val(
+                    ir_ty,
+                    IrInstKind::EnumInit {
+                        enum_id,
+                        variant: tag as u32,
+                        fields: ordered,
+                    },
+                    expr.span.clone(),
+                );
+                Some((val, Type::Enum(enum_name.clone()), ir_ty))
+            }
+            ExprKind::PointerCast {
+                target,
+                expr: inner,
+            } => {
+                let (val, _, _) = self.lower_expr(inner, None)?;
+                let target_ty = self.resolve_ast_type(target)?;
+                Some((val, target_ty, IrType::Ptr))
+            }
+            ExprKind::GenericStructLit { .. } => None,
             ExprKind::UnsafeBlock(block) => {
                 self.push_scope();
                 let last_idx = block.stmts.len().saturating_sub(1);
@@ -1796,11 +1995,16 @@ impl<'m> FnLowerer<'m> {
                 return None;
             };
             let elem_ir = self.module.sema_to_ir(elem, span)?;
-            let (elem_size, elem_align) =
-                elem_ir.size_and_align_with(&self.module.structs, &self.module.results);
+            let (elem_size, elem_align) = elem_ir.size_and_align_with(
+                &self.module.structs,
+                &self.module.results,
+                &self.module.enums,
+            );
             let cap_arg = &args.first()?.expr;
             let (cap_val, _, _) = self.lower_expr(cap_arg, Some(&Type::Usize))?;
-            let zero_on_free = self.arena_zero_flags.iter().any(|&z| z);
+            let explicit_zero = args.len() == 2
+                && matches!(&args[1].expr.kind, ExprKind::Ident(n) if n == "zero_on_free");
+            let zero_on_free = explicit_zero || self.arena_zero_flags.iter().any(|&z| z);
             let val = self.emit_val(
                 IrType::Ptr,
                 IrInstKind::SlotMapNew {
@@ -1821,8 +2025,11 @@ impl<'m> FnLowerer<'m> {
                 return None;
             };
             let elem_ir = self.module.sema_to_ir(elem, span)?;
-            let (elem_size, elem_align) =
-                elem_ir.size_and_align_with(&self.module.structs, &self.module.results);
+            let (elem_size, elem_align) = elem_ir.size_and_align_with(
+                &self.module.structs,
+                &self.module.results,
+                &self.module.enums,
+            );
             let len_arg = &args.first()?.expr;
             let (len_val, _, _) = self.lower_expr(len_arg, Some(&Type::Usize))?;
             let val = self.emit_val(
@@ -2187,6 +2394,20 @@ fn format_expr_label(expr: &Expr) -> String {
             format!("{}[{}]", format_expr_label(base), format_expr_label(index))
         }
         ExprKind::StructLit { name, .. } => format!("{name} {{ ... }}"),
+        ExprKind::GenericStructLit {
+            name, type_args, ..
+        } => {
+            let args = type_args
+                .iter()
+                .map(|t| format!("{t:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{name}[{args}] {{ ... }}")
+        }
+        ExprKind::EnumVariant {
+            enum_name, variant, ..
+        } => format!("{enum_name}.{variant}(...)"),
+        ExprKind::PointerCast { .. } => "(*ptr)(...)".to_string(),
         ExprKind::UnsafeBlock(_) => "unsafe { ... }".to_string(),
     }
 }

@@ -60,6 +60,9 @@ pub enum TokenKind {
     KwInout,
     KwMove,
     KwDefer,
+    // คำสงวนที่เปิดใช้งานใน Phase 3
+    KwImport,
+    KwEnum,
 
     // ชื่อตัวแปร/ฟังก์ชัน (identifier) และค่าคงที่ (literal)
     Ident(String),
@@ -156,10 +159,10 @@ pub fn lookup_keyword(ident: &str) -> KeywordLookup {
         "inout" => KeywordLookup::Active(TokenKind::KwInout),
         "move" => KeywordLookup::Active(TokenKind::KwMove),
         "defer" => KeywordLookup::Active(TokenKind::KwDefer),
+        "import" => KeywordLookup::Active(TokenKind::KwImport),
+        "enum" => KeywordLookup::Active(TokenKind::KwEnum),
 
-        // คำสงวนที่จองไว้สำหรับ Phase 3 (7 คำ)
-        "import" => KeywordLookup::Reserved("import"),
-        "enum" => KeywordLookup::Reserved("enum"),
+        // คำสงวนที่จองไว้สำหรับ Phase 3 ถัดไป (5 คำ)
         "interface" => KeywordLookup::Reserved("interface"),
         "switch" => KeywordLookup::Reserved("switch"),
         "case" => KeywordLookup::Reserved("case"),

@@ -1,5 +1,8 @@
 package main
 
-pub type Box[T] struct {
-    val T
+func same[T](a T, b T) T { return a }
+
+pub func main() i32 {
+    x := same(i32(1), i64(2))
+    return i32(x)
 }

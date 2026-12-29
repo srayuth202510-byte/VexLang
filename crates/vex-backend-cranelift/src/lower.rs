@@ -13,9 +13,9 @@ use cranelift_module::{DataDescription, DataId, FuncId as ClFuncId, Linkage, Mod
 use std::collections::BTreeMap;
 use vex_diag::{Diagnostic, Severity, Span};
 use vex_ir::{
-    BinOpKind, BlockId, CmpOp, ExternId, FuncId, IrFunction, IrInst, IrInstKind, IrModule,
-    IrResult, IrStruct, IrTerminator, IrType, OverflowMode, ResultId, SlotId, StructId, ValueId,
-    Verified,
+    BinOpKind, BlockId, CmpOp, EnumId, ExternId, FuncId, IrEnum, IrFunction, IrInst, IrInstKind,
+    IrModule, IrResult, IrStruct, IrTerminator, IrType, OverflowMode, ResultId, SlotId, StructId,
+    ValueId, Verified,
 };
 use vex_sema::BuildProfile;
 
@@ -429,7 +429,12 @@ fn scalar_cl_type(ty: IrType, ptr_ty: ClType) -> Option<ClType> {
         IrType::Isize | IrType::Usize | IrType::Ptr => Some(ptr_ty),
         IrType::F32 => Some(types::F32),
         IrType::F64 => Some(types::F64),
-        IrType::Void | IrType::Str | IrType::Slice | IrType::Result(_) | IrType::Struct(_) => None,
+        IrType::Void
+        | IrType::Str
+        | IrType::Slice
+        | IrType::Result(_)
+        | IrType::Struct(_)
+        | IrType::Enum(_) => None,
     }
 }
 
@@ -441,7 +446,10 @@ fn align_shift(align: u32) -> u8 {
 fn build_vex_sig<M: Module>(module: &M, func: &IrFunction, ptr_ty: ClType) -> Signature {
     let mut sig = module.make_signature();
     // กรณีคืน Struct หรือ Result ใช้ hidden sret pointer เป็นพารามิเตอร์ตัวแรก
-    if matches!(func.ret, IrType::Struct(_) | IrType::Result(_)) {
+    if matches!(
+        func.ret,
+        IrType::Struct(_) | IrType::Result(_) | IrType::Enum(_)
+    ) {
         sig.params.push(AbiParam::new(ptr_ty));
     }
     for p in &func.params {
@@ -451,7 +459,9 @@ fn build_vex_sig<M: Module>(module: &M, func: &IrFunction, ptr_ty: ClType) -> Si
                 sig.params.push(AbiParam::new(ptr_ty));
                 sig.params.push(AbiParam::new(ptr_ty));
             }
-            IrType::Struct(_) | IrType::Result(_) => sig.params.push(AbiParam::new(ptr_ty)),
+            IrType::Struct(_) | IrType::Result(_) | IrType::Enum(_) => {
+                sig.params.push(AbiParam::new(ptr_ty))
+            }
             other => {
                 if let Some(cl_ty) = scalar_cl_type(other, ptr_ty) {
                     sig.params.push(AbiParam::new(cl_ty));
@@ -460,7 +470,7 @@ fn build_vex_sig<M: Module>(module: &M, func: &IrFunction, ptr_ty: ClType) -> Si
         }
     }
     match func.ret {
-        IrType::Void | IrType::Struct(_) | IrType::Result(_) => {}
+        IrType::Void | IrType::Struct(_) | IrType::Result(_) | IrType::Enum(_) => {}
         IrType::Str | IrType::Slice => {
             sig.returns.push(AbiParam::new(ptr_ty));
             sig.returns.push(AbiParam::new(ptr_ty));
@@ -791,6 +801,16 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         })
     }
 
+    fn enum_def(&self, id: EnumId, span: &Span) -> Result<&IrEnum, Box<Diagnostic>> {
+        self.ir.enums().get(id.0 as usize).ok_or_else(|| {
+            backend_err(
+                span,
+                format!("invalid enum id {}", id.0),
+                format!("ไม่พบ enum id {}", id.0),
+            )
+        })
+    }
+
     fn val(&self, id: ValueId, span: &Span) -> Result<LoweredVal, Box<Diagnostic>> {
         self.values.get(&id).copied().ok_or_else(|| {
             backend_err(
@@ -842,9 +862,9 @@ impl<M: Module> FnLowerer<'_, '_, M> {
 
         // จอง stack slot สำหรับตัวแปรท้องถิ่นทั้งหมด
         for slot in &self.func.slots {
-            let (size, align) = slot
-                .ty
-                .size_and_align_with(self.ir.structs(), self.ir.results());
+            let (size, align) =
+                slot.ty
+                    .size_and_align_with(self.ir.structs(), self.ir.results(), self.ir.enums());
             let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 size.max(1),
@@ -860,7 +880,10 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         self.builder.switch_to_block(entry_bb);
         let raw_params: Vec<ClValue> = self.builder.block_params(entry_bb).to_vec();
         let mut idx = 0usize;
-        if matches!(self.func.ret, IrType::Struct(_) | IrType::Result(_)) {
+        if matches!(
+            self.func.ret,
+            IrType::Struct(_) | IrType::Result(_) | IrType::Enum(_)
+        ) {
             if let Some(&ptr) = raw_params.get(idx) {
                 self.sret_ptr = Some(ptr);
                 idx += 1;
@@ -988,6 +1011,18 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 self.emit_copy_bytes(ptr, dst, st_size);
                 Ok(LoweredVal::Scalar(dst))
             }
+            IrType::Enum(eid) => {
+                let en = self.enum_def(eid, span)?;
+                let (en_size, size, align) = (en.size, en.size.max(1), en.align);
+                let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    size,
+                    align_shift(align),
+                ));
+                let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                self.emit_copy_bytes(ptr, dst, en_size);
+                Ok(LoweredVal::Scalar(dst))
+            }
             other => {
                 let Some(cl_ty) = scalar_cl_type(other, self.ptr_ty) else {
                     return Err(backend_err(
@@ -1028,6 +1063,11 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 self.emit_copy_bytes(src, ptr, size);
                 Ok(())
             }
+            (IrType::Enum(eid), LoweredVal::Scalar(src)) => {
+                let size = self.enum_def(eid, span)?.size;
+                self.emit_copy_bytes(src, ptr, size);
+                Ok(())
+            }
             (_, LoweredVal::Scalar(v)) => {
                 self.builder.ins().store(flags, v, ptr, 0);
                 Ok(())
@@ -1042,7 +1082,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
 
     fn emit_zero_return(&mut self) {
         match self.func.ret {
-            IrType::Void | IrType::Struct(_) | IrType::Result(_) => {
+            IrType::Void | IrType::Struct(_) | IrType::Result(_) | IrType::Enum(_) => {
                 self.builder.ins().return_(&[]);
             }
             IrType::Str | IrType::Slice => {
@@ -1277,6 +1317,45 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 }
                 LoweredVal::Scalar(base)
             }
+            IrInstKind::EnumInit {
+                enum_id,
+                variant,
+                fields,
+            } => {
+                let en = self.enum_def(*enum_id, &inst.span)?.clone();
+                let Some(v) = en.variants.get(*variant as usize) else {
+                    return Err(backend_err(
+                        &inst.span,
+                        format!("invalid enum variant index {variant} on `{}`", en.name),
+                        format!("ไม่พบ variant ลำดับ {variant} ของ enum `{}`", en.name),
+                    ));
+                };
+                let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    en.size.max(1),
+                    align_shift(en.align),
+                ));
+                let base = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                let tag_val = self.builder.ins().iconst(types::I8, i64::from(v.tag));
+                self.builder.ins().store(MemFlags::new(), tag_val, base, 0);
+                for ((f_ty, f_off), &f_val_id) in v
+                    .fields
+                    .iter()
+                    .zip(v.field_offsets.iter())
+                    .zip(fields.iter())
+                {
+                    let f_addr = self.builder.ins().iadd_imm(base, i64::from(*f_off));
+                    let f_val = self.val(f_val_id, &inst.span)?;
+                    self.emit_store_ty(f_addr, f_val, *f_ty, &inst.span)?;
+                }
+                LoweredVal::Scalar(base)
+            }
+            IrInstKind::EnumTag { val, .. } => {
+                let base = self.scalar(*val, &inst.span)?;
+                let tag8 = self.builder.ins().load(types::I8, MemFlags::new(), base, 0);
+                let tag = self.builder.ins().uextend(types::I32, tag8);
+                LoweredVal::Scalar(tag)
+            }
             IrInstKind::FieldGet {
                 base,
                 struct_id,
@@ -1432,8 +1511,11 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     "ดัชนีของ slice เกินขอบเขต",
                     &inst.span,
                 )?;
-                let (elem_size, _) =
-                    elem_ty.size_and_align_with(self.ir.structs(), self.ir.results());
+                let (elem_size, _) = elem_ty.size_and_align_with(
+                    self.ir.structs(),
+                    self.ir.results(),
+                    self.ir.enums(),
+                );
                 let elem_sz_val = self.builder.ins().iconst(self.ptr_ty, i64::from(elem_size));
                 let off = self.builder.ins().imul(idx, elem_sz_val);
                 let elem_ptr = self.builder.ins().iadd(ptr, off);
@@ -1456,8 +1538,11 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     "ดัชนีของ slice เกินขอบเขต",
                     &inst.span,
                 )?;
-                let (elem_size, _) =
-                    elem_ty.size_and_align_with(self.ir.structs(), self.ir.results());
+                let (elem_size, _) = elem_ty.size_and_align_with(
+                    self.ir.structs(),
+                    self.ir.results(),
+                    self.ir.enums(),
+                );
                 let elem_sz_val = self.builder.ins().iconst(self.ptr_ty, i64::from(elem_size));
                 let off = self.builder.ins().imul(idx, elem_sz_val);
                 let elem_ptr = self.builder.ins().iadd(ptr, off);
@@ -1481,8 +1566,11 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     "ดัชนีของ slice เกินขอบเขต",
                     &inst.span,
                 )?;
-                let (elem_size, _) =
-                    elem_ty.size_and_align_with(self.ir.structs(), self.ir.results());
+                let (elem_size, _) = elem_ty.size_and_align_with(
+                    self.ir.structs(),
+                    self.ir.results(),
+                    self.ir.enums(),
+                );
                 let elem_sz_val = self.builder.ins().iconst(self.ptr_ty, i64::from(elem_size));
                 let off = self.builder.ins().imul(idx, elem_sz_val);
                 let elem_ptr = self.builder.ins().iadd(ptr, off);
@@ -1683,7 +1771,11 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             }
             IrInstKind::SlotMapInsert { map, val, elem_ty } => {
                 let m = self.scalar(*map, &inst.span)?;
-                let (esz, eal) = elem_ty.size_and_align_with(self.ir.structs(), self.ir.results());
+                let (esz, eal) = elem_ty.size_and_align_with(
+                    self.ir.structs(),
+                    self.ir.results(),
+                    self.ir.enums(),
+                );
                 let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     esz.max(1),
@@ -1751,7 +1843,11 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             } => {
                 let m = self.scalar(*map, &inst.span)?;
                 let h = self.scalar(*handle, &inst.span)?;
-                let (esz, eal) = elem_ty.size_and_align_with(self.ir.structs(), self.ir.results());
+                let (esz, eal) = elem_ty.size_and_align_with(
+                    self.ir.structs(),
+                    self.ir.results(),
+                    self.ir.enums(),
+                );
                 let out_ss = self.builder.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     esz.max(1),
@@ -2338,6 +2434,18 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 cl_args.push(addr);
                 Some(addr)
             }
+            IrType::Enum(eid) => {
+                let en = self.enum_def(eid, span)?;
+                let (size, align) = (en.size.max(1), en.align);
+                let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    size,
+                    align_shift(align),
+                ));
+                let addr = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                cl_args.push(addr);
+                Some(addr)
+            }
             _ => None,
         };
 
@@ -2375,7 +2483,9 @@ impl<M: Module> FnLowerer<'_, '_, M> {
 
         Ok(match (ret_ty, sret_addr) {
             (IrType::Void, _) => LoweredVal::Void,
-            (IrType::Struct(_) | IrType::Result(_), Some(addr)) => LoweredVal::Scalar(addr),
+            (IrType::Struct(_) | IrType::Result(_) | IrType::Enum(_), Some(addr)) => {
+                LoweredVal::Scalar(addr)
+            }
             (IrType::Str | IrType::Slice, _) => LoweredVal::Str(results[0], results[1]),
             _ => LoweredVal::Scalar(results[0]),
         })
@@ -2511,7 +2621,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     .declare_func_in_func(self.rt.dbg_ptr, self.builder.func);
                 self.builder.ins().call(f, &args);
             }
-            (IrType::Struct(_), _) => {
+            (IrType::Struct(_) | IrType::Enum(_), _) => {
                 let f = self
                     .module
                     .declare_func_in_func(self.rt.dbg_struct, self.builder.func);
@@ -2601,6 +2711,14 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 (IrType::Result(rid), Some(vid)) => {
                     let src = self.scalar(*vid, span)?;
                     let size = self.result_def(rid, span)?.size;
+                    if let Some(dst) = self.sret_ptr {
+                        self.emit_copy_bytes(src, dst, size);
+                    }
+                    self.builder.ins().return_(&[]);
+                }
+                (IrType::Enum(eid), Some(vid)) => {
+                    let src = self.scalar(*vid, span)?;
+                    let size = self.enum_def(eid, span)?.size;
                     if let Some(dst) = self.sret_ptr {
                         self.emit_copy_bytes(src, dst, size);
                     }

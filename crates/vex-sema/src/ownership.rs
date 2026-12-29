@@ -126,6 +126,7 @@ pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<
     let mut verifier = OwnershipVerifier {
         functions: checked.program.functions().clone(),
         structs: checked.program.structs().clone(),
+        enums: checked.program.enums().clone(),
         scopes: Vec::new(),
         defer_reads: Vec::new(),
         loop_depth: 0,
@@ -155,6 +156,7 @@ pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<
 struct OwnershipVerifier {
     functions: BTreeMap<String, FuncSig>,
     structs: BTreeMap<String, StructInfo>,
+    enums: BTreeMap<String, crate::EnumInfo>,
     scopes: ScopeSnapshot,
     /// รายการตัวแปรที่ถูกอ่านภายใน `defer` แยกตาม lexical scope
     defer_reads: Vec<Vec<(String, Span)>>,
@@ -503,6 +505,10 @@ impl OwnershipVerifier {
                 true
             }
             Stmt::Unsafe { body, .. } => self.check_block(body, true),
+            Stmt::ContractCheck { cond, .. } => {
+                self.check_expr(cond);
+                false
+            }
             Stmt::Arena {
                 size,
                 zero_on_free,
@@ -876,6 +882,17 @@ impl OwnershipVerifier {
                     }
                 }
             }
+            ExprKind::GenericStructLit { fields, .. } => {
+                for f in fields {
+                    self.check_expr(&f.value);
+                }
+            }
+            ExprKind::EnumVariant { args, .. } => {
+                for a in args {
+                    self.check_expr(a);
+                }
+            }
+            ExprKind::PointerCast { expr: inner, .. } => self.check_expr(inner),
             ExprKind::UnsafeBlock(block) => {
                 let _ = self.check_block(block, true);
             }
@@ -1362,6 +1379,19 @@ impl OwnershipVerifier {
                     Self::collect_access_paths(&f.value, arg_idx, mode, out);
                 }
             }
+            ExprKind::GenericStructLit { fields, .. } => {
+                for f in fields {
+                    Self::collect_access_paths(&f.value, arg_idx, mode, out);
+                }
+            }
+            ExprKind::EnumVariant { args, .. } => {
+                for a in args {
+                    Self::collect_access_paths(a, arg_idx, mode, out);
+                }
+            }
+            ExprKind::PointerCast { expr: inner, .. } => {
+                Self::collect_access_paths(inner, arg_idx, mode, out);
+            }
             ExprKind::IntLit(_)
             | ExprKind::UnitLit { .. }
             | ExprKind::FloatLit(_)
@@ -1444,6 +1474,19 @@ impl OwnershipVerifier {
                     Self::collect_expr_reads(&f.value, out);
                 }
             }
+            ExprKind::GenericStructLit { fields, .. } => {
+                for f in fields {
+                    Self::collect_expr_reads(&f.value, out);
+                }
+            }
+            ExprKind::EnumVariant { args, .. } => {
+                for a in args {
+                    Self::collect_expr_reads(a, out);
+                }
+            }
+            ExprKind::PointerCast { expr: inner, .. } => {
+                Self::collect_expr_reads(inner, out);
+            }
             ExprKind::UnsafeBlock(block) => Self::collect_block_reads(block, out),
             ExprKind::IntLit(_)
             | ExprKind::UnitLit { .. }
@@ -1493,6 +1536,8 @@ impl OwnershipVerifier {
                     Some(prim)
                 } else if self.structs.contains_key(name) {
                     Some(Type::Struct(name.clone()))
+                } else if self.enums.contains_key(name) {
+                    Some(Type::Enum(name.clone()))
                 } else {
                     None
                 }
@@ -1516,6 +1561,25 @@ impl OwnershipVerifier {
             TypeKind::Handle(elem) => self
                 .resolve_type_readonly(elem)
                 .map(|t| Type::Handle(Box::new(t))),
+            TypeKind::UserGeneric { name, args } => {
+                let mut resolved = Vec::with_capacity(args.len());
+                for a in args {
+                    resolved.push(self.resolve_type_readonly(a)?);
+                }
+                let joined = resolved
+                    .iter()
+                    .map(Type::display_name)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mangled = format!("{name}${joined}");
+                if self.structs.contains_key(&mangled) {
+                    Some(Type::Struct(mangled))
+                } else if self.enums.contains_key(&mangled) {
+                    Some(Type::Enum(mangled))
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -1526,7 +1590,26 @@ impl OwnershipVerifier {
             ExprKind::StrLit(_) => Some(Type::Str),
             ExprKind::BoolLit(_) => Some(Type::Bool),
             ExprKind::Ident(name) => self.lookup_var(name).and_then(|v| v.ty.clone()),
-            ExprKind::StructLit { name, .. } => Some(Type::Struct(name.clone())),
+            ExprKind::StructLit { name, fields } => {
+                if self.structs.contains_key(name) {
+                    Some(Type::Struct(name.clone()))
+                } else {
+                    // generic struct literal before rewrite (during ownership? shouldn't happen)
+                    let _ = fields;
+                    Some(Type::Struct(name.clone()))
+                }
+            }
+            ExprKind::GenericStructLit {
+                name, type_args, ..
+            } => {
+                let mut parts = Vec::new();
+                for a in type_args {
+                    parts.push(self.resolve_type_readonly(a)?.display_name());
+                }
+                Some(Type::Struct(format!("{name}${}", parts.join(","))))
+            }
+            ExprKind::EnumVariant { enum_name, .. } => Some(Type::Enum(enum_name.clone())),
+            ExprKind::PointerCast { target, .. } => self.resolve_type_readonly(target),
             ExprKind::Unary { op, operand } => match op {
                 UnaryOp::AddrOf => self
                     .infer_expr_type(operand)
@@ -1572,6 +1655,10 @@ impl OwnershipVerifier {
                 },
                 Type::Result { .. } => match name.as_str() {
                     "is_ok" | "is_err" => Some(Type::Bool),
+                    _ => None,
+                },
+                Type::Enum(_) => match name.as_str() {
+                    "tag" => Some(Type::U32),
                     _ => None,
                 },
                 _ => None,

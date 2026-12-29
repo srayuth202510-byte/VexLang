@@ -9,9 +9,9 @@ mod lower;
 mod verify;
 
 pub use ir::{
-    BinOpKind, BlockId, CmpOp, ExternId, FuncId, IrBlock, IrExternFn, IrField, IrFunction, IrInst,
-    IrInstKind, IrLocalSlot, IrParam, IrResult, IrStruct, IrTerminator, IrType, OverflowMode,
-    ResultId, SlotId, StringId, StructId, ValueId,
+    BinOpKind, BlockId, CmpOp, EnumId, ExternId, FuncId, IrBlock, IrEnum, IrEnumVariant,
+    IrExternFn, IrField, IrFunction, IrInst, IrInstKind, IrLocalSlot, IrParam, IrResult, IrStruct,
+    IrTerminator, IrType, OverflowMode, ResultId, SlotId, StringId, StructId, ValueId,
 };
 
 use std::marker::PhantomData;
@@ -37,6 +37,7 @@ pub struct IrModule<State> {
     span: Span,
     profile: BuildProfile,
     structs: Vec<IrStruct>,
+    enums: Vec<IrEnum>,
     results: Vec<IrResult>,
     externs: Vec<IrExternFn>,
     functions: Vec<IrFunction>,
@@ -63,6 +64,11 @@ impl<State> IrModule<State> {
     #[must_use]
     pub fn structs(&self) -> &[IrStruct] {
         &self.structs
+    }
+
+    #[must_use]
+    pub fn enums(&self) -> &[IrEnum] {
+        &self.enums
     }
 
     #[must_use]
@@ -98,8 +104,13 @@ impl<State> IrModule<State> {
 /// let _ = vex_ir::lower(unchecked);
 /// ```
 pub fn lower(ast: TypedAst) -> Result<IrModule<Verified>, Vec<Diagnostic>> {
-    let raw = lower::lower_typed_ast(ast)?;
+    let (raw, enums) = lower::lower_typed_ast(ast)?;
+    // รัน verifier แบบ base ก่อน (จะใช้ enum table เป็นหน่วงในกรณีตรวจ enum) แล้วรันเพิ่ม enum table
     let errors = verify::verify_raw_module(&raw);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let errors = verify::verify_raw_module_with_enums(&raw, &enums);
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -109,6 +120,7 @@ pub fn lower(ast: TypedAst) -> Result<IrModule<Verified>, Vec<Diagnostic>> {
         span: raw.span,
         profile: raw.profile,
         structs: raw.structs,
+        enums,
         results: raw.results,
         externs: raw.externs,
         functions: raw.functions,
@@ -448,5 +460,78 @@ func main() Result[i64, str] {
                 .iter()
                 .any(|k| matches!(k, IrInstKind::SlotMapFree { .. }))
         );
+    }
+    #[test]
+    fn lowers_phase3_enum_layout_construction_and_tag() {
+        let src = r#"package main
+type Shape enum {
+    Unit
+    Circle(i64)
+    Rect(i64, i64)
+}
+func describe(s Shape) i64 {
+    if s.tag == 1 { return 7 }
+    return 0
+}
+pub func main() i32 {
+    s := Shape.Circle(7)
+    if describe(s) == 7 && s.tag == 1 { return 0 }
+    return 1
+}
+"#;
+        let ir = lower_src(src, CheckOptions::dev()).unwrap();
+        assert_eq!(ir.enums().len(), 1);
+        let en = &ir.enums()[0];
+        assert_eq!(en.name, "Shape");
+        // tag u8 at offset 0, payload aligned to 8 => payload offset 8; i64 payload size 8
+        assert_eq!(en.size, 24);
+        assert_eq!(en.align, 8);
+        assert_eq!(en.payload_offset, 8);
+        assert_eq!(en.variants.len(), 3);
+        assert_eq!(en.variants[0].name, "Unit");
+        assert!(en.variants[0].fields.is_empty());
+        assert_eq!(en.variants[1].name, "Circle");
+        assert_eq!(en.variants[1].fields.len(), 1);
+        assert_eq!(en.variants[1].field_offsets, vec![8]);
+        assert_eq!(en.variants[2].name, "Rect");
+        assert_eq!(en.variants[2].fields.len(), 2);
+        assert_eq!(en.variants[2].field_offsets, vec![8, 16]);
+        // `Shape.Circle(7)` ต้องถูก rewrite เป็น `EnumVariant` และ emit `EnumInit`
+        let main_fn = ir.functions().iter().find(|f| f.name == "main").unwrap();
+        let has_enum_init = main_fn.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(i.kind, IrInstKind::EnumInit { .. }))
+        });
+        assert!(has_enum_init);
+        // `.tag` ต้องเป็น `EnumTag` แล้ว
+        let has_enum_tag = main_fn.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(i.kind, IrInstKind::EnumTag { .. }))
+        });
+        assert!(has_enum_tag);
+    }
+
+    #[test]
+    fn lowers_generic_function_specialization_by_deterministic_name() {
+        let src = r#"package main
+func identity[T](x T) T { return x }
+func main() i32 {
+    x := identity(42)
+    if x == 42 { return 0 }
+    return 1
+}
+"#;
+        let ir = lower_src(src, CheckOptions::dev()).unwrap();
+        assert!(ir.functions().iter().any(|f| f.name == "identity$i64"));
+        let id = ir
+            .functions()
+            .iter()
+            .find(|f| f.name == "identity$i64")
+            .unwrap();
+        assert_eq!(id.params.len(), 1);
+        assert_eq!(id.params[0].ty, IrType::I64);
+        assert_eq!(id.ret, IrType::I64);
     }
 }

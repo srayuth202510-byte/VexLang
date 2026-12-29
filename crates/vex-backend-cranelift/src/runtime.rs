@@ -290,10 +290,13 @@ pub(crate) extern "C" fn vex_panic_jit(
             slice_str(file_ptr, file_len),
         )
     };
-    let (code, kind) = if code_str == "E0911" {
-        ("E0911", "stale_slotmap_handle")
-    } else {
-        ("E0910", "runtime_panic")
+    let (code, kind) = match code_str {
+        "E0911" => ("E0911", "stale_slotmap_handle"),
+        "E0214" => ("E0214", "contract_violation"),
+        "E0912" => ("E0912", "slice_bounds"),
+        "E0913" => ("E0913", "division_by_zero"),
+        "E0910" => ("E0910", "runtime_panic"),
+        other => (other, "runtime_panic"),
     };
     let diag = Diagnostic {
         code,
