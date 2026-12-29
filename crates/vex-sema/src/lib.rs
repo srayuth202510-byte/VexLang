@@ -1,10 +1,18 @@
 #![forbid(unsafe_code)]
-//! Type Checker + Local Ownership / Second-Class Reference / Exclusivity Verifier
+//! Type Checker + กฎความปลอดภัยตัวเลข, immutability, `unsafe`/`extern "C"` และ `dbg(...)`
 //!
-//! [`TypedAst`] เป็นชนิดที่สร้างได้ทางเดียวผ่าน [`check`] เท่านั้น (`P8`)
+//! [`TypedAst`] เป็นชนิดที่สร้างได้ทางเดียวผ่าน [`check`] หรือ [`check_with_options`] เท่านั้น (`P8`)
 
-use vex_diag::{Diagnostic, Severity, Span};
-use vex_parser::{Ast, Unchecked};
+mod types;
+
+pub use types::{BuildProfile, CheckOptions, CheckedProgram, FuncSig, StructInfo, Type};
+
+use std::collections::{BTreeMap, BTreeSet};
+use vex_diag::{Diagnostic, Severity, Span, SuggestedEdit};
+use vex_parser::{
+    Ast, BinaryOp, Block, ElseBranch, Expr, ExprKind, ExternBlock, ForStmt, FuncDecl, IfStmt, Stmt,
+    StructDecl, TopDecl, TypeExpr, TypeKind, UnaryOp, Unchecked,
+};
 
 /// AST ที่ผ่านการตรวจจาก `vex-sema` แล้วเท่านั้น
 ///
@@ -22,6 +30,7 @@ use vex_parser::{Ast, Unchecked};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedAst {
     ast: Ast<Unchecked>,
+    program: CheckedProgram,
 }
 
 impl TypedAst {
@@ -39,28 +48,1432 @@ impl TypedAst {
     pub fn ast(&self) -> &Ast<Unchecked> {
         &self.ast
     }
+
+    #[must_use]
+    pub fn structs(&self) -> &BTreeMap<String, StructInfo> {
+        self.program.structs()
+    }
+
+    #[must_use]
+    pub fn functions(&self) -> &BTreeMap<String, FuncSig> {
+        self.program.functions()
+    }
+
+    #[must_use]
+    pub const fn profile(&self) -> BuildProfile {
+        self.program.profile()
+    }
 }
 
-/// ตรวจสอบ AST และเลื่อนสถานะเป็น [`TypedAst`] เมื่อผ่านทุกกฎ (fail-closed ตาม P1)
+/// ตรวจสอบ AST ด้วยโปรไฟล์ `Dev` แล้วเลื่อนสถานะเป็น [`TypedAst`] เมื่อผ่านทุกกฎ (fail-closed ตาม P1)
 pub fn check(ast: Ast<Unchecked>) -> Result<TypedAst, Vec<Diagnostic>> {
+    check_with_options(ast, CheckOptions::dev())
+}
+
+/// ตรวจสอบ AST ตามตัวเลือก `options` (เช่น `CheckOptions::release()` เพื่อบล็อก `dbg(...)`)
+pub fn check_with_options(
+    ast: Ast<Unchecked>,
+    options: CheckOptions,
+) -> Result<TypedAst, Vec<Diagnostic>> {
     if ast.package().trim().is_empty() {
         return Err(vec![Diagnostic {
             code: "E0200",
             kind: "missing_package_name",
             severity: Severity::Error,
-            span: Some(ast.span().clone()),
+            span: Some(ast.package_span().clone()),
             message_en: "source file must declare a non-empty package name".to_string(),
             message_th: "ไฟล์ซอร์สโค้ดต้องประกาศชื่อ package ที่ไม่ว่าง".to_string(),
             suggested_edits: Vec::new(),
         }]);
     }
 
-    Ok(TypedAst { ast })
+    let mut checker = Checker::new(options);
+    checker.pass1_collect_decls(ast.decls());
+    checker.check_recursive_structs();
+    checker.pass2_check_bodies(ast.decls());
+
+    if checker.diagnostics.is_empty() {
+        let program = CheckedProgram::new(checker.structs, checker.functions, options.profile);
+        Ok(TypedAst { ast, program })
+    } else {
+        Err(checker.diagnostics)
+    }
+}
+
+/// ข้อมูลตัวแปรใน lexical scope ปัจจุบัน
+#[derive(Debug, Clone)]
+struct VarBinding {
+    ty: Type,
+    mutable: bool,
+}
+
+/// สถานะภายในของตัวตรวจ semantic แบบ 2-pass
+struct Checker {
+    options: CheckOptions,
+    structs: BTreeMap<String, StructInfo>,
+    functions: BTreeMap<String, FuncSig>,
+    scopes: Vec<BTreeMap<String, VarBinding>>,
+    loop_depth: usize,
+    unsafe_depth: usize,
+    current_ret: Type,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl Checker {
+    fn new(options: CheckOptions) -> Self {
+        Self {
+            options,
+            structs: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            scopes: Vec::new(),
+            loop_depth: 0,
+            unsafe_depth: 0,
+            current_ret: Type::Void,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn emit(
+        &mut self,
+        code: &'static str,
+        kind: &'static str,
+        span: Span,
+        message_en: impl Into<String>,
+        message_th: impl Into<String>,
+    ) {
+        self.diagnostics.push(Diagnostic {
+            code,
+            kind,
+            severity: Severity::Error,
+            span: Some(span),
+            message_en: message_en.into(),
+            message_th: message_th.into(),
+            suggested_edits: Vec::new(),
+        });
+    }
+
+    fn emit_with_edits(
+        &mut self,
+        code: &'static str,
+        kind: &'static str,
+        span: Span,
+        message_en: impl Into<String>,
+        message_th: impl Into<String>,
+        suggested_edits: Vec<SuggestedEdit>,
+    ) {
+        self.diagnostics.push(Diagnostic {
+            code,
+            kind,
+            severity: Severity::Error,
+            span: Some(span),
+            message_en: message_en.into(),
+            message_th: message_th.into(),
+            suggested_edits,
+        });
+    }
+
+    /// Pass 1: เก็บชื่อ `struct`, resolve ฟิลด์ และเก็บ signature ของ `func` / `extern "C"`
+    fn pass1_collect_decls(&mut self, decls: &[TopDecl]) {
+        // รอบแรกเก็บเฉพาะชื่อ struct ก่อนเพื่อให้ฟิลด์อ้างถึง struct ที่ประกาศทีหลังได้
+        for decl in decls {
+            if let TopDecl::Struct(st) = decl {
+                if Type::from_primitive_name(&st.name).is_some() {
+                    self.emit(
+                        "E0201",
+                        "shadow_primitive_type",
+                        st.name_span.clone(),
+                        format!("struct name `{}` cannot shadow a primitive type", st.name),
+                        format!("ชื่อ struct `{}` ซ้ำกับชนิดพื้นฐานของภาษาไม่ได้", st.name),
+                    );
+                    continue;
+                }
+                if self.structs.contains_key(&st.name) {
+                    self.emit(
+                        "E0201",
+                        "duplicate_struct",
+                        st.name_span.clone(),
+                        format!("duplicate struct declaration `{}`", st.name),
+                        format!("พบการประกาศ struct `{}` ซ้ำ", st.name),
+                    );
+                    continue;
+                }
+                self.structs.insert(
+                    st.name.clone(),
+                    StructInfo {
+                        name: st.name.clone(),
+                        is_pub: st.is_pub,
+                        fields: Vec::new(),
+                        span: st.span.clone(),
+                    },
+                );
+            }
+        }
+
+        // รอบสอง resolve ฟิลด์ของ struct และ signature ของฟังก์ชัน
+        for decl in decls {
+            match decl {
+                TopDecl::Struct(st) => self.resolve_struct_fields(st),
+                TopDecl::Func(func) => self.register_func_sig(func),
+                TopDecl::Extern(ext) => self.register_extern_block(ext),
+            }
+        }
+    }
+
+    fn resolve_struct_fields(&mut self, st: &StructDecl) {
+        let mut seen = BTreeSet::new();
+        let mut fields = Vec::new();
+        for field in &st.fields {
+            if !seen.insert(field.name.clone()) {
+                self.emit(
+                    "E0201",
+                    "duplicate_field",
+                    field.span.clone(),
+                    format!("duplicate field `{}` in struct `{}`", field.name, st.name),
+                    format!("พบฟิลด์ `{}` ซ้ำใน struct `{}`", field.name, st.name),
+                );
+                continue;
+            }
+            if let Some(ty) = self.resolve_type_expr(&field.ty) {
+                if ty == Type::Void {
+                    self.emit(
+                        "E0202",
+                        "invalid_field_type",
+                        field.ty.span.clone(),
+                        "struct field cannot have type `void`",
+                        "ฟิลด์ของ struct ใช้ชนิด `void` ไม่ได้",
+                    );
+                } else {
+                    fields.push((field.name.clone(), ty, field.is_pub));
+                }
+            }
+        }
+        if let Some(info) = self.structs.get_mut(&st.name) {
+            info.fields = fields;
+        }
+    }
+
+    fn register_func_sig(&mut self, func: &FuncDecl) {
+        if self.functions.contains_key(&func.name) {
+            self.emit(
+                "E0201",
+                "duplicate_function",
+                func.name_span.clone(),
+                format!("duplicate function declaration `{}`", func.name),
+                format!("พบการประกาศฟังก์ชัน `{}` ซ้ำ", func.name),
+            );
+            return;
+        }
+        let mut params = Vec::new();
+        let mut seen_params = BTreeSet::new();
+        for p in &func.params {
+            if !seen_params.insert(p.name.clone()) {
+                self.emit(
+                    "E0201",
+                    "duplicate_parameter",
+                    p.span.clone(),
+                    format!(
+                        "duplicate parameter `{}` in function `{}`",
+                        p.name, func.name
+                    ),
+                    format!("พบพารามิเตอร์ `{}` ซ้ำในฟังก์ชัน `{}`", p.name, func.name),
+                );
+                continue;
+            }
+            if let Some(ty) = self.resolve_type_expr(&p.ty) {
+                if ty == Type::Void {
+                    self.emit(
+                        "E0202",
+                        "invalid_param_type",
+                        p.ty.span.clone(),
+                        "function parameter cannot have type `void`",
+                        "พารามิเตอร์ของฟังก์ชันใช้ชนิด `void` ไม่ได้",
+                    );
+                } else {
+                    params.push(ty);
+                }
+            }
+        }
+        let ret = match &func.return_type {
+            Some(rt) => self.resolve_type_expr(rt).unwrap_or(Type::Void),
+            None => Type::Void,
+        };
+        self.functions.insert(
+            func.name.clone(),
+            FuncSig {
+                name: func.name.clone(),
+                params,
+                ret,
+                is_extern: false,
+                is_variadic: false,
+                span: func.span.clone(),
+            },
+        );
+    }
+
+    fn register_extern_block(&mut self, ext: &ExternBlock) {
+        if ext.abi != "C" {
+            self.emit(
+                "E0211",
+                "unsupported_extern_abi",
+                ext.abi_span.clone(),
+                format!(
+                    "unsupported extern ABI `\"{}\"` (only `\"C\"` is supported)",
+                    ext.abi
+                ),
+                format!("ไม่รองรับ extern ABI `\"{}\"` (รองรับเฉพาะ `\"C\"`)", ext.abi),
+            );
+            return;
+        }
+        for efn in &ext.fns {
+            if self.functions.contains_key(&efn.name) {
+                self.emit(
+                    "E0201",
+                    "duplicate_function",
+                    efn.name_span.clone(),
+                    format!("duplicate function declaration `{}`", efn.name),
+                    format!("พบการประกาศฟังก์ชัน `{}` ซ้ำ", efn.name),
+                );
+                continue;
+            }
+            let mut params = Vec::new();
+            for p in &efn.params {
+                if let Some(ty) = self.resolve_type_expr(&p.ty) {
+                    params.push(ty);
+                }
+            }
+            let ret = match &efn.return_type {
+                Some(rt) => self.resolve_type_expr(rt).unwrap_or(Type::Void),
+                None => Type::Void,
+            };
+            self.functions.insert(
+                efn.name.clone(),
+                FuncSig {
+                    name: efn.name.clone(),
+                    params,
+                    ret,
+                    is_extern: true,
+                    is_variadic: efn.is_variadic,
+                    span: efn.span.clone(),
+                },
+            );
+        }
+    }
+
+    fn resolve_type_expr(&mut self, ty_expr: &TypeExpr) -> Option<Type> {
+        match &ty_expr.kind {
+            TypeKind::Named(name) => {
+                if let Some(prim) = Type::from_primitive_name(name) {
+                    Some(prim)
+                } else if self.structs.contains_key(name) {
+                    Some(Type::Struct(name.clone()))
+                } else {
+                    self.emit(
+                        "E0201",
+                        "unknown_type",
+                        ty_expr.span.clone(),
+                        format!("unknown type `{name}`"),
+                        format!("ไม่รู้จักชนิดข้อมูล `{name}`"),
+                    );
+                    None
+                }
+            }
+            TypeKind::ConstPtr(inner) => self
+                .resolve_type_expr(inner)
+                .map(|t| Type::ConstPtr(Box::new(t))),
+            TypeKind::MutPtr(inner) => self
+                .resolve_type_expr(inner)
+                .map(|t| Type::MutPtr(Box::new(t))),
+        }
+    }
+
+    /// ตรวจจับวงจร value recursion ของ struct (เช่น `type A struct { a A }`) โดยไม่รวม pointer
+    fn check_recursive_structs(&mut self) {
+        let names: Vec<String> = self.structs.keys().cloned().collect();
+        let mut color: BTreeMap<String, u8> = BTreeMap::new(); // 0=ยังไม่เยี่ยม, 1=กำลังเยี่ยม, 2=เสร็จ
+        for name in names {
+            if color.get(&name).copied().unwrap_or(0) == 0 {
+                self.dfs_struct_cycle(&name, &mut color);
+            }
+        }
+    }
+
+    fn dfs_struct_cycle(&mut self, name: &str, color: &mut BTreeMap<String, u8>) {
+        color.insert(name.to_string(), 1);
+        let deps: Vec<(String, Span)> = self
+            .structs
+            .get(name)
+            .map(|info| {
+                info.fields
+                    .iter()
+                    .filter_map(|(_, ty, _)| match ty {
+                        Type::Struct(target) => Some((target.clone(), info.span.clone())),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for (target, span) in deps {
+            match color.get(&target).copied().unwrap_or(0) {
+                1 => {
+                    self.emit(
+                        "E0202",
+                        "recursive_struct",
+                        span,
+                        format!(
+                            "recursive struct `{name}` has infinite size (use pointer indirection)"
+                        ),
+                        format!("struct `{name}` อ้างถึงตัวเองโดยตรงทำให้ขนาดไม่สิ้นสุด (ใช้ pointer แทน)"),
+                    );
+                }
+                0 => self.dfs_struct_cycle(&target, color),
+                _ => {}
+            }
+        }
+        color.insert(name.to_string(), 2);
+    }
+
+    /// Pass 2: ตรวจเนื้อหาของทุกฟังก์ชันในไฟล์
+    fn pass2_check_bodies(&mut self, decls: &[TopDecl]) {
+        for decl in decls {
+            if let TopDecl::Func(func) = decl {
+                self.check_func_body(func);
+            }
+        }
+    }
+
+    fn check_func_body(&mut self, func: &FuncDecl) {
+        let Some(sig) = self.functions.get(&func.name).cloned() else {
+            return;
+        };
+        self.scopes.clear();
+        self.push_scope();
+        self.loop_depth = 0;
+        self.unsafe_depth = 0;
+        self.current_ret = sig.ret.clone();
+
+        for (param_ast, param_ty) in func.params.iter().zip(sig.params.iter()) {
+            self.bind_var(param_ast.name.clone(), param_ty.clone(), false);
+        }
+
+        let returns = self.check_block(&func.body, false);
+        if self.current_ret != Type::Void && !returns {
+            self.emit(
+                "E0203",
+                "missing_return",
+                func.name_span.clone(),
+                format!(
+                    "function `{}` must return `{}` on all control-flow paths",
+                    func.name,
+                    self.current_ret.display_name()
+                ),
+                format!(
+                    "ฟังก์ชัน `{}` ต้องคืนค่าชนิด `{}` ครบทุกเส้นทาง",
+                    func.name,
+                    self.current_ret.display_name()
+                ),
+            );
+        }
+        self.pop_scope();
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(BTreeMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        let _ = self.scopes.pop();
+    }
+
+    fn bind_var(&mut self, name: String, ty: Type, mutable: bool) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, VarBinding { ty, mutable });
+        }
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<&VarBinding> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(binding) = scope.get(name) {
+                return Some(binding);
+            }
+        }
+        None
+    }
+
+    /// ตรวจ block และคืน `true` หากมี definite return บนทุกเส้นทางภายใน block นี้
+    fn check_block(&mut self, block: &Block, create_scope: bool) -> bool {
+        if create_scope {
+            self.push_scope();
+        }
+        let mut definite_return = false;
+        for stmt in &block.stmts {
+            if self.check_stmt(stmt) {
+                definite_return = true;
+            }
+        }
+        if create_scope {
+            self.pop_scope();
+        }
+        definite_return
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt) -> bool {
+        match stmt {
+            Stmt::ShortVarDecl { name, value, span } => {
+                if self
+                    .scopes
+                    .last()
+                    .is_some_and(|scope| scope.contains_key(name))
+                {
+                    self.emit(
+                        "E0201",
+                        "redeclared_variable",
+                        span.clone(),
+                        format!("variable `{name}` is already declared in this scope"),
+                        format!("ตัวแปร `{name}` ถูกประกาศไปแล้วในขอบเขตนี้"),
+                    );
+                }
+                if let Some(ty) = self.check_expr(value, None) {
+                    if ty == Type::Void {
+                        self.emit(
+                            "E0202",
+                            "void_value",
+                            value.span.clone(),
+                            "cannot bind a `void` expression to a variable",
+                            "ไม่สามารถผูกค่านิพจน์ชนิด `void` ให้กับตัวแปรได้",
+                        );
+                    } else if name != "_" {
+                        self.bind_var(name.clone(), ty, false);
+                    }
+                }
+                false
+            }
+            Stmt::VarDecl {
+                name,
+                ty,
+                value,
+                span,
+            } => {
+                let declared_ty = ty.as_ref().and_then(|t| self.resolve_type_expr(t));
+                let Some(val_expr) = value else {
+                    self.emit(
+                        "E0206",
+                        "uninitialized_variable",
+                        span.clone(),
+                        format!("variable `{name}` must be initialized at declaration"),
+                        format!("ตัวแปร `{name}` ต้องกำหนดค่าเริ่มต้นตอนประกาศ"),
+                    );
+                    if let Some(dt) = declared_ty {
+                        self.bind_var(name.clone(), dt, true);
+                    }
+                    return false;
+                };
+                if let Some(dt) = &declared_ty {
+                    if *dt == Type::Void {
+                        self.emit(
+                            "E0202",
+                            "void_value",
+                            span.clone(),
+                            "variable cannot have type `void`",
+                            "ตัวแปรใช้ชนิด `void` ไม่ได้",
+                        );
+                        return false;
+                    }
+                    let _ = self.check_expr(val_expr, Some(dt));
+                    self.bind_var(name.clone(), dt.clone(), true);
+                } else if let Some(inferred) = self.check_expr(val_expr, None) {
+                    if inferred == Type::Void {
+                        self.emit(
+                            "E0202",
+                            "void_value",
+                            val_expr.span.clone(),
+                            "cannot bind a `void` expression to a variable",
+                            "ไม่สามารถผูกค่านิพจน์ชนิด `void` ให้กับตัวแปรได้",
+                        );
+                    } else {
+                        self.bind_var(name.clone(), inferred, true);
+                    }
+                }
+                false
+            }
+            Stmt::Assign { target, value, .. } => {
+                // รองรับการทิ้งค่าด้วย `_ = expr`
+                if matches!(&target.kind, ExprKind::Ident(n) if n == "_") {
+                    let _ = self.check_expr(value, None);
+                    return false;
+                }
+                if let Some(target_ty) = self.check_assign_target(target) {
+                    let _ = self.check_expr(value, Some(&target_ty));
+                } else {
+                    let _ = self.check_expr(value, None);
+                }
+                false
+            }
+            Stmt::If(if_stmt) => self.check_if_stmt(if_stmt),
+            Stmt::For(for_stmt) => {
+                self.check_for_stmt(for_stmt);
+                false
+            }
+            Stmt::Return { value, span } => {
+                let expected = self.current_ret.clone();
+                match (value, expected) {
+                    (None, Type::Void) => {}
+                    (None, exp) => {
+                        self.emit(
+                            "E0203",
+                            "invalid_return",
+                            span.clone(),
+                            format!("missing return value of type `{}`", exp.display_name()),
+                            format!("ต้องคืนค่าชนิด `{}`", exp.display_name()),
+                        );
+                    }
+                    (Some(expr), Type::Void) => {
+                        let _ = self.check_expr(expr, None);
+                        self.emit(
+                            "E0203",
+                            "invalid_return",
+                            expr.span.clone(),
+                            "void function must not return a value",
+                            "ฟังก์ชันชนิด `void` ต้องไม่คืนค่า",
+                        );
+                    }
+                    (Some(expr), exp) => {
+                        if let Some(actual) = self.check_expr(expr, Some(&exp))
+                            && actual != exp
+                        {
+                            self.emit_type_mismatch(expr, &exp, &actual);
+                        }
+                    }
+                }
+                true
+            }
+            Stmt::Break { span } => {
+                if self.loop_depth == 0 {
+                    self.emit(
+                        "E0207",
+                        "break_outside_loop",
+                        span.clone(),
+                        "`break` cannot be used outside a `for` loop",
+                        "ใช้ `break` นอกลูป `for` ไม่ได้",
+                    );
+                }
+                false
+            }
+            Stmt::Continue { span } => {
+                if self.loop_depth == 0 {
+                    self.emit(
+                        "E0207",
+                        "continue_outside_loop",
+                        span.clone(),
+                        "`continue` cannot be used outside a `for` loop",
+                        "ใช้ `continue` นอกลูป `for` ไม่ได้",
+                    );
+                }
+                false
+            }
+            Stmt::Unsafe { body, .. } => {
+                self.unsafe_depth += 1;
+                let returns = self.check_block(body, true);
+                self.unsafe_depth -= 1;
+                returns
+            }
+            Stmt::Expr { expr, .. } => {
+                let _ = self.check_expr(expr, None);
+                false
+            }
+        }
+    }
+
+    fn check_assign_target(&mut self, target: &Expr) -> Option<Type> {
+        match &target.kind {
+            ExprKind::Ident(name) => {
+                let Some(binding) = self.lookup_var(name).cloned() else {
+                    self.emit(
+                        "E0201",
+                        "unknown_identifier",
+                        target.span.clone(),
+                        format!("unknown variable `{name}`"),
+                        format!("ไม่รู้จักตัวแปร `{name}`"),
+                    );
+                    return None;
+                };
+                if !binding.mutable {
+                    self.emit(
+                        "E0205",
+                        "assign_to_immutable",
+                        target.span.clone(),
+                        format!(
+                            "cannot assign to immutable variable `{name}` (declared with `:=`)"
+                        ),
+                        format!("ไม่สามารถกำหนดค่าใหม่ให้ตัวแปร immutable `{name}` (ประกาศด้วย `:=`)"),
+                    );
+                    return None;
+                }
+                Some(binding.ty)
+            }
+            ExprKind::Field { base, name } => {
+                if !self.is_mutable_place(base) {
+                    self.emit(
+                        "E0205",
+                        "assign_to_immutable",
+                        target.span.clone(),
+                        format!("cannot mutate field `{name}` on an immutable value"),
+                        format!("ไม่สามารถแก้ไขฟิลด์ `{name}` บนค่าที่เปลี่ยนแปลงไม่ได้ (immutable)"),
+                    );
+                    return None;
+                }
+                self.check_field_type(base, name, &target.span)
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => {
+                if self.unsafe_depth == 0 {
+                    self.emit(
+                        "E0210",
+                        "unsafe_required",
+                        target.span.clone(),
+                        "dereferencing a raw pointer requires an `unsafe` block",
+                        "การ dereference raw pointer ต้องอยู่ภายในบล็อก `unsafe { ... }`",
+                    );
+                }
+                match self.check_expr(operand, None)? {
+                    Type::MutPtr(inner) => Some(*inner),
+                    Type::ConstPtr(_) => {
+                        self.emit(
+                            "E0205",
+                            "assign_to_immutable",
+                            target.span.clone(),
+                            "cannot assign through a `*const` pointer",
+                            "ไม่สามารถกำหนดค่าผ่าน `*const` pointer ได้",
+                        );
+                        None
+                    }
+                    other => {
+                        self.emit(
+                            "E0202",
+                            "invalid_deref",
+                            operand.span.clone(),
+                            format!(
+                                "cannot dereference non-pointer type `{}`",
+                                other.display_name()
+                            ),
+                            format!(
+                                "ไม่สามารถ dereference ชนิดที่ไม่ใช่ pointer (`{}`)",
+                                other.display_name()
+                            ),
+                        );
+                        None
+                    }
+                }
+            }
+            _ => {
+                self.emit(
+                    "E0205",
+                    "assign_to_immutable",
+                    target.span.clone(),
+                    "target is not assignable",
+                    "เป้าหมายนี้ไม่สามารถกำหนดค่าได้",
+                );
+                None
+            }
+        }
+    }
+
+    fn is_mutable_place(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|b| b.mutable),
+            ExprKind::Field { base, .. } => self.is_mutable_place(base),
+            ExprKind::Unary {
+                op: UnaryOp::Deref, ..
+            } => true,
+            _ => false,
+        }
+    }
+
+    fn check_if_stmt(&mut self, if_stmt: &IfStmt) -> bool {
+        if let Some(cond_ty) = self.check_expr(&if_stmt.cond, Some(&Type::Bool))
+            && cond_ty != Type::Bool
+        {
+            self.emit_type_mismatch(&if_stmt.cond, &Type::Bool, &cond_ty);
+        }
+        let then_returns = self.check_block(&if_stmt.then_block, true);
+        let else_returns = match &if_stmt.else_branch {
+            Some(ElseBranch::If(nested)) => self.check_if_stmt(nested),
+            Some(ElseBranch::Block(block)) => self.check_block(block, true),
+            None => false,
+        };
+        then_returns && else_returns
+    }
+
+    fn check_for_stmt(&mut self, for_stmt: &ForStmt) {
+        match for_stmt {
+            ForStmt::Infinite { body, .. } => {
+                self.loop_depth += 1;
+                let _ = self.check_block(body, true);
+                self.loop_depth -= 1;
+            }
+            ForStmt::While { cond, body, .. } => {
+                if let Some(cond_ty) = self.check_expr(cond, Some(&Type::Bool))
+                    && cond_ty != Type::Bool
+                {
+                    self.emit_type_mismatch(cond, &Type::Bool, &cond_ty);
+                }
+                self.loop_depth += 1;
+                let _ = self.check_block(body, true);
+                self.loop_depth -= 1;
+            }
+            ForStmt::Classic {
+                init,
+                cond,
+                post,
+                body,
+                ..
+            } => {
+                self.push_scope();
+                if let Some(init_stmt) = init {
+                    let _ = self.check_stmt(init_stmt);
+                }
+                if let Some(cond_expr) = cond
+                    && let Some(cond_ty) = self.check_expr(cond_expr, Some(&Type::Bool))
+                    && cond_ty != Type::Bool
+                {
+                    self.emit_type_mismatch(cond_expr, &Type::Bool, &cond_ty);
+                }
+                if let Some(post_stmt) = post {
+                    let _ = self.check_stmt(post_stmt);
+                }
+                self.loop_depth += 1;
+                let _ = self.check_block(body, false);
+                self.loop_depth -= 1;
+                self.pop_scope();
+            }
+        }
+    }
+
+    fn is_untyped_literal(expr: &Expr) -> bool {
+        matches!(
+            expr.kind,
+            ExprKind::IntLit(_) | ExprKind::UnitLit { .. } | ExprKind::FloatLit(_)
+        )
+    }
+
+    /// ตรวจชนิดของนิพจน์ พร้อม contextual typing สำหรับ literal และแจ้งเตือนเมื่อมี implicit cast
+    fn check_expr(&mut self, expr: &Expr, expected: Option<&Type>) -> Option<Type> {
+        let actual = match &expr.kind {
+            ExprKind::IntLit(v) => {
+                let target = match expected {
+                    Some(t) if t.is_int() => t.clone(),
+                    _ => Type::I64,
+                };
+                if !target.fits_u64_literal(*v) {
+                    self.emit(
+                        "E0202",
+                        "literal_out_of_range",
+                        expr.span.clone(),
+                        format!(
+                            "integer literal `{v}` does not fit in `{}`",
+                            target.display_name()
+                        ),
+                        format!("ค่าจำนวนเต็ม `{v}` เกินช่วงของชนิด `{}`", target.display_name()),
+                    );
+                    return None;
+                }
+                target
+            }
+            ExprKind::UnitLit { value, .. } => {
+                let target = match expected {
+                    Some(t) if t.is_int() => t.clone(),
+                    _ => Type::Usize,
+                };
+                if !target.fits_u64_literal(*value) {
+                    self.emit(
+                        "E0202",
+                        "literal_out_of_range",
+                        expr.span.clone(),
+                        format!(
+                            "unit literal `{value}` does not fit in `{}`",
+                            target.display_name()
+                        ),
+                        format!("ค่าหน่วย `{value}` เกินช่วงของชนิด `{}`", target.display_name()),
+                    );
+                    return None;
+                }
+                target
+            }
+            ExprKind::FloatLit(_) => match expected {
+                Some(Type::F32) => Type::F32,
+                _ => Type::F64,
+            },
+            ExprKind::StrLit(_) => Type::Str,
+            ExprKind::BoolLit(_) => Type::Bool,
+            ExprKind::Ident(name) => {
+                let Some(binding) = self.lookup_var(name) else {
+                    self.emit(
+                        "E0201",
+                        "unknown_identifier",
+                        expr.span.clone(),
+                        format!("unknown identifier `{name}`"),
+                        format!("ไม่รู้จักตัวแปรหรือชื่อ `{name}`"),
+                    );
+                    return None;
+                };
+                binding.ty.clone()
+            }
+            ExprKind::Unary { op, operand } => {
+                self.check_unary(*op, operand, expected, &expr.span)?
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                self.check_binary(*op, lhs, rhs, expected, &expr.span)?
+            }
+            ExprKind::Call { callee, args } => self.check_call(callee, args, &expr.span)?,
+            ExprKind::Dbg { expr: inner } => {
+                if self.options.profile == BuildProfile::Release {
+                    self.emit(
+                        "E0220",
+                        "dbg_forbidden_in_release",
+                        expr.span.clone(),
+                        "`dbg(...)` is forbidden in `--release` builds",
+                        "ห้ามใช้ `dbg(...)` ในโหมด `--release`",
+                    );
+                    let _ = self.check_expr(inner, None);
+                    return None;
+                }
+                let ty = self.check_expr(inner, expected)?;
+                if ty == Type::Void {
+                    self.emit(
+                        "E0202",
+                        "void_value",
+                        inner.span.clone(),
+                        "`dbg(...)` cannot wrap a `void` expression",
+                        "`dbg(...)` ไม่สามารถครอบนิพจน์ชนิด `void` ได้",
+                    );
+                    return None;
+                }
+                ty
+            }
+            ExprKind::Field { base, name } => self.check_field_type(base, name, &expr.span)?,
+            ExprKind::StructLit { name, fields } => {
+                self.check_struct_lit(name, fields, &expr.span)?
+            }
+            ExprKind::UnsafeBlock(block) => {
+                self.unsafe_depth += 1;
+                let ty = self.check_unsafe_expr_block(block);
+                self.unsafe_depth -= 1;
+                ty
+            }
+        };
+
+        if let Some(exp) = expected
+            && &actual != exp
+        {
+            self.emit_type_mismatch(expr, exp, &actual);
+            return None;
+        }
+        Some(actual)
+    }
+
+    fn check_unsafe_expr_block(&mut self, block: &Block) -> Type {
+        self.push_scope();
+        let mut last_ty = Type::Void;
+        let last_idx = block.stmts.len().saturating_sub(1);
+        for (idx, stmt) in block.stmts.iter().enumerate() {
+            if idx == last_idx
+                && let Stmt::Expr { expr, .. } = stmt
+            {
+                last_ty = self.check_expr(expr, None).unwrap_or(Type::Void);
+            } else {
+                let _ = self.check_stmt(stmt);
+            }
+        }
+        self.pop_scope();
+        last_ty
+    }
+
+    fn check_unary(
+        &mut self,
+        op: UnaryOp,
+        operand: &Expr,
+        expected: Option<&Type>,
+        span: &Span,
+    ) -> Option<Type> {
+        match op {
+            UnaryOp::Neg => {
+                // รองรับ `-128` สำหรับ `i8` โดยตรวจขอบเขตแบบ signed MIN
+                if let ExprKind::IntLit(mag) = operand.kind {
+                    let target = match expected {
+                        Some(t) if t.is_signed_int() => t.clone(),
+                        _ => Type::I64,
+                    };
+                    if !target.fits_neg_u64_literal(mag) {
+                        self.emit(
+                            "E0202",
+                            "literal_out_of_range",
+                            span.clone(),
+                            format!(
+                                "negative literal `-{mag}` does not fit in `{}`",
+                                target.display_name()
+                            ),
+                            format!("ค่าติดลบ `-{mag}` เกินช่วงของชนิด `{}`", target.display_name()),
+                        );
+                        return None;
+                    }
+                    return Some(target);
+                }
+                let ty = self.check_expr(operand, expected)?;
+                if ty.is_signed_int() || ty.is_float() {
+                    Some(ty)
+                } else {
+                    self.emit(
+                        "E0202",
+                        "invalid_unary_op",
+                        span.clone(),
+                        format!(
+                            "unary `-` requires signed integer or float, found `{}`",
+                            ty.display_name()
+                        ),
+                        format!(
+                            "ตัวดำเนินการ `-` ใช้ได้กับ signed int หรือ float เท่านั้น (พบ `{}`)",
+                            ty.display_name()
+                        ),
+                    );
+                    None
+                }
+            }
+            UnaryOp::Not => {
+                let ty = self.check_expr(operand, Some(&Type::Bool))?;
+                if ty == Type::Bool {
+                    Some(Type::Bool)
+                } else {
+                    self.emit_type_mismatch(operand, &Type::Bool, &ty);
+                    None
+                }
+            }
+            UnaryOp::Deref => {
+                if self.unsafe_depth == 0 {
+                    self.emit(
+                        "E0210",
+                        "unsafe_required",
+                        span.clone(),
+                        "dereferencing a raw pointer requires an `unsafe` block",
+                        "การ dereference raw pointer ต้องอยู่ภายในบล็อก `unsafe { ... }`",
+                    );
+                }
+                match self.check_expr(operand, None)? {
+                    Type::ConstPtr(inner) | Type::MutPtr(inner) => Some(*inner),
+                    other => {
+                        self.emit(
+                            "E0202",
+                            "invalid_deref",
+                            operand.span.clone(),
+                            format!(
+                                "cannot dereference non-pointer type `{}`",
+                                other.display_name()
+                            ),
+                            format!(
+                                "ไม่สามารถ dereference ชนิดที่ไม่ใช่ pointer (`{}`)",
+                                other.display_name()
+                            ),
+                        );
+                        None
+                    }
+                }
+            }
+            UnaryOp::AddrOf => {
+                let mutable = self.is_mutable_place(operand);
+                let inner = self.check_expr(operand, None)?;
+                if mutable {
+                    Some(Type::MutPtr(Box::new(inner)))
+                } else {
+                    Some(Type::ConstPtr(Box::new(inner)))
+                }
+            }
+        }
+    }
+
+    fn check_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        expected: Option<&Type>,
+        span: &Span,
+    ) -> Option<Type> {
+        // สำหรับตัวดำเนินการตรรกะทั้งสองข้างต้องเป็น bool
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            let l = self.check_expr(lhs, Some(&Type::Bool));
+            let r = self.check_expr(rhs, Some(&Type::Bool));
+            return if l == Some(Type::Bool) && r == Some(Type::Bool) {
+                Some(Type::Bool)
+            } else {
+                None
+            };
+        }
+
+        // ห้าม implicit numeric conversion: อนุมานชนิดให้ literal จากอีกข้างหนึ่งเท่านั้น
+        let (lty, rty) = if expected.is_none()
+            && Self::is_untyped_literal(lhs)
+            && !Self::is_untyped_literal(rhs)
+        {
+            let r = self.check_expr(rhs, None)?;
+            let l = self.check_expr(lhs, Some(&r))?;
+            (l, r)
+        } else {
+            let hint = if op.is_comparison() { None } else { expected };
+            let l = self.check_expr(lhs, hint)?;
+            let r = self.check_expr(rhs, Some(&l))?;
+            (l, r)
+        };
+
+        if lty != rty {
+            self.emit_type_mismatch(rhs, &lty, &rty);
+            return None;
+        }
+
+        match op {
+            BinaryOp::Eq | BinaryOp::Ne => Some(Type::Bool),
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                if lty.is_numeric() {
+                    Some(Type::Bool)
+                } else {
+                    self.emit(
+                        "E0202",
+                        "invalid_binary_op",
+                        span.clone(),
+                        format!(
+                            "ordering comparison requires numeric type, found `{}`",
+                            lty.display_name()
+                        ),
+                        format!(
+                            "การเปรียบเทียบลำดับต้องใช้ชนิดตัวเลข (พบ `{}`)",
+                            lty.display_name()
+                        ),
+                    );
+                    None
+                }
+            }
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+                if lty.is_numeric() {
+                    Some(lty)
+                } else {
+                    self.emit(
+                        "E0202",
+                        "invalid_binary_op",
+                        span.clone(),
+                        format!(
+                            "arithmetic operator requires numeric type, found `{}`",
+                            lty.display_name()
+                        ),
+                        format!("ตัวดำเนินการคำนวณต้องใช้ชนิดตัวเลข (พบ `{}`)", lty.display_name()),
+                    );
+                    None
+                }
+            }
+            BinaryOp::Rem
+            | BinaryOp::AddWrap
+            | BinaryOp::SubWrap
+            | BinaryOp::MulWrap
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::Shl
+            | BinaryOp::Shr => {
+                if lty.is_int() {
+                    Some(lty)
+                } else {
+                    self.emit(
+                        "E0202",
+                        "invalid_binary_op",
+                        span.clone(),
+                        format!(
+                            "operator requires integer type, found `{}`",
+                            lty.display_name()
+                        ),
+                        format!("ตัวดำเนินการนี้ต้องใช้ชนิดจำนวนเต็ม (พบ `{}`)", lty.display_name()),
+                    );
+                    None
+                }
+            }
+            BinaryOp::And | BinaryOp::Or => Some(Type::Bool),
+        }
+    }
+
+    fn check_call(&mut self, callee: &Expr, args: &[Expr], span: &Span) -> Option<Type> {
+        let ExprKind::Ident(name) = &callee.kind else {
+            self.emit(
+                "E0201",
+                "unsupported_callee",
+                callee.span.clone(),
+                "callee must be a function name or primitive type conversion",
+                "ผู้ถูกเรียกต้องเป็นชื่อฟังก์ชันหรือการแปลงชนิดพื้นฐาน",
+            );
+            return None;
+        };
+
+        // กรณี explicit cast เช่น `u64(x)`
+        if let Some(target_ty) = Type::from_primitive_name(name) {
+            if args.len() != 1 {
+                self.emit(
+                    "E0202",
+                    "invalid_cast_arity",
+                    span.clone(),
+                    format!("type conversion `{name}(...)` requires exactly 1 argument"),
+                    format!("การแปลงชนิด `{name}(...)` ต้องรับอาร์กิวเมนต์ 1 ตัวพอดี"),
+                );
+                return None;
+            }
+            let src_ty = self.check_expr(&args[0], None)?;
+            if !Type::can_explicitly_cast(&src_ty, &target_ty) {
+                self.emit(
+                    "E0202",
+                    "invalid_cast",
+                    span.clone(),
+                    format!(
+                        "cannot convert `{}` to `{}`",
+                        src_ty.display_name(),
+                        target_ty.display_name()
+                    ),
+                    format!(
+                        "ไม่สามารถแปลงชนิด `{}` เป็น `{}` ได้",
+                        src_ty.display_name(),
+                        target_ty.display_name()
+                    ),
+                );
+                return None;
+            }
+            return Some(target_ty);
+        }
+
+        let Some(sig) = self.functions.get(name).cloned() else {
+            self.emit(
+                "E0201",
+                "unknown_function",
+                callee.span.clone(),
+                format!("unknown function `{name}`"),
+                format!("ไม่รู้จักฟังก์ชัน `{name}`"),
+            );
+            return None;
+        };
+
+        if sig.is_extern && self.unsafe_depth == 0 {
+            self.emit(
+                "E0210",
+                "unsafe_required",
+                span.clone(),
+                format!("calling extern function `{name}` requires an `unsafe` block"),
+                format!("การเรียกฟังก์ชัน extern `{name}` ต้องอยู่ภายในบล็อก `unsafe {{ ... }}`"),
+            );
+        }
+
+        let arity_ok = if sig.is_variadic {
+            args.len() >= sig.params.len()
+        } else {
+            args.len() == sig.params.len()
+        };
+        if !arity_ok {
+            self.emit(
+                "E0202",
+                "wrong_arity",
+                span.clone(),
+                format!(
+                    "function `{name}` expects {} argument(s), found {}",
+                    sig.params.len(),
+                    args.len()
+                ),
+                format!(
+                    "ฟังก์ชัน `{name}` ต้องการ {} อาร์กิวเมนต์ แต่พบ {}",
+                    sig.params.len(),
+                    args.len()
+                ),
+            );
+            return None;
+        }
+
+        for (idx, arg) in args.iter().enumerate() {
+            if let Some(expected_ty) = sig.params.get(idx) {
+                // อนุญาต string literal -> `*const u8` เมื่อเรียกฟังก์ชัน `extern "C"` (เช่น puts/printf)
+                let is_c_str_bridge = sig.is_extern
+                    && matches!(arg.kind, ExprKind::StrLit(_))
+                    && matches!(expected_ty, Type::ConstPtr(inner) if **inner == Type::U8);
+                if !is_c_str_bridge {
+                    let _ = self.check_expr(arg, Some(expected_ty));
+                }
+            } else {
+                let _ = self.check_expr(arg, None);
+            }
+        }
+
+        Some(sig.ret)
+    }
+
+    fn check_field_type(&mut self, base: &Expr, field_name: &str, span: &Span) -> Option<Type> {
+        let base_ty = self.check_expr(base, None)?;
+        match base_ty {
+            Type::Str => match field_name {
+                "ptr" => Some(Type::ConstPtr(Box::new(Type::U8))),
+                "len" => Some(Type::Usize),
+                _ => {
+                    self.emit(
+                        "E0201",
+                        "unknown_field",
+                        span.clone(),
+                        format!("type `str` has no field `{field_name}`"),
+                        format!("ชนิด `str` ไม่มีฟิลด์ `{field_name}`"),
+                    );
+                    None
+                }
+            },
+            Type::Struct(sname) => {
+                let field_ty = self
+                    .structs
+                    .get(&sname)
+                    .and_then(|info| info.fields.iter().find(|(n, _, _)| n == field_name))
+                    .map(|(_, ty, _)| ty.clone());
+                if field_ty.is_none() {
+                    self.emit(
+                        "E0201",
+                        "unknown_field",
+                        span.clone(),
+                        format!("struct `{sname}` has no field `{field_name}`"),
+                        format!("struct `{sname}` ไม่มีฟิลด์ `{field_name}`"),
+                    );
+                }
+                field_ty
+            }
+            other => {
+                self.emit(
+                    "E0201",
+                    "unknown_field",
+                    span.clone(),
+                    format!(
+                        "type `{}` has no field `{field_name}`",
+                        other.display_name()
+                    ),
+                    format!("ชนิด `{}` ไม่มีฟิลด์ `{field_name}`", other.display_name()),
+                );
+                None
+            }
+        }
+    }
+
+    fn check_struct_lit(
+        &mut self,
+        name: &str,
+        inits: &[vex_parser::FieldInit],
+        span: &Span,
+    ) -> Option<Type> {
+        let Some(info) = self.structs.get(name).cloned() else {
+            self.emit(
+                "E0201",
+                "unknown_type",
+                span.clone(),
+                format!("unknown struct `{name}`"),
+                format!("ไม่รู้จัก struct `{name}`"),
+            );
+            return None;
+        };
+
+        let mut seen = BTreeSet::new();
+        for init in inits {
+            if !seen.insert(init.name.clone()) {
+                self.emit(
+                    "E0201",
+                    "duplicate_field",
+                    init.span.clone(),
+                    format!("duplicate field `{}` in `{name}` literal", init.name),
+                    format!("กำหนดฟิลด์ `{}` ซ้ำใน struct literal `{name}`", init.name),
+                );
+                continue;
+            }
+            let Some((_, expected_ty, _)) = info.fields.iter().find(|(n, _, _)| n == &init.name)
+            else {
+                self.emit(
+                    "E0201",
+                    "unknown_field",
+                    init.span.clone(),
+                    format!("struct `{name}` has no field `{}`", init.name),
+                    format!("struct `{name}` ไม่มีฟิลด์ `{}`", init.name),
+                );
+                let _ = self.check_expr(&init.value, None);
+                continue;
+            };
+            let _ = self.check_expr(&init.value, Some(expected_ty));
+        }
+
+        for (fname, _, _) in &info.fields {
+            if !seen.contains(fname) {
+                self.emit(
+                    "E0206",
+                    "missing_field",
+                    span.clone(),
+                    format!("missing field `{fname}` in `{name}` literal"),
+                    format!("ยังไม่ได้กำหนดค่าฟิลด์ `{fname}` ใน struct literal `{name}`"),
+                );
+            }
+        }
+
+        Some(Type::Struct(name.to_string()))
+    }
+
+    /// รายงาน `E0202` พร้อมแนบ `suggested_edits` เมื่อเป็นกรณี implicit numeric conversion
+    fn emit_type_mismatch(&mut self, expr: &Expr, expected: &Type, actual: &Type) {
+        let mut edits = Vec::new();
+        if expected.is_numeric()
+            && actual.is_numeric()
+            && Type::can_explicitly_cast(actual, expected)
+        {
+            let inner = match &expr.kind {
+                ExprKind::Ident(name) => name.clone(),
+                _ => "...".to_string(),
+            };
+            let replacement = format!("{}({inner})", expected.display_name());
+            edits.push(SuggestedEdit {
+                span: expr.span.clone(),
+                replacement,
+                description: format!(
+                    "แปลงชนิดเป็น `{}` อย่างชัดเจน (Vex ไม่อนุญาต implicit conversion)",
+                    expected.display_name()
+                ),
+            });
+        }
+        self.emit_with_edits(
+            "E0202",
+            "type_mismatch",
+            expr.span.clone(),
+            format!(
+                "type mismatch: expected `{}`, found `{}`",
+                expected.display_name(),
+                actual.display_name()
+            ),
+            format!(
+                "ชนิดข้อมูลไม่ตรงกัน: คาดว่าจะได้ `{}` แต่พบ `{}`",
+                expected.display_name(),
+                actual.display_name()
+            ),
+            edits,
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vex_lexer::tokenize;
+    use vex_parser::parse;
+
+    fn check_src(src: &str, options: CheckOptions) -> Result<TypedAst, Vec<Diagnostic>> {
+        let tokens = tokenize("test.vex", src).unwrap();
+        let ast = parse("test.vex", &tokens).unwrap();
+        check_with_options(ast, options)
+    }
+
+    fn error_codes(src: &str, options: CheckOptions) -> Vec<&'static str> {
+        check_src(src, options)
+            .unwrap_err()
+            .into_iter()
+            .map(|d| d.code)
+            .collect()
+    }
 
     #[test]
     fn empty_package_fails_closed_with_real_span() {
@@ -79,5 +1492,127 @@ mod tests {
         let typed = check(ast).unwrap();
         assert_eq!(typed.package(), "billing");
         assert_eq!(typed.span(), &span);
+    }
+
+    #[test]
+    fn full_phase1_thai_program_passes_sema() {
+        let src = r#"package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+pub type ผู้ใช้ struct {
+    pub ชื่อ str
+    คะแนน u64
+}
+
+pub func เพิ่มคะแนน(u ผู้ใช้, delta u32) u64 {
+    รวม := dbg(u.คะแนน +% u64(delta))
+    if รวม > 100 {
+        return 100
+    } else {
+        return รวม
+    }
+}
+
+pub func main() {
+    var u = ผู้ใช้ { ชื่อ: "สมชาย", คะแนน: 10 }
+    var i u32 = 0
+    for i < 3 {
+        i = i + 1
+    }
+    unsafe {
+        puts("สวัสดี")
+    }
+    _ = เพิ่มคะแนน(u, i)
+}
+"#;
+        let typed = check_src(src, CheckOptions::dev()).unwrap();
+        assert_eq!(typed.package(), "main");
+        assert!(typed.structs().contains_key("ผู้ใช้"));
+        assert!(typed.functions().contains_key("เพิ่มคะแนน"));
+        assert!(typed.functions().contains_key("puts"));
+    }
+
+    #[test]
+    fn implicit_numeric_mismatch_emits_e0202_with_suggested_edit() {
+        let src = r#"package main
+func add(a u64, b u32) u64 {
+    return a + b
+}
+"#;
+        let errs = check_src(src, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0202");
+        assert_eq!(errs[0].suggested_edits.len(), 1);
+        assert_eq!(errs[0].suggested_edits[0].replacement, "u64(b)");
+    }
+
+    #[test]
+    fn catches_immutability_and_uninit_and_missing_field() {
+        let src_immut = "package main\nfunc main() {\n    x := 1\n    x = 2\n}\n";
+        assert_eq!(error_codes(src_immut, CheckOptions::dev()), vec!["E0205"]);
+
+        let src_uninit = "package main\nfunc main() {\n    var x u64\n}\n";
+        assert_eq!(error_codes(src_uninit, CheckOptions::dev()), vec!["E0206"]);
+
+        let src_missing_field = r#"package main
+type P struct { x i32
+y i32 }
+func main() {
+    p := P { x: 1 }
+}
+"#;
+        assert_eq!(
+            error_codes(src_missing_field, CheckOptions::dev()),
+            vec!["E0206"]
+        );
+    }
+
+    #[test]
+    fn catches_return_loop_and_recursive_struct_errors() {
+        let src_ret = "package main\nfunc f(a bool) i64 {\n    if a { return 1 }\n}\n";
+        assert_eq!(error_codes(src_ret, CheckOptions::dev()), vec!["E0203"]);
+
+        let src_break = "package main\nfunc main() {\n    break\n}\n";
+        assert_eq!(error_codes(src_break, CheckOptions::dev()), vec!["E0207"]);
+
+        let src_rec = "package main\ntype Node struct {\n    self Node\n}\n";
+        assert_eq!(error_codes(src_rec, CheckOptions::dev()), vec!["E0202"]);
+    }
+
+    #[test]
+    fn enforces_unsafe_extern_abi_and_dbg_release_ban() {
+        let src_unsafe = r#"package main
+extern "C" {
+    func puts(s *const u8) i32
+}
+func main() {
+    puts("hi")
+}
+"#;
+        assert_eq!(error_codes(src_unsafe, CheckOptions::dev()), vec!["E0210"]);
+
+        let src_abi = "package main\nextern \"Rust\" {\n    func foo() i32\n}\n";
+        assert_eq!(error_codes(src_abi, CheckOptions::dev()), vec!["E0211"]);
+
+        let src_dbg = "package main\nfunc main() {\n    x := dbg(1 + 2)\n}\n";
+        assert!(check_src(src_dbg, CheckOptions::dev()).is_ok());
+        assert_eq!(error_codes(src_dbg, CheckOptions::release()), vec!["E0220"]);
+    }
+
+    #[test]
+    fn literal_range_and_deref_const_ptr_rules() {
+        let src_range = "package main\nfunc main() {\n    var x u8 = 300\n}\n";
+        assert_eq!(error_codes(src_range, CheckOptions::dev()), vec!["E0202"]);
+
+        let src_const = r#"package main
+func write_ptr(p *const i32) {
+    unsafe {
+        *p = 1
+    }
+}
+"#;
+        assert_eq!(error_codes(src_const, CheckOptions::dev()), vec!["E0205"]);
     }
 }

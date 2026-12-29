@@ -10,5 +10,8 @@ license.workspace = true
 vex-diag.workspace = true
 vex-parser.workspace = true
 
+[dev-dependencies]
+vex-lexer.workspace = true
+
 [lints]
 workspace = true
