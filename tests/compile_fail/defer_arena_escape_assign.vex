@@ -1,0 +1,13 @@
+package main
+
+pub func main() i32 {
+    var escaped str = ""
+    @arena(1KB) {
+        s := arena_str("tmp")
+        defer {
+            escaped = s
+        }
+    }
+    _ = escaped
+    return 0
+}

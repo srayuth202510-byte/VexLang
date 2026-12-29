@@ -74,3 +74,18 @@
   - ปักหมุด `origin` (`Err`) ไว้ที่ slot 0 และใช้ 15-slot ring buffer สำหรับเฟรม `?` (รวม 16 เฟรม) ทั้งใน `runtime.rs` และ C99 shim (`object.rs`)
   - ให้ `vex_err_trace_report_jit` บันทึก `Diagnostic` (`E0910`, EN/TH, zero payload ตาม `INH-002`) ลง `LAST_PANIC` เพื่อให้ `vex-cli` เรนเดอร์ผ่าน `render_diagnostics`
   - เพิ่ม `--lang=th` (`vex_use_thai()`) ใน `__vex_err_trace_report` ของ AOT C99 shim และเพิ่ม golden spec `tests/spec/err_trace_overflow_pin_origin.vex`
+
+## BUG-006 — `Stmt::Defer` ข้าม Stage-2 Ownership, Region Escape, `INH-002` Taint และ Exclusivity (`P1`, `INH-002`)
+- **อาการ:**
+  1. `defer { escaped = s }` (ตัวแปร `escaped` ประกาศนอก `@arena`) ผ่าน `vex check` → UAF (`<invalid-utf8>`)
+  2. `defer { stash(inout escaped, s) }` ผ่าน `vex check` → UAF (`<invalid-utf8>`)
+  3. `defer { _ = dbg(s) }` บน `@arena(..., zero_on_free)` ผ่าน `vex check` → พิมพ์ค่าลับออก `stderr` (ละเมิด `INH-002`)
+  4. `defer { f(inout x, inout x) }` และ `defer { f(inout s[0], inout s[0]) }` ผ่าน `vex check` โดยไม่ยิง `E0204`
+  5. เมื่อฟังก์ชันมี `return` หลัง `move` ตัวแปรที่ `defer` อ่าน `E0208` ถูกรายงานซ้ำ 2 ครั้งที่ตำแหน่งเดียวกัน
+- **สาเหตุ:**
+  - `crates/vex-sema/src/ownership.rs:521-534` ตรวจ `Stmt::Defer` เฉพาะ `check_var_live` โดยไม่เคยเรียก `check_block`/`check_expr` จึงข้าม region escape, `zero_on_free` taint และ exclusivity ทั้งหมด
+  - `check_func` เรียก `check_defer_reads_down_to(0)` ซ้ำแม้ `Stmt::Return` เรียกไปแล้ว
+- **การแก้ไข:**
+  - ให้ `Stmt::Defer` รัน `check_block(block, true)` / `check_expr(expr)` ภายใต้ `region_stack` ปัจจุบัน (ตรงตาม §5.1) พร้อม snapshot/restore เฉพาะ `MoveState` ของตัวแปรรอบนอกเพื่อไม่ให้ `move` ใน `defer` กระทบคำสั่งถัดไปใน body แต่คง propagated `escape_region`/`local_ref_origin`/`zero_on_free_tainted` และคง `defer_reads` สำหรับตรวจตอนจบ scope
+  - ให้ `check_func` เรียก `check_defer_reads_down_to(0)` เฉพาะเมื่อ `!terminated` และเพิ่ม deduplication สำหรับ diagnostic ที่ซ้ำกันใน `vex-sema`
+  - เพิ่ม fixtures `defer_arena_escape_assign.vex`, `defer_arena_escape_inout.vex`, `defer_dbg_zero_on_free.vex`, `defer_exclusivity_alias.vex` และ `move_let_param_noncopy.vex` (`D-017`)

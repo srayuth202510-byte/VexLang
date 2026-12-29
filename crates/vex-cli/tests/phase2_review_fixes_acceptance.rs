@@ -120,6 +120,31 @@ fn review_fixes_compile_fail_fixtures() {
         "E0209",
         true,
     );
+    assert_compile_fail(
+        "tests/compile_fail/defer_arena_escape_assign.vex",
+        "E0209",
+        true,
+    );
+    assert_compile_fail(
+        "tests/compile_fail/defer_arena_escape_inout.vex",
+        "E0209",
+        true,
+    );
+    assert_compile_fail(
+        "tests/compile_fail/defer_dbg_zero_on_free.vex",
+        "E0221",
+        false,
+    );
+    assert_compile_fail(
+        "tests/compile_fail/defer_exclusivity_alias.vex",
+        "E0204",
+        true,
+    );
+    assert_compile_fail(
+        "tests/compile_fail/move_let_param_noncopy.vex",
+        "E0204",
+        true,
+    );
 }
 
 #[test]
@@ -268,4 +293,27 @@ fn bug_d_slice_index_inout_mutates_element_in_jit_and_aot() {
     let aot_out = run_cmd(&mut Command::new(&out_bin));
     let _ = std::fs::remove_file(&out_bin);
     assert_eq!(aot_out.status.code(), Some(42));
+}
+
+#[test]
+fn round2_review_fixes_e0205_edits_dedupe_and_test_lang_th() {
+    // E0205 แขน *const ต้องมี suggested_edits (`02-safety.md` §4.6)
+    let const_ptr = repo_root().join("tests/compile_fail/const_ptr_field_mut.vex");
+    let out =
+        run_cmd(Command::new(vex_bin()).args(["check", path_str(&const_ptr), "--format=json"]));
+    assert_eq!(out.status.code(), Some(1));
+    let json = String::from_utf8_lossy(&out.stdout);
+    assert!(json.contains("\"code\":\"E0205\""), "{json}");
+    assert!(
+        json.contains("\"suggested_edits\":[{\"file\":"),
+        "expected non-empty suggested_edits for const_ptr_field_mut.vex: {json}"
+    );
+
+    // vex test --lang=th โหมด text ต้องแสดงผลภาษาไทย
+    let test_dir = repo_root().join("tests/vex_tests");
+    let th_out = run_cmd(Command::new(vex_bin()).args(["test", path_str(&test_dir), "--lang=th"]));
+    assert_eq!(th_out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&th_out.stdout);
+    assert!(stdout.contains("ผ่าน "), "{stdout}");
+    assert!(stdout.contains("สรุป: ผ่านทั้งหมด=true"), "{stdout}");
 }

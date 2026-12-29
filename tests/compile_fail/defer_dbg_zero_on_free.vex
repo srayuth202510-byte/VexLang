@@ -1,0 +1,11 @@
+package main
+
+pub func main() i32 {
+    @arena(1KB, zero_on_free) {
+        s := arena_str("VEX_SENTINEL_DEFER_DBG_7715")
+        defer {
+            _ = dbg(s)
+        }
+    }
+    return 0
+}

@@ -100,3 +100,9 @@
   2. **`inout` & `SlotMap.Insert` Region Escape (`E0209`):** หากเรียกฟังก์ชันโดยส่งอาร์กิวเมนต์ที่ติด `RegionTag` ร่วมกับพารามิเตอร์ `inout` ที่ชนิด `can_hold_region_ref` (หรือเรียก `m.Insert(...)` บน `SlotMap` ที่ประกาศนอก region) และตัวแปรรากของ `inout`/`SlotMap` ประกาศอยู่นอกขอบเขต `@arena` นั้น ให้คืน `E0209`; หากอยู่ในขอบเขตเดียวกันหรือลึกกว่า ให้สืบทอด `RegionTag` ไปยังตัวแปรรากนั้น
   3. **`zero_on_free` Call Taint Propagation (`INH-002` / `E0221`):** การเรียกฟังก์ชันหรือเมธอดใดๆ ที่มีอาร์กิวเมนต์ (หรือ receiver) ติดแท็ก `zero_on_free` จะส่งต่อ taint ไปยังค่าคืนกลับและตัวแปรรากของพารามิเตอร์ `inout` ทุกตัว; ฟิลด์ metadata ล้วน (`.len`, `.is_ok`, `.is_err`, `.index`, `.generation`) ไม่ติด taint (ตรงกับตัวอย่าง `vex explain E0221`)
   4. **Conservative Place Exclusivity (`E0204`):** `Index` (`s[i]`) และ `Deref` (`*p`) แมพกลับไปยังตัวแปรรากเพื่อตรวจ Exclusivity แบบ conservative; กรณี `inout` ที่ระบุ place รากไม่ได้ให้ fail-closed ด้วย `E0204` (`unverifiable_inout_place`) แทนการข้ามเงียบ
+
+## D-017 — ห้าม `move` พารามิเตอร์ `let` ของชนิด non-Copy (`E0204`)
+- **สถานะ:** Accepted (ปิดความไม่สอดคล้องกับ `D-004` และ `docs/spec/02-safety.md` §4.2 จากรีวิว Phase 2 รอบ 2)
+- **ตัดสินใจ:**
+  1. พารามิเตอร์โหมด `let` เป็น immutable view ของผู้เรียก จึง **ห้าม** ส่งต่อไปยังตำแหน่ง `move` เมื่อชนิดของพารามิเตอร์นั้นเป็น non-Copy (`!ty.is_copy(structs)` เช่น `[]T`, `SlotMap[T]`, หรือ `struct` ที่มีฟิลด์ non-Copy) → คืน **`E0204`** (`cannot_move_let_param`) พร้อม `suggested_edits` แนะนำให้เปลี่ยนหัวฟังก์ชันเป็น `move <name> <Type>`
+  2. พารามิเตอร์ `let` ที่เป็นชนิด **Copy** (เช่น `i32`, `Point`, `str`, `Handle[T]`) ยังคงอนุญาตให้ส่งเข้า `move` ได้เพราะเป็นการคัดลอกค่าโดยไม่ทำให้ค่าของผู้เรียกใช้ไม่ได้ (รักษาความเข้ากันได้กับโค้ดเดิม)

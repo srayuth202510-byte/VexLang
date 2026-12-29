@@ -91,6 +91,26 @@ pub fn check_with_options(
     ownership::verify_ownership(typechecked)
 }
 
+/// ลบ diagnostic ที่ซ้ำกันทุกฟิลด์หลัก (คงลำดับเดิม) เพื่อป้องกันรายงานซ้ำจากการไล่ตรวจหลายเส้นทาง
+pub(crate) fn dedupe_diagnostics(diags: &mut Vec<Diagnostic>) {
+    let mut seen = Vec::with_capacity(diags.len());
+    diags.retain(|d| {
+        let key = (
+            d.code,
+            d.kind,
+            d.severity,
+            d.span.clone(),
+            d.message_en.clone(),
+        );
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
+}
+
 /// Stage 1 (private): ตรวจชนิดข้อมูล, immutability, `unsafe`, `defer`, `Result`/`?` และ `dbg(...)`
 fn typecheck(
     ast: Ast<Unchecked>,
@@ -117,6 +137,7 @@ fn typecheck(
         let program = CheckedProgram::new(checker.structs, checker.functions, options.profile);
         Ok(TypeCheckedAst { ast, program })
     } else {
+        dedupe_diagnostics(&mut checker.diagnostics);
         Err(checker.diagnostics)
     }
 }
@@ -128,6 +149,9 @@ struct VarBinding {
     mutable: bool,
     /// เก็บตำแหน่งประกาศ `:=` เพื่อแนบ `suggested_edits` เปลี่ยนเป็น `var` เมื่อเกิด `E0205`
     short_decl_span: Option<Span>,
+    /// ระบุว่าเป็นพารามิเตอร์ของฟังก์ชัน (ใช้ปรับข้อความ `E0205` ไม่ให้อ้าง `:=` และแนะนำ `inout`)
+    is_param: bool,
+    param_span: Option<Span>,
 }
 
 /// สถานะภายในของตัวตรวจ semantic แบบ 2-pass
@@ -221,6 +245,10 @@ impl Checker {
         match &expr.kind {
             ExprKind::Ident(name) => Some(name.as_str()),
             ExprKind::Field { base, .. } => Self::root_ident_name(base),
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => Self::root_ident_name(operand),
             _ => None,
         }
     }
@@ -584,7 +612,12 @@ impl Checker {
         for (param_ast, param_ty) in func.params.iter().zip(sig.params.iter()) {
             // พารามิเตอร์ `inout` แก้ไขค่าได้ภายในฟังก์ชัน ส่วน `let` / `move` เป็น immutable โดยค่าเริ่มต้น
             let is_mutable = param_ast.mode == ParamMode::Inout;
-            self.bind_var(param_ast.name.clone(), param_ty.clone(), is_mutable);
+            self.bind_param(
+                param_ast.name.clone(),
+                param_ty.clone(),
+                is_mutable,
+                param_ast.span.clone(),
+            );
         }
 
         let returns = self.check_block(&func.body, false);
@@ -620,6 +653,21 @@ impl Checker {
         self.bind_var_with_span(name, ty, mutable, None);
     }
 
+    fn bind_param(&mut self, name: String, ty: Type, mutable: bool, param_span: Span) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(
+                name,
+                VarBinding {
+                    ty,
+                    mutable,
+                    short_decl_span: None,
+                    is_param: true,
+                    param_span: Some(param_span),
+                },
+            );
+        }
+    }
+
     fn bind_var_with_span(
         &mut self,
         name: String,
@@ -634,6 +682,8 @@ impl Checker {
                     ty,
                     mutable,
                     short_decl_span,
+                    is_param: false,
+                    param_span: None,
                 },
             );
         }
@@ -1032,11 +1082,30 @@ impl Checker {
 
         let (ty, mutable) = self.check_place(target)?;
         if !mutable {
+            let root_binding = Self::root_ident_name(target)
+                .and_then(|root| self.lookup_var(root).cloned().map(|b| (root, b)));
             let (en, th) = match &target.kind {
-                ExprKind::Ident(name) => (
-                    format!("cannot assign to immutable variable `{name}` (declared with `:=`)"),
-                    format!("ไม่สามารถกำหนดค่าใหม่ให้ตัวแปร immutable `{name}` (ประกาศด้วย `:=`)"),
-                ),
+                ExprKind::Ident(name) => {
+                    if root_binding.as_ref().is_some_and(|(_, b)| b.is_param) {
+                        (
+                            format!(
+                                "cannot assign to immutable parameter `{name}` (declare as `inout` to mutate)"
+                            ),
+                            format!(
+                                "ไม่สามารถกำหนดค่าใหม่ให้พารามิเตอร์ immutable `{name}` (ประกาศเป็น `inout` หากต้องการแก้ไข)"
+                            ),
+                        )
+                    } else {
+                        (
+                            format!(
+                                "cannot assign to immutable variable `{name}` (declared with `:=`)"
+                            ),
+                            format!(
+                                "ไม่สามารถกำหนดค่าใหม่ให้ตัวแปร immutable `{name}` (ประกาศด้วย `:=`)"
+                            ),
+                        )
+                    }
+                }
                 ExprKind::Field { name, .. } => (
                     format!(
                         "cannot mutate field `{name}` on an immutable value or `*const` pointer"
@@ -1048,21 +1117,60 @@ impl Checker {
                     "ไม่สามารถกำหนดค่าผ่าน `*const` pointer ได้".to_string(),
                 ),
             };
-            let edits = Self::root_ident_name(target)
-                .and_then(|root| {
-                    self.lookup_var(root)
-                        .and_then(|binding| binding.short_decl_span.clone())
-                        .map(|decl_span| {
-                            vec![SuggestedEdit {
-                                span: decl_span,
-                                replacement: format!("var {root} = ..."),
-                                description: format!(
-                                    "เปลี่ยนการประกาศ `{root}` จาก `:=` เป็น `var` เพื่อให้แก้ไขค่าได้"
-                                ),
-                            }]
-                        })
-                })
-                .unwrap_or_default();
+            let edits = match root_binding {
+                Some((root, binding))
+                    if matches!(&binding.ty, Type::ConstPtr(_)) && binding.is_param =>
+                {
+                    let inner_name = match &binding.ty {
+                        Type::ConstPtr(inner) => inner.display_name(),
+                        other => other.display_name(),
+                    };
+                    let p_span = binding.param_span.unwrap_or_else(|| target.span.clone());
+                    vec![SuggestedEdit {
+                        span: p_span,
+                        replacement: format!("{root} *mut {inner_name}"),
+                        description: format!(
+                            "เปลี่ยนชนิดพารามิเตอร์ `{root}` จาก `*const` เป็น `*mut` เพื่อให้แก้ไขค่าผ่าน pointer ได้"
+                        ),
+                    }]
+                }
+                Some((_, binding)) if matches!(&binding.ty, Type::ConstPtr(_)) => {
+                    vec![SuggestedEdit {
+                        span: target.span.clone(),
+                        replacement: "/* use *mut pointer instead of *const */".to_string(),
+                        description:
+                            "เปลี่ยนชนิด pointer ต้นทางจาก `*const` เป็น `*mut` หากต้องการแก้ไขค่าผ่าน pointer"
+                                .to_string(),
+                    }]
+                }
+                Some((root, binding)) if binding.short_decl_span.is_some() => {
+                    let decl_span = binding
+                        .short_decl_span
+                        .unwrap_or_else(|| target.span.clone());
+                    vec![SuggestedEdit {
+                        span: decl_span,
+                        replacement: format!("var {root} = ..."),
+                        description: format!(
+                            "เปลี่ยนการประกาศ `{root}` จาก `:=` เป็น `var` เพื่อให้แก้ไขค่าได้"
+                        ),
+                    }]
+                }
+                Some((root, binding)) if binding.is_param => {
+                    let p_span = binding.param_span.unwrap_or_else(|| target.span.clone());
+                    vec![SuggestedEdit {
+                        span: p_span,
+                        replacement: format!("inout {root} {}", binding.ty.display_name()),
+                        description: format!("เปลี่ยนพารามิเตอร์ `{root}` เป็น `inout` เพื่อให้แก้ไขค่าได้"),
+                    }]
+                }
+                _ => vec![SuggestedEdit {
+                    span: target.span.clone(),
+                    replacement: "/* use *mut pointer instead of *const */".to_string(),
+                    description:
+                        "เปลี่ยนชนิด pointer ต้นทางจาก `*const` เป็น `*mut` หากต้องการแก้ไขค่าผ่าน pointer"
+                            .to_string(),
+                }],
+            };
             self.emit_with_edits(
                 "E0205",
                 "assign_to_immutable",
@@ -2464,12 +2572,18 @@ func main() {
         assert_eq!(errs[1].code, "E0205");
         assert!(errs[1].suggested_edits[0].replacement.contains("var p"));
 
-        // E0205 จาก *const pointer ต้องไม่แนะนำเปลี่ยนเป็น `var` แบบผิดๆ
+        // E0205 จาก *const pointer ต้องแนะนำเปลี่ยนเป็น `*mut` (ห้ามแนะนำ `var` แบบผิดๆ)
         let src_cptr = "package main\ntype P struct { x i32 }\nfunc f(p *const P) {\n    unsafe { (*p).x = 1 }\n}\n";
         let errs_cptr = check_src(src_cptr, CheckOptions::dev()).unwrap_err();
         assert_eq!(errs_cptr.len(), 1);
         assert_eq!(errs_cptr[0].code, "E0205");
-        assert!(errs_cptr[0].suggested_edits.is_empty());
+        assert!(!errs_cptr[0].suggested_edits.is_empty());
+        assert!(
+            errs_cptr[0].suggested_edits[0]
+                .replacement
+                .contains("*mut P")
+        );
+        assert!(!errs_cptr[0].suggested_edits[0].replacement.contains("var "));
 
         // E0210: extern call และ raw pointer deref ต้องแนะนำครอบ `unsafe { ... }`
         let src_unsafe = "package main\nextern \"C\" { func puts(s *const u8) i32 }\nfunc f(p *const i32) i32 {\n    puts(\"hi\")\n    return *p\n}\n";
@@ -3224,5 +3338,155 @@ func leak(inout out *const i32) {
 "#;
         let errs = check_src(via_inout_call, CheckOptions::dev()).unwrap_err();
         assert_eq!(errs[0].code, "E0209");
+    }
+
+    #[test]
+    fn defer_enforces_arena_escape_taint_exclusivity_and_dedupes_e0208() {
+        let defer_esc_assign = r#"package main
+func bad() {
+    var escaped str = ""
+    @arena(1KB) {
+        s := arena_str("tmp")
+        defer {
+            escaped = s
+        }
+    }
+    _ = escaped
+}
+"#;
+        let errs = check_src(defer_esc_assign, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+
+        let defer_esc_inout = r#"package main
+func stash(inout out str, s str) {
+    out = s
+}
+func bad() {
+    var escaped str = ""
+    @arena(1KB) {
+        s := arena_str("tmp")
+        defer {
+            stash(inout escaped, s)
+        }
+    }
+    _ = escaped
+}
+"#;
+        let errs = check_src(defer_esc_inout, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+
+        let defer_dbg_secret = r#"package main
+func bad() {
+    @arena(1KB, zero_on_free) {
+        s := arena_str("SECRET")
+        defer {
+            _ = dbg(s)
+        }
+    }
+}
+"#;
+        let errs = check_src(defer_dbg_secret, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0221");
+
+        let defer_excl = r#"package main
+func swap(inout a i32, inout b i32) {
+    tmp := a
+    a = b
+    b = tmp
+}
+func bad() {
+    var x i32 = 1
+    defer {
+        swap(inout x, inout x)
+    }
+}
+"#;
+        let errs = check_src(defer_excl, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0204");
+
+        // defer อ่านตัวแปรที่ถูก move ก่อน return ต้องรายงาน E0208 เพียงครั้งเดียว
+        let defer_moved_ret = r#"package main
+type Point struct {
+    x i64
+}
+func consume(move p Point) {}
+func bad() i64 {
+    p := Point { x: 1 }
+    defer {
+        _ = p.x
+    }
+    consume(move p)
+    return 0
+}
+"#;
+        let errs = check_src(defer_moved_ret, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs.len(), 1, "expected 1 E0208, got {errs:?}");
+        assert_eq!(errs[0].code, "E0208");
+    }
+
+    #[test]
+    fn e0205_param_message_and_const_ptr_suggested_edits() {
+        let param_src = r#"package main
+func f(inout x i32) {
+    x = x + 1
+}
+func g(b i32) {
+    f(inout b)
+}
+"#;
+        let errs = check_src(param_src, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0205");
+        assert!(!errs[0].message_en.contains(":="), "{}", errs[0].message_en);
+        assert!(
+            errs[0].message_en.contains("parameter"),
+            "{}",
+            errs[0].message_en
+        );
+        assert!(!errs[0].suggested_edits.is_empty());
+        assert_eq!(errs[0].suggested_edits[0].replacement, "inout b i32");
+
+        let const_field_src = r#"package main
+type P struct {
+    x i32
+}
+func bad(p *const P) {
+    unsafe {
+        (*p).x = 1
+    }
+}
+"#;
+        let errs = check_src(const_field_src, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0205");
+        assert!(!errs[0].suggested_edits.is_empty());
+        assert_eq!(errs[0].suggested_edits[0].replacement, "p *mut P");
+    }
+
+    #[test]
+    fn d017_move_let_param_forbids_noncopy_allows_copy() {
+        let noncopy_move = r#"package main
+func steal(move s []i32) i32 {
+    return s[0]
+}
+func g(s []i32) i32 {
+    return steal(move s)
+}
+"#;
+        let errs = check_src(noncopy_move, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0204");
+        assert_eq!(errs[0].kind, "cannot_move_let_param");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        let copy_move = r#"package main
+type Point struct {
+    x i64
+}
+func consume(move p Point) i64 {
+    return p.x
+}
+func g(p Point) i64 {
+    return consume(move p)
+}
+"#;
+        assert!(check_src(copy_move, CheckOptions::dev()).is_ok());
     }
 }

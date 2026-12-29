@@ -1,0 +1,15 @@
+package main
+
+func swap(inout a i32, inout b i32) {
+    tmp := a
+    a = b
+    b = tmp
+}
+
+pub func main() i32 {
+    var x i32 = 1
+    defer {
+        swap(inout x, inout x)
+    }
+    return x
+}

@@ -1,0 +1,17 @@
+package main
+
+func steal(move s []i32) i32 {
+    return s[0]
+}
+
+func g(s []i32) i32 {
+    return steal(move s)
+}
+
+pub func main() i32 {
+    @arena(1KB) {
+        var a []i32 = arena_alloc(4)
+        a[0] = 1
+        return g(a)
+    }
+}

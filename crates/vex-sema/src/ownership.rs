@@ -66,6 +66,7 @@ enum LocalRefOrigin {
 struct OwnVar {
     ty: Option<Type>,
     is_inout_param: bool,
+    is_let_param: bool,
     state: MoveState,
     local_ref_origin: Option<LocalRefOrigin>,
     declared_loop_depth: usize,
@@ -146,6 +147,7 @@ pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<
             program: checked.program,
         })
     } else {
+        crate::dedupe_diagnostics(&mut verifier.diagnostics);
         Err(verifier.diagnostics)
     }
 }
@@ -198,7 +200,7 @@ impl OwnershipVerifier {
         &mut self,
         name: String,
         ty: Option<Type>,
-        is_inout_param: bool,
+        param_mode: Option<ParamMode>,
         origin: Option<LocalRefOrigin>,
         escape_region: Option<RegionTag>,
         zero_on_free_tainted: bool,
@@ -212,7 +214,8 @@ impl OwnershipVerifier {
                 name,
                 OwnVar {
                     ty,
-                    is_inout_param,
+                    is_inout_param: param_mode == Some(ParamMode::Inout),
+                    is_let_param: param_mode == Some(ParamMode::Let),
                     state: MoveState::Live,
                     local_ref_origin: origin,
                     declared_loop_depth: self.loop_depth,
@@ -252,13 +255,14 @@ impl OwnershipVerifier {
 
         let sig = self.functions.get(&func.name).cloned();
         for (i, p) in func.params.iter().enumerate() {
-            let is_inout = p.mode == ParamMode::Inout;
             let param_ty = sig.as_ref().and_then(|s| s.params.get(i).cloned());
-            self.bind_var(p.name.clone(), param_ty, is_inout, None, None, false);
+            self.bind_var(p.name.clone(), param_ty, Some(p.mode), None, None, false);
         }
 
-        let _ = self.check_block(&func.body, false);
-        self.check_defer_reads_down_to(0);
+        let terminated = self.check_block(&func.body, false);
+        if !terminated {
+            self.check_defer_reads_down_to(0);
+        }
         self.pop_scope();
     }
 
@@ -294,7 +298,7 @@ impl OwnershipVerifier {
                 let origin = self.expr_local_ref_origin(value);
                 let region = self.expr_escape_region(value);
                 let tainted = self.expr_zero_on_free_tainted(value);
-                self.bind_var(name.clone(), ty, false, origin, region, tainted);
+                self.bind_var(name.clone(), ty, None, origin, region, tainted);
                 false
             }
             Stmt::VarDecl {
@@ -317,7 +321,7 @@ impl OwnershipVerifier {
                     .as_ref()
                     .and_then(|t| self.resolve_type_readonly(t))
                     .or_else(|| value.as_ref().and_then(|v| self.infer_expr_type(v)));
-                self.bind_var(name.clone(), var_ty, false, origin, region, tainted);
+                self.bind_var(name.clone(), var_ty, None, origin, region, tainted);
                 false
             }
             Stmt::Assign {
@@ -519,14 +523,37 @@ impl OwnershipVerifier {
                 term
             }
             Stmt::Defer { body, .. } => {
+                // `BUG-006`: รัน Stage-2 ครบทุกกฎ (region escape, `INH-002` taint, exclusivity, live-ness)
+                // ภายใต้ `region_stack` ปัจจุบัน (ตรงตาม §5.1) โดย snapshot/restore เฉพาะ `MoveState`
+                // เพื่อไม่ให้ `move` ใน `defer` ทำให้ตัวแปรตายก่อนคำสั่งถัดไปใน body ทำงาน
+                let saved_states: Vec<Vec<(String, MoveState)>> = self
+                    .scopes
+                    .iter()
+                    .map(|sc| {
+                        sc.iter()
+                            .map(|(k, v)| (k.clone(), v.state.clone()))
+                            .collect()
+                    })
+                    .collect();
+                match body {
+                    DeferBody::Block(block) => {
+                        let _ = self.check_block(block, true);
+                    }
+                    DeferBody::Expr(expr) => {
+                        self.check_expr(expr);
+                    }
+                }
+                for (sc, saved) in self.scopes.iter_mut().zip(saved_states) {
+                    for (name, state) in saved {
+                        if let Some(var) = sc.get_mut(&name) {
+                            var.state = state;
+                        }
+                    }
+                }
                 let mut reads = Vec::new();
                 match body {
                     DeferBody::Block(block) => Self::collect_block_reads(block, &mut reads),
                     DeferBody::Expr(expr) => Self::collect_expr_reads(expr, &mut reads),
-                }
-                // ตรวจว่าตัวแปรที่ defer อ้างถึงยัง Live ณ จุดลงทะเบียน
-                for (name, span) in &reads {
-                    self.check_var_live(name, span);
                 }
                 if let Some(top) = self.defer_reads.last_mut() {
                     top.extend(reads);
@@ -1029,6 +1056,28 @@ impl OwnershipVerifier {
                                 ),
                             },
                         );
+                    } else if self.lookup_var(var_name).is_some_and(|v| {
+                        v.is_let_param && v.ty.as_ref().is_none_or(|t| !t.is_copy(&self.structs))
+                    }) {
+                        // D-017: พารามิเตอร์ `let` เป็น immutable view ของผู้เรียก ห้ามโอนความเป็นเจ้าของชนิด non-Copy
+                        self.emit_with_edit(
+                            "E0204",
+                            "cannot_move_let_param",
+                            arg.span.clone(),
+                            format!(
+                                "cannot `move` non-Copy `let` parameter `{var_name}` (caller retains ownership)"
+                            ),
+                            format!(
+                                "ห้าม `move` พารามิเตอร์ `let` ชนิด non-Copy (`{var_name}`) เนื่องจากผู้เรียกยังคงเป็นเจ้าของ"
+                            ),
+                            SuggestedEdit {
+                                span: arg.span.clone(),
+                                replacement: var_name.clone(),
+                                description: format!(
+                                    "เปลี่ยนหัวฟังก์ชันของพารามิเตอร์ `{var_name}` เป็น `move {var_name} ...` หรือส่งแบบ `let`"
+                                ),
+                            },
+                        );
                     }
                 } else if matches!(
                     arg.expr.kind,
@@ -1242,6 +1291,7 @@ impl OwnershipVerifier {
                 && let ExprKind::Ident(var_name) = &arg.expr.kind
                 && let Some(var) = self.lookup_var_mut(var_name)
                 && !var.is_inout_param
+                && !var.is_let_param
             {
                 var.state = MoveState::Moved(arg.span.clone());
             }

@@ -861,7 +861,12 @@ fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
         OutputFormat::Text => {
             let mut lines = Vec::new();
             for c in &cases {
-                let tag = if c.passed { "PASS" } else { "FAIL" };
+                let tag = match (parsed.lang, c.passed) {
+                    (Lang::En, true) => "PASS",
+                    (Lang::En, false) => "FAIL",
+                    (Lang::Th, true) => "ผ่าน",
+                    (Lang::Th, false) => "ไม่ผ่าน",
+                };
                 lines.push(format!(
                     "{tag} {}::{} ({}ms)",
                     c.file, c.name, c.duration_ms
@@ -873,9 +878,15 @@ fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
                     lines.push(format!("  at {frame}"));
                 }
             }
-            lines.push(format!(
-                "summary: ok={ok} discovered={tests_discovered} ran={tests_ran} passed={passed} failed={failed} skipped={skipped}"
-            ));
+            let summary = match parsed.lang {
+                Lang::En => format!(
+                    "summary: ok={ok} discovered={tests_discovered} ran={tests_ran} passed={passed} failed={failed} skipped={skipped}"
+                ),
+                Lang::Th => format!(
+                    "สรุป: ผ่านทั้งหมด={ok} พบ={tests_discovered} รัน={tests_ran} ผ่าน={passed} ไม่ผ่าน={failed} ข้าม={skipped}"
+                ),
+            };
+            lines.push(summary);
             for d in &diags {
                 lines.push(d.to_text(parsed.lang));
             }

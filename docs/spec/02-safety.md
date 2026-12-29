@@ -77,7 +77,7 @@ PostfixExpr := Primary (
   - Offset `0`: `tag: u8` (`0` = `Ok`, `1` = `Err`)
   - Offset `align_up(1, max_align)`: payload union ขนาด `max(size(T), size(E))` และ alignment `max(align(T), align(E))`
 - **`[]T` (Slice):** `{ ptr: *mut T | *const T, len: usize }` (2 words = 16 bytes, align 8)
-  - การเข้าถึง `s[i]` ต้องตรวจขอบเขต `i < s.len` เสมอใน dev build (หากเกินคืน runtime panic **`E0910`** พร้อม `Span` จริง)
+  - การเข้าถึง `s[i]` ต้องตรวจขอบเขต `i < s.len` เสมอใน dev build (หากเกินคืน runtime panic **`E0910`** พร้อม `Span` จริง) — ใน Phase 2 `--release` ยังคงตรวจ bounds check นี้ไว้ด้วยเพื่อความปลอดภัย (ดู `KL-004`)
 - **`Ok(expr)` / `Err(expr)`:** ใช้ **contextual typing** จากชนิด `Result[T, E]` ของบริบท (`return`, `var x Result[T, E] = ...`, พารามิเตอร์ฟังก์ชัน); หากไม่มีบริบทชนิด `Result[T, E]` ให้คืน `E0202`
 
 ### 3.2 กติกา Operator `?`
@@ -117,6 +117,8 @@ Ast<Unchecked> ──vex_sema::typecheck() (private)──► TypeCheckedAst (pr
   - พารามิเตอร์เริ่มต้นเป็น `let` (immutable view) — ไม่ invalidate ตัวต้นทาง (ทำให้โค้ด Phase 1 เดิมทั้งหมดผ่านได้โดยไม่โดน false use-after-move)
   - การแก้ไขค่าต้นทางต้องประกาศ **`inout x T`** ทั้งหัวฟังก์ชันและจุดเรียก (`f(inout x)`) และ `x` ต้องเป็น mutable (`var`) มิฉะนั้นคืน **`E0205`**
   - การโอนความเป็นเจ้าของต้องเขียน **`move x T`** ทั้งหัวฟังก์ชันและจุดเรียก (`f(move x)`) หลัง `move x` สถานะของ `x` เปลี่ยนเป็น `Moved` ทันที
+  - ห้ามส่งพารามิเตอร์ `let` ของชนิด **non-Copy** เข้าตำแหน่ง `move` (`E0204`, `D-017`)
+  - ใน Phase 1–2 ไม่มีตัวแปร global (`var` ระดับบนสุดถูกปฏิเสธด้วย `E0151`, `KL-003`) จึงไม่มีทาง escape ผ่าน global variable
 
 ### 4.3 $O(n)$ Law of Exclusivity (Intra-Function)
 วิเคราะห์ **ภายใน 1 ฟังก์ชัน** ($O(n)$ ไม่ทำ global borrow inference และไม่มี lifetime annotations):
@@ -156,7 +158,7 @@ Ast<Unchecked> ──vex_sema::typecheck() (private)──► TypeCheckedAst (pr
 | รหัส | กรณี | `suggested_edits` ที่บังคับแนบ |
 |---|---|---|
 | `E0204` | `inout` ซ้อนใน call site เดียว | แนะนำแยกตัวแปรชั่วคราวหรือส่ง `let` แทนเมื่อไม่แก้ไข |
-| `E0205` | ส่ง `:=` เข้าพารามิเตอร์ `inout` | แนะนำเปลี่ยนการประกาศจาก `:=` เป็น `var` (เหมือน `E0205` Phase 1) |
+| `E0205` | ส่ง `:=` เข้าพารามิเตอร์ `inout`, แก้พารามิเตอร์ immutable, หรือแก้ค่าผ่าน `*const` | แนะนำเปลี่ยน `:=` → `var`, พารามิเตอร์ immutable → `inout`, หรือ `*const` → `*mut` |
 | `E0208` | `use_after_move` | แนะนำตัด `move` หาก callee ใช้แค่ `let` หรือย้ายการใช้งานมาไว้ก่อนจุด `move` |
 | `E0209` | `arena_escape` | แนะนำย้าย `@arena` ออกไปยัง scope ชั้นนอก หรือคัดลอกเป็นค่า Copy scalar ก่อนคืน |
 | `E0213` | `return`/`?`/`break`/`continue` ใน `defer` | แนะนำย้ายคำสั่งควบคุมออกจากบล็อก `defer { ... }` |
@@ -184,6 +186,7 @@ Ast<Unchecked> ──vex_sema::typecheck() (private)──► TypeCheckedAst (pr
 
 ### 5.3 `SlotMap[T]` & `Handle[T]` (Generational Index)
 - **`Handle[T]`:** `{ index: u32, generation: u32 }` (8 bytes, Copy, ไม่ถือ raw pointer จึงเก็บใน struct และส่งข้าม scope ได้ปลอดภัย)
+- **การสร้าง:** `var m SlotMap[T] = slotmap_new(cap)` (Phase 2 รับ 1 อาร์กิวเมนต์คือความจุเริ่มต้น; หากสร้างภายใน `@arena(..., zero_on_free)` จะสืบทอดโหมด `zero_on_free` อัตโนมัติ ดู `KL-002`)
 - **การทำงานของ `SlotMap[T]`:**
   - `Insert(val T) Handle[T]` — คืน handle พร้อม generation ปัจจุบัน (บันทึก `(file, line, col)` ที่สร้างใน dev build)
   - `Remove(h Handle[T]) bool` — เพิ่ม `generation` ของ slot นั้น (บันทึก `(file, line, col)` ที่ลบใน dev build)
