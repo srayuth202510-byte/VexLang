@@ -56,6 +56,10 @@ pub enum TokenKind {
     KwUnsafe,
     KwExtern,
     KwDbg,
+    // คำสงวนที่เปิดใช้งานเพิ่มใน Phase 2 (`docs/spec/02-safety.md` §2.1)
+    KwInout,
+    KwMove,
+    KwDefer,
 
     // ชื่อตัวแปร/ฟังก์ชัน (identifier) และค่าคงที่ (literal)
     Ident(String),
@@ -88,6 +92,7 @@ pub enum TokenKind {
     Colon,
     Semi,
     At,
+    Question,
 
     // ตัวดำเนินการ 2 ตัวอักษร
     ColonEq,
@@ -148,8 +153,11 @@ pub fn lookup_keyword(ident: &str) -> KeywordLookup {
         "unsafe" => KeywordLookup::Active(TokenKind::KwUnsafe),
         "extern" => KeywordLookup::Active(TokenKind::KwExtern),
         "dbg" => KeywordLookup::Active(TokenKind::KwDbg),
+        "inout" => KeywordLookup::Active(TokenKind::KwInout),
+        "move" => KeywordLookup::Active(TokenKind::KwMove),
+        "defer" => KeywordLookup::Active(TokenKind::KwDefer),
 
-        // คำสงวนที่จองไว้สำหรับ Phase 2–3 (10 คำ)
+        // คำสงวนที่จองไว้สำหรับ Phase 3 (7 คำ)
         "import" => KeywordLookup::Reserved("import"),
         "enum" => KeywordLookup::Reserved("enum"),
         "interface" => KeywordLookup::Reserved("interface"),
@@ -157,9 +165,6 @@ pub fn lookup_keyword(ident: &str) -> KeywordLookup {
         "case" => KeywordLookup::Reserved("case"),
         "default" => KeywordLookup::Reserved("default"),
         "range" => KeywordLookup::Reserved("range"),
-        "inout" => KeywordLookup::Reserved("inout"),
-        "move" => KeywordLookup::Reserved("move"),
-        "defer" => KeywordLookup::Reserved("defer"),
 
         _ => KeywordLookup::Ident,
     }
@@ -183,5 +188,6 @@ pub fn triggers_asi(kind: &TokenKind) -> bool {
             | TokenKind::RParen
             | TokenKind::RBracket
             | TokenKind::RBrace
+            | TokenKind::Question
     )
 }

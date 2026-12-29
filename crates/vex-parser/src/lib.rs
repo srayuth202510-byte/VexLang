@@ -7,8 +7,9 @@
 mod ast;
 
 pub use ast::{
-    BinaryOp, Block, ElseBranch, Expr, ExprKind, ExternBlock, ExternFn, FieldDecl, FieldInit,
-    ForStmt, FuncDecl, IfStmt, Param, Stmt, StructDecl, TopDecl, TypeExpr, TypeKind, UnaryOp,
+    BinaryOp, Block, DeferBody, ElseBranch, Expr, ExprKind, ExternBlock, ExternFn, FieldDecl,
+    FieldInit, ForStmt, FuncDecl, IfStmt, Param, Stmt, StructDecl, TopDecl, TypeExpr, TypeKind,
+    UnaryOp,
 };
 
 use std::marker::PhantomData;
@@ -312,6 +313,15 @@ impl<'a> Parser<'a> {
         let kw_tok = self.expect(&TokenKind::KwFunc, "`func`")?;
         let start_span = pub_span.as_ref().unwrap_or(&kw_tok.span).clone();
         let (name, name_span) = self.expect_ident("function name")?;
+        if self.check(&TokenKind::LBracket) {
+            return Err(parse_error(
+                "E0212",
+                "generics_not_supported_in_phase2",
+                self.current().span.clone(),
+                "user-defined generic functions are not supported in Phase 2 (scheduled for Phase 3)",
+                "ยังไม่รองรับการประกาศฟังก์ชัน generic ใน Phase 2 (อยู่ในแผน Phase 3)",
+            ));
+        }
         let (params, _) = self.parse_param_list(false)?;
         let return_type = if self.check(&TokenKind::LBrace) {
             None
@@ -372,6 +382,15 @@ impl<'a> Parser<'a> {
         let kw_tok = self.expect(&TokenKind::KwType, "`type`")?;
         let start_span = pub_span.as_ref().unwrap_or(&kw_tok.span).clone();
         let (name, name_span) = self.expect_ident("struct name")?;
+        if self.check(&TokenKind::LBracket) {
+            return Err(parse_error(
+                "E0212",
+                "generics_not_supported_in_phase2",
+                self.current().span.clone(),
+                "user-defined generic structs are not supported in Phase 2 (scheduled for Phase 3)",
+                "ยังไม่รองรับการประกาศ struct แบบ generic ใน Phase 2 (อยู่ในแผน Phase 3)",
+            ));
+        }
         let _ = self.expect(&TokenKind::KwStruct, "`struct`")?;
         let _ = self.expect(&TokenKind::LBrace, "`{`")?;
 
@@ -472,7 +491,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// อ่านชนิดข้อมูล: `*const T`, `*mut T`, หรือชื่อชนิด
+    /// อ่านชนิดข้อมูล: `*const T`, `*mut T`, `[]T`, `Result[T, E]`, `SlotMap[T]`, `Handle[T]`, หรือชื่อชนิด
     fn parse_type_expr(&mut self) -> Result<TypeExpr, Box<Diagnostic>> {
         if self.check(&TokenKind::Star) {
             let star_tok = self.bump();
@@ -501,10 +520,71 @@ impl<'a> Parser<'a> {
             return Ok(TypeExpr { kind, span });
         }
 
-        let (name, span) = self.expect_ident("type name")?;
+        if self.check(&TokenKind::LBracket) {
+            let open = self.bump();
+            let _ = self.expect(&TokenKind::RBracket, "`]` in slice type `[]T`")?;
+            let elem = self.parse_type_expr()?;
+            let span = merge_span(&open.span, &elem.span);
+            return Ok(TypeExpr {
+                kind: TypeKind::Slice(Box::new(elem)),
+                span,
+            });
+        }
+
+        let (name, name_span) = self.expect_ident("type name")?;
+        if self.check(&TokenKind::LBracket) {
+            let lbracket_span = self.current().span.clone();
+            match name.as_str() {
+                "Result" => {
+                    let _ = self.bump();
+                    let ok = self.parse_type_expr()?;
+                    let _ = self.expect(&TokenKind::Comma, "`,` in `Result[T, E]`")?;
+                    let err = self.parse_type_expr()?;
+                    let close = self.expect(&TokenKind::RBracket, "`]` in `Result[T, E]`")?;
+                    return Ok(TypeExpr {
+                        kind: TypeKind::Result {
+                            ok: Box::new(ok),
+                            err: Box::new(err),
+                        },
+                        span: merge_span(&name_span, &close.span),
+                    });
+                }
+                "SlotMap" => {
+                    let _ = self.bump();
+                    let elem = self.parse_type_expr()?;
+                    let close = self.expect(&TokenKind::RBracket, "`]` in `SlotMap[T]`")?;
+                    return Ok(TypeExpr {
+                        kind: TypeKind::SlotMap(Box::new(elem)),
+                        span: merge_span(&name_span, &close.span),
+                    });
+                }
+                "Handle" => {
+                    let _ = self.bump();
+                    let elem = self.parse_type_expr()?;
+                    let close = self.expect(&TokenKind::RBracket, "`]` in `Handle[T]`")?;
+                    return Ok(TypeExpr {
+                        kind: TypeKind::Handle(Box::new(elem)),
+                        span: merge_span(&name_span, &close.span),
+                    });
+                }
+                _ => {
+                    return Err(parse_error(
+                        "E0212",
+                        "generics_not_supported_in_phase2",
+                        lbracket_span,
+                        format!(
+                            "generic type `{name}[...]` is not supported in Phase 2 (only built-in `Result`, `SlotMap`, `Handle`, `[]T`)"
+                        ),
+                        format!(
+                            "ยังไม่รองรับชนิด generic `{name}[...]` ใน Phase 2 (รองรับเฉพาะ `Result`, `SlotMap`, `Handle`, `[]T`)"
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(TypeExpr {
             kind: TypeKind::Named(name),
-            span,
+            span: name_span,
         })
     }
 
@@ -574,6 +654,23 @@ impl<'a> Parser<'a> {
                 let span = merge_span(&kw.span, &body.span);
                 Ok(Stmt::Unsafe { body, span })
             }
+            TokenKind::KwDefer => {
+                let kw = self.bump();
+                let (body, end_span) = if self.check(&TokenKind::LBrace) {
+                    let block = self.parse_block()?;
+                    let end = block.span.clone();
+                    (DeferBody::Block(block), end)
+                } else {
+                    let expr = self.parse_expr(true)?;
+                    let end = expr.span.clone();
+                    (DeferBody::Expr(expr), end)
+                };
+                self.expect_term()?;
+                Ok(Stmt::Defer {
+                    body,
+                    span: merge_span(&kw.span, &end_span),
+                })
+            }
             TokenKind::Ident(_)
                 if self
                     .peek_second()
@@ -617,7 +714,10 @@ impl<'a> Parser<'a> {
         let (ty, value) = if self.check(&TokenKind::Eq) {
             let _ = self.bump();
             (None, Some(self.parse_expr(allow_struct_lit)?))
-        } else if matches!(self.current().kind, TokenKind::Star | TokenKind::Ident(_)) {
+        } else if matches!(
+            self.current().kind,
+            TokenKind::Star | TokenKind::LBracket | TokenKind::Ident(_)
+        ) {
             let ty = self.parse_type_expr()?;
             let value = if self.check(&TokenKind::Eq) {
                 let _ = self.bump();
@@ -1092,6 +1192,29 @@ impl<'a> Parser<'a> {
                         span,
                     };
                 }
+                TokenKind::Question => {
+                    let q = self.bump();
+                    let span = merge_span(&expr.span, &q.span);
+                    expr = Expr {
+                        kind: ExprKind::Try {
+                            expr: Box::new(expr),
+                        },
+                        span,
+                    };
+                }
+                TokenKind::LBracket => {
+                    let _ = self.bump();
+                    let index = self.parse_expr(true)?;
+                    let close = self.expect(&TokenKind::RBracket, "`]`")?;
+                    let span = merge_span(&expr.span, &close.span);
+                    expr = Expr {
+                        kind: ExprKind::Index {
+                            base: Box::new(expr),
+                            index: Box::new(index),
+                        },
+                        span,
+                    };
+                }
                 _ => break,
             }
         }
@@ -1414,5 +1537,45 @@ pub func main() {
         let ast = parse_src(src).unwrap();
         assert_eq!(ast.package(), "main");
         assert_eq!(ast.decls().len(), 4);
+    }
+
+    #[test]
+    fn parses_phase2_builtin_types_defer_try_and_index() {
+        let src = r#"package main
+
+func work(xs []u8, m SlotMap[u64], h Handle[u64]) Result[u64, str] {
+    defer {
+        _ = m
+        _ = h
+    }
+    defer { _ = xs[0] }
+    val := helper()?
+    return Ok(val)
+}
+"#;
+        let ast = parse_src(src).unwrap();
+        assert_eq!(ast.decls().len(), 1);
+    }
+
+    #[test]
+    fn rejects_user_defined_generics_with_e0212() {
+        assert_eq!(
+            parse_src("package main\ntype Box[T] struct { val T }\n")
+                .unwrap_err()
+                .code,
+            "E0212"
+        );
+        assert_eq!(
+            parse_src("package main\nfunc id[T](x T) T { return x }\n")
+                .unwrap_err()
+                .code,
+            "E0212"
+        );
+        assert_eq!(
+            parse_src("package main\nfunc f(x Custom[i32]) {}\n")
+                .unwrap_err()
+                .code,
+            "E0212"
+        );
     }
 }

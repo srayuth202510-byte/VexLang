@@ -1,0 +1,5 @@
+package main
+
+pub type Box[T] struct {
+    val T
+}

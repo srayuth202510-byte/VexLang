@@ -34,7 +34,7 @@ impl CheckOptions {
     }
 }
 
-/// ชนิดข้อมูลระดับภาษา Vex ใน Phase 1
+/// ชนิดข้อมูลระดับภาษา Vex ใน Phase 1–2 (`docs/spec/02-safety.md` §3)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
     I8,
@@ -54,6 +54,10 @@ pub enum Type {
     Void,
     ConstPtr(Box<Type>),
     MutPtr(Box<Type>),
+    Slice(Box<Type>),
+    Result { ok: Box<Type>, err: Box<Type> },
+    SlotMap(Box<Type>),
+    Handle(Box<Type>),
     Struct(String),
 }
 
@@ -189,6 +193,12 @@ impl Type {
             Self::Void => "void".to_string(),
             Self::ConstPtr(inner) => format!("*const {}", inner.display_name()),
             Self::MutPtr(inner) => format!("*mut {}", inner.display_name()),
+            Self::Slice(elem) => format!("[]{}", elem.display_name()),
+            Self::Result { ok, err } => {
+                format!("Result[{}, {}]", ok.display_name(), err.display_name())
+            }
+            Self::SlotMap(elem) => format!("SlotMap[{}]", elem.display_name()),
+            Self::Handle(elem) => format!("Handle[{}]", elem.display_name()),
             Self::Struct(name) => name.clone(),
         }
     }

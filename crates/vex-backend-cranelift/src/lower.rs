@@ -14,7 +14,8 @@ use std::collections::BTreeMap;
 use vex_diag::{Diagnostic, Severity, Span};
 use vex_ir::{
     BinOpKind, BlockId, CmpOp, ExternId, FuncId, IrFunction, IrInst, IrInstKind, IrModule,
-    IrStruct, IrTerminator, IrType, OverflowMode, SlotId, StructId, ValueId, Verified,
+    IrResult, IrStruct, IrTerminator, IrType, OverflowMode, ResultId, SlotId, StructId, ValueId,
+    Verified,
 };
 use vex_sema::BuildProfile;
 
@@ -35,7 +36,7 @@ pub(crate) fn backend_err(
     })
 }
 
-/// ตรวจหาฟังก์ชัน `main` และยืนยันลายเซ็น (`() -> void` หรือ `() -> i32`)
+/// ตรวจหาฟังก์ชัน `main` และยืนยันลายเซ็น (`void`, `i32`, หรือ `Result[void|i32, E]`)
 pub(crate) fn find_main_func(ir: &IrModule<Verified>) -> Result<&IrFunction, Box<Diagnostic>> {
     let Some(main_fn) = ir.functions().iter().find(|f| f.name == "main") else {
         return Err(Box::new(Diagnostic {
@@ -48,19 +49,145 @@ pub(crate) fn find_main_func(ir: &IrModule<Verified>) -> Result<&IrFunction, Box
             suggested_edits: Vec::new(),
         }));
     };
-    if !main_fn.params.is_empty() || !matches!(main_fn.ret, IrType::Void | IrType::I32) {
+    let ret_ok = match main_fn.ret {
+        IrType::Void | IrType::I32 => true,
+        IrType::Result(rid) => ir
+            .results()
+            .get(rid.0 as usize)
+            .is_some_and(|r| matches!(r.ok, IrType::Void | IrType::I32)),
+        _ => false,
+    };
+    if !main_fn.params.is_empty() || !ret_ok {
         return Err(Box::new(Diagnostic {
             code: "E0401",
             kind: "missing_or_invalid_main",
             severity: Severity::Error,
             span: Some(main_fn.span.clone()),
-            message_en: "`func main` must take no parameters and return `void` or `i32`"
+            message_en:
+                "`func main` must take no parameters and return `void`, `i32`, or `Result[void|i32, E]`"
+                    .to_string(),
+            message_th: "`func main` ต้องไม่รับพารามิเตอร์และคืน `void`, `i32` หรือ `Result[void|i32, E]` เท่านั้น"
                 .to_string(),
-            message_th: "`func main` ต้องไม่รับพารามิเตอร์และคืน `void` หรือ `i32` เท่านั้น".to_string(),
             suggested_edits: Vec::new(),
         }));
     }
     Ok(main_fn)
+}
+
+/// สร้าง entry wrapper `symbol_name() -> i32` ใช้ร่วมกันทั้ง JIT (`__vex_entry`) และ Object (`main`)
+pub(crate) fn define_entry_wrapper<M: Module>(
+    module: &mut M,
+    symbol_name: &str,
+    linkage: Linkage,
+    vex_main_id: ClFuncId,
+    vex_main_ret: IrType,
+    ir: &IrModule<Verified>,
+) -> Result<ClFuncId, Box<Diagnostic>> {
+    let ptr_ty = module.target_config().pointer_type();
+    let mut sig = module.make_signature();
+    sig.returns.push(AbiParam::new(types::I32));
+    let wrapper_id = module
+        .declare_function(symbol_name, linkage, &sig)
+        .map_err(|e| {
+            backend_err(
+                ir.span(),
+                format!("failed to declare entry wrapper `{symbol_name}`: {e}"),
+                format!("ประกาศ entry wrapper `{symbol_name}` ไม่สำเร็จ: {e}"),
+            )
+        })?;
+
+    let mut report_sig = module.make_signature();
+    let err_report_id = module
+        .declare_function("__vex_err_trace_report", Linkage::Import, &report_sig)
+        .map_err(|e| {
+            backend_err(
+                ir.span(),
+                format!("failed to declare `__vex_err_trace_report`: {e}"),
+                format!("ประกาศ `__vex_err_trace_report` ไม่สำเร็จ: {e}"),
+            )
+        })?;
+    let _ = &mut report_sig;
+
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    let mut fb_ctx = FunctionBuilderContext::new();
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let entry = builder.create_block();
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+
+        let callee = module.declare_func_in_func(vex_main_id, builder.func);
+        match vex_main_ret {
+            IrType::I32 => {
+                let call = builder.ins().call(callee, &[]);
+                let exit_val = builder.inst_results(call)[0];
+                builder.ins().return_(&[exit_val]);
+            }
+            IrType::Void => {
+                let _ = builder.ins().call(callee, &[]);
+                let zero = builder.ins().iconst(types::I32, 0);
+                builder.ins().return_(&[zero]);
+            }
+            IrType::Result(rid) => {
+                let Some(res) = ir.results().get(rid.0 as usize) else {
+                    return Err(backend_err(
+                        ir.span(),
+                        format!("invalid main result id {}", rid.0),
+                        format!("ไม่พบ result id {} ของ `main`", rid.0),
+                    ));
+                };
+                let ss = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    res.size.max(1),
+                    align_shift(res.align),
+                ));
+                let sret = builder.ins().stack_addr(ptr_ty, ss, 0);
+                let _ = builder.ins().call(callee, &[sret]);
+                let tag = builder.ins().load(types::I8, MemFlags::new(), sret, 0);
+                let ok_bb = builder.create_block();
+                let err_bb = builder.create_block();
+                builder.ins().brif(tag, err_bb, &[], ok_bb, &[]);
+
+                builder.switch_to_block(ok_bb);
+                let ok_code = if res.ok == IrType::I32 {
+                    builder
+                        .ins()
+                        .load(types::I32, MemFlags::new(), sret, res.payload_offset as i32)
+                } else {
+                    builder.ins().iconst(types::I32, 0)
+                };
+                builder.ins().return_(&[ok_code]);
+
+                builder.switch_to_block(err_bb);
+                let rep = module.declare_func_in_func(err_report_id, builder.func);
+                let _ = builder.ins().call(rep, &[]);
+                let one = builder.ins().iconst(types::I32, 1);
+                builder.ins().return_(&[one]);
+
+                builder.seal_block(ok_bb);
+                builder.seal_block(err_bb);
+            }
+            other => {
+                return Err(backend_err(
+                    ir.span(),
+                    format!("unsupported `main` return type: `{other:?}`"),
+                    format!("ไม่รองรับชนิดคืนค่าของ `main`: `{other:?}`"),
+                ));
+            }
+        }
+        builder.finalize();
+    }
+
+    module.define_function(wrapper_id, &mut ctx).map_err(|e| {
+        backend_err(
+            ir.span(),
+            format!("failed to define entry wrapper `{symbol_name}`: {e}"),
+            format!("สร้าง entry wrapper `{symbol_name}` ไม่สำเร็จ: {e}"),
+        )
+    })?;
+    module.clear_context(&mut ctx);
+    Ok(wrapper_id)
 }
 
 /// ค่าที่ผ่านการแปลงเป็น Cranelift IR แล้ว
@@ -77,6 +204,8 @@ enum LoweredVal {
 struct RuntimeIds {
     panic: ClFuncId,
     panicked: ClFuncId,
+    err_trace_clear: ClFuncId,
+    err_trace_push: ClFuncId,
     str_eq: ClFuncId,
     dbg_i64: ClFuncId,
     dbg_u64: ClFuncId,
@@ -199,7 +328,7 @@ fn scalar_cl_type(ty: IrType, ptr_ty: ClType) -> Option<ClType> {
         IrType::Isize | IrType::Usize | IrType::Ptr => Some(ptr_ty),
         IrType::F32 => Some(types::F32),
         IrType::F64 => Some(types::F64),
-        IrType::Void | IrType::Str | IrType::Struct(_) => None,
+        IrType::Void | IrType::Str | IrType::Slice | IrType::Result(_) | IrType::Struct(_) => None,
     }
 }
 
@@ -210,18 +339,18 @@ fn align_shift(align: u32) -> u8 {
 
 fn build_vex_sig<M: Module>(module: &M, func: &IrFunction, ptr_ty: ClType) -> Signature {
     let mut sig = module.make_signature();
-    // กรณีคืน Struct ใช้ hidden sret pointer เป็นพารามิเตอร์ตัวแรก
-    if matches!(func.ret, IrType::Struct(_)) {
+    // กรณีคืน Struct หรือ Result ใช้ hidden sret pointer เป็นพารามิเตอร์ตัวแรก
+    if matches!(func.ret, IrType::Struct(_) | IrType::Result(_)) {
         sig.params.push(AbiParam::new(ptr_ty));
     }
     for p in &func.params {
         match p.ty {
             IrType::Void => {}
-            IrType::Str => {
+            IrType::Str | IrType::Slice => {
                 sig.params.push(AbiParam::new(ptr_ty));
                 sig.params.push(AbiParam::new(ptr_ty));
             }
-            IrType::Struct(_) => sig.params.push(AbiParam::new(ptr_ty)),
+            IrType::Struct(_) | IrType::Result(_) => sig.params.push(AbiParam::new(ptr_ty)),
             other => {
                 if let Some(cl_ty) = scalar_cl_type(other, ptr_ty) {
                     sig.params.push(AbiParam::new(cl_ty));
@@ -230,8 +359,8 @@ fn build_vex_sig<M: Module>(module: &M, func: &IrFunction, ptr_ty: ClType) -> Si
         }
     }
     match func.ret {
-        IrType::Void | IrType::Struct(_) => {}
-        IrType::Str => {
+        IrType::Void | IrType::Struct(_) | IrType::Result(_) => {}
+        IrType::Str | IrType::Slice => {
             sig.returns.push(AbiParam::new(ptr_ty));
             sig.returns.push(AbiParam::new(ptr_ty));
         }
@@ -338,9 +467,19 @@ fn declare_runtime_helpers<M: Module>(
         s
     };
 
+    let err_trace_clear_sig = module.make_signature();
+    let mut err_trace_push_sig = module.make_signature();
+    err_trace_push_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
+    err_trace_push_sig.params.push(AbiParam::new(types::I64)); // file_len
+    err_trace_push_sig.params.push(AbiParam::new(types::I32)); // line
+    err_trace_push_sig.params.push(AbiParam::new(types::I32)); // col
+    err_trace_push_sig.params.push(AbiParam::new(types::I8)); // kind (0 = Err, 1 = ?)
+
     Ok(RuntimeIds {
         panic: decl(module, "__vex_panic", &panic_sig)?,
         panicked: decl(module, "__vex_panicked", &panicked_sig)?,
+        err_trace_clear: decl(module, "__vex_err_trace_clear", &err_trace_clear_sig)?,
+        err_trace_push: decl(module, "__vex_err_trace_push", &err_trace_push_sig)?,
         str_eq: decl(module, "__vex_str_eq", &str_eq_sig)?,
         dbg_i64: decl(
             module,
@@ -437,6 +576,16 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         })
     }
 
+    fn result_def(&self, id: ResultId, span: &Span) -> Result<&IrResult, Box<Diagnostic>> {
+        self.ir.results().get(id.0 as usize).ok_or_else(|| {
+            backend_err(
+                span,
+                format!("invalid result id {}", id.0),
+                format!("ไม่พบ result id {}", id.0),
+            )
+        })
+    }
+
     fn val(&self, id: ValueId, span: &Span) -> Result<LoweredVal, Box<Diagnostic>> {
         self.values.get(&id).copied().ok_or_else(|| {
             backend_err(
@@ -488,7 +637,9 @@ impl<M: Module> FnLowerer<'_, '_, M> {
 
         // จอง stack slot สำหรับตัวแปรท้องถิ่นทั้งหมด
         for slot in &self.func.slots {
-            let (size, align) = slot.ty.size_and_align(self.ir.structs());
+            let (size, align) = slot
+                .ty
+                .size_and_align_with(self.ir.structs(), self.ir.results());
             let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 size.max(1),
@@ -504,7 +655,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         self.builder.switch_to_block(entry_bb);
         let raw_params: Vec<ClValue> = self.builder.block_params(entry_bb).to_vec();
         let mut idx = 0usize;
-        if matches!(self.func.ret, IrType::Struct(_)) {
+        if matches!(self.func.ret, IrType::Struct(_) | IrType::Result(_)) {
             if let Some(&ptr) = raw_params.get(idx) {
                 self.sret_ptr = Some(ptr);
                 idx += 1;
@@ -513,7 +664,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         for p in &self.func.params {
             let lv = match p.ty {
                 IrType::Void => LoweredVal::Void,
-                IrType::Str => {
+                IrType::Str | IrType::Slice => {
                     let ptr = raw_params[idx];
                     let len = raw_params[idx + 1];
                     idx += 2;
@@ -603,10 +754,22 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         let flags = MemFlags::new();
         match ty {
             IrType::Void => Ok(LoweredVal::Void),
-            IrType::Str => {
+            IrType::Str | IrType::Slice => {
                 let p = self.builder.ins().load(self.ptr_ty, flags, ptr, 0);
                 let l = self.builder.ins().load(self.ptr_ty, flags, ptr, 8);
                 Ok(LoweredVal::Str(p, l))
+            }
+            IrType::Result(rid) => {
+                let res = self.result_def(rid, span)?;
+                let (r_size, size, align) = (res.size, res.size.max(1), res.align);
+                let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    size,
+                    align_shift(align),
+                ));
+                let dst = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                self.emit_copy_bytes(ptr, dst, r_size);
+                Ok(LoweredVal::Scalar(dst))
             }
             IrType::Struct(sid) => {
                 let st = self.struct_def(sid, span)?;
@@ -645,9 +808,14 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         let flags = MemFlags::new();
         match (ty, val) {
             (IrType::Void, _) => Ok(()),
-            (IrType::Str, LoweredVal::Str(p, l)) => {
+            (IrType::Str | IrType::Slice, LoweredVal::Str(p, l)) => {
                 self.builder.ins().store(flags, p, ptr, 0);
                 self.builder.ins().store(flags, l, ptr, 8);
+                Ok(())
+            }
+            (IrType::Result(rid), LoweredVal::Scalar(src)) => {
+                let size = self.result_def(rid, span)?.size;
+                self.emit_copy_bytes(src, ptr, size);
                 Ok(())
             }
             (IrType::Struct(sid), LoweredVal::Scalar(src)) => {
@@ -669,10 +837,10 @@ impl<M: Module> FnLowerer<'_, '_, M> {
 
     fn emit_zero_return(&mut self) {
         match self.func.ret {
-            IrType::Void | IrType::Struct(_) => {
+            IrType::Void | IrType::Struct(_) | IrType::Result(_) => {
                 self.builder.ins().return_(&[]);
             }
-            IrType::Str => {
+            IrType::Str | IrType::Slice => {
                 let z = self.builder.ins().iconst(self.ptr_ty, 0);
                 self.builder.ins().return_(&[z, z]);
             }
@@ -943,6 +1111,129 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 val,
                 val_ty,
             } => self.lower_dbg_print(*label_id, *ty_name_id, *val, *val_ty, &inst.span)?,
+            IrInstKind::ResultOk { result_id, val } => {
+                let res = self.result_def(*result_id, &inst.span)?.clone();
+                let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    res.size.max(1),
+                    align_shift(res.align),
+                ));
+                let base = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                let tag = self.builder.ins().iconst(types::I8, 0);
+                self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                if let Some(vid) = val {
+                    let v = self.val(*vid, &inst.span)?;
+                    let payload_ptr = self
+                        .builder
+                        .ins()
+                        .iadd_imm(base, i64::from(res.payload_offset));
+                    self.emit_store_ty(payload_ptr, v, res.ok, &inst.span)?;
+                }
+                LoweredVal::Scalar(base)
+            }
+            IrInstKind::ResultErr { result_id, val } => {
+                let res = self.result_def(*result_id, &inst.span)?.clone();
+                let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    res.size.max(1),
+                    align_shift(res.align),
+                ));
+                let base = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                let tag = self.builder.ins().iconst(types::I8, 1);
+                self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                if let Some(vid) = val {
+                    let v = self.val(*vid, &inst.span)?;
+                    let payload_ptr = self
+                        .builder
+                        .ins()
+                        .iadd_imm(base, i64::from(res.payload_offset));
+                    self.emit_store_ty(payload_ptr, v, res.err, &inst.span)?;
+                }
+                LoweredVal::Scalar(base)
+            }
+            IrInstKind::ResultTag { val, .. } => {
+                let base = self.scalar(*val, &inst.span)?;
+                let tag = self.builder.ins().load(types::I8, MemFlags::new(), base, 0);
+                LoweredVal::Scalar(tag)
+            }
+            IrInstKind::ResultUnwrapOk { val, result_id } => {
+                let res = self.result_def(*result_id, &inst.span)?.clone();
+                let base = self.scalar(*val, &inst.span)?;
+                let payload_ptr = self
+                    .builder
+                    .ins()
+                    .iadd_imm(base, i64::from(res.payload_offset));
+                self.emit_load_ty(payload_ptr, res.ok, &inst.span)?
+            }
+            IrInstKind::ResultUnwrapErr { val, result_id } => {
+                let res = self.result_def(*result_id, &inst.span)?.clone();
+                let base = self.scalar(*val, &inst.span)?;
+                let payload_ptr = self
+                    .builder
+                    .ins()
+                    .iadd_imm(base, i64::from(res.payload_offset));
+                self.emit_load_ty(payload_ptr, res.err, &inst.span)?
+            }
+            IrInstKind::ErrTraceClear => {
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.err_trace_clear, self.builder.func);
+                let _ = self.builder.ins().call(f, &[]);
+                LoweredVal::Void
+            }
+            IrInstKind::ErrTracePush { is_origin } => {
+                let (file_p, file_l) =
+                    self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                let line = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.line));
+                let col = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.col));
+                let kind = self.builder.ins().iconst(types::I8, i64::from(!*is_origin));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.err_trace_push, self.builder.func);
+                let _ = self
+                    .builder
+                    .ins()
+                    .call(f, &[file_p, file_l, line, col, kind]);
+                LoweredVal::Void
+            }
+            IrInstKind::SlicePtr { val } => {
+                let (p, _) = self.str_pair(*val, &inst.span)?;
+                LoweredVal::Scalar(p)
+            }
+            IrInstKind::SliceLen { val } => {
+                let (_, l) = self.str_pair(*val, &inst.span)?;
+                LoweredVal::Scalar(l)
+            }
+            IrInstKind::SliceIndex {
+                slice,
+                index,
+                elem_ty,
+            } => {
+                let (ptr, len) = self.str_pair(*slice, &inst.span)?;
+                let idx = self.scalar(*index, &inst.span)?;
+                let oob = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+                self.emit_check_or_continue(
+                    oob,
+                    "slice index out of bounds",
+                    "ดัชนีของ slice เกินขอบเขต",
+                    &inst.span,
+                )?;
+                let (elem_size, _) =
+                    elem_ty.size_and_align_with(self.ir.structs(), self.ir.results());
+                let elem_sz_val = self.builder.ins().iconst(self.ptr_ty, i64::from(elem_size));
+                let off = self.builder.ins().imul(idx, elem_sz_val);
+                let elem_ptr = self.builder.ins().iadd(ptr, off);
+                self.emit_load_ty(elem_ptr, *elem_ty, &inst.span)?
+            }
         };
 
         if let Some(res_id) = inst.result {
@@ -1267,18 +1558,32 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         };
 
         let mut cl_args: Vec<ClValue> = Vec::with_capacity(args.len() + 1);
-        let sret_addr = if let IrType::Struct(sid) = ret_ty {
-            let st = self.struct_def(sid, span)?;
-            let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                st.size.max(1),
-                align_shift(st.align),
-            ));
-            let addr = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
-            cl_args.push(addr);
-            Some(addr)
-        } else {
-            None
+        let sret_addr = match ret_ty {
+            IrType::Struct(sid) => {
+                let st = self.struct_def(sid, span)?;
+                let (size, align) = (st.size.max(1), st.align);
+                let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    size,
+                    align_shift(align),
+                ));
+                let addr = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                cl_args.push(addr);
+                Some(addr)
+            }
+            IrType::Result(rid) => {
+                let res = self.result_def(rid, span)?;
+                let (size, align) = (res.size.max(1), res.align);
+                let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    size,
+                    align_shift(align),
+                ));
+                let addr = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                cl_args.push(addr);
+                Some(addr)
+            }
+            _ => None,
         };
 
         for &a in args {
@@ -1315,8 +1620,8 @@ impl<M: Module> FnLowerer<'_, '_, M> {
 
         Ok(match (ret_ty, sret_addr) {
             (IrType::Void, _) => LoweredVal::Void,
-            (IrType::Struct(_), Some(addr)) => LoweredVal::Scalar(addr),
-            (IrType::Str, _) => LoweredVal::Str(results[0], results[1]),
+            (IrType::Struct(_) | IrType::Result(_), Some(addr)) => LoweredVal::Scalar(addr),
+            (IrType::Str | IrType::Slice, _) => LoweredVal::Str(results[0], results[1]),
             _ => LoweredVal::Scalar(results[0]),
         })
     }
@@ -1538,7 +1843,15 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     }
                     self.builder.ins().return_(&[]);
                 }
-                (IrType::Str, Some(vid)) => {
+                (IrType::Result(rid), Some(vid)) => {
+                    let src = self.scalar(*vid, span)?;
+                    let size = self.result_def(rid, span)?.size;
+                    if let Some(dst) = self.sret_ptr {
+                        self.emit_copy_bytes(src, dst, size);
+                    }
+                    self.builder.ins().return_(&[]);
+                }
+                (IrType::Str | IrType::Slice, Some(vid)) => {
                     let (p, l) = self.str_pair(*vid, span)?;
                     self.builder.ins().return_(&[p, l]);
                 }

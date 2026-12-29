@@ -1,0 +1,28 @@
+package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+func say(s str) {
+    unsafe {
+        puts(s.ptr)
+    }
+}
+
+func leaf() Result[i64, str] {
+    return Err("secret-payload-not-in-trace")
+}
+
+func mid() Result[i64, str] {
+    defer say("mid-defer-1")
+    defer say("mid-defer-2")
+    v := leaf()?
+    return Ok(v)
+}
+
+pub func main() Result[void, str] {
+    defer say("main-defer")
+    _ = mid()?
+    return Ok()
+}

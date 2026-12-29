@@ -30,12 +30,16 @@ pub struct FuncId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExternId(pub u32);
 
+/// ตัวระบุ layout ของชนิด built-in `Result[T, E]` ในตารางโมดูล
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ResultId(pub u32);
+
 /// ตัวระบุข้อความใน string pool (backend สามารถเติม `\0` ใน rodata เมื่อสร้าง `StrPtr` ให้ C ABI)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StringId(pub u32);
 
-/// ชนิดข้อมูลระดับ Vex IR (สอดคล้องกับ `vex_sema::Type` แต่ใช้ `StructId` แทนชื่อ)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// ชนิดข้อมูลระดับ Vex IR (สอดคล้องกับ `vex_sema::Type` แต่ใช้ `StructId`/`ResultId` แทนชื่อ)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IrType {
     I8,
     I16,
@@ -52,6 +56,8 @@ pub enum IrType {
     Bool,
     Ptr,
     Str,
+    Slice,
+    Result(ResultId),
     Struct(StructId),
     Void,
 }
@@ -99,14 +105,23 @@ impl IrType {
     /// คำนวณ `(size, align)` หน่วยเป็นไบต์ตามการจัดวางแบบ C (เป้าหมาย 64-bit)
     #[must_use]
     pub fn size_and_align(self, structs: &[IrStruct]) -> (u32, u32) {
+        self.size_and_align_with(structs, &[])
+    }
+
+    /// คำนวณ `(size, align)` โดยรองรับตาราง layout ของ `Result[T, E]` ด้วย
+    #[must_use]
+    pub fn size_and_align_with(self, structs: &[IrStruct], results: &[IrResult]) -> (u32, u32) {
         match self {
             Self::Void => (0, 1),
             Self::I8 | Self::U8 | Self::Bool => (1, 1),
             Self::I16 | Self::U16 => (2, 2),
             Self::I32 | Self::U32 | Self::F32 => (4, 4),
             Self::I64 | Self::U64 | Self::Isize | Self::Usize | Self::F64 | Self::Ptr => (8, 8),
-            // str แทนด้วย slice 2 word: { ptr: *const u8, len: usize }
-            Self::Str => (16, 8),
+            // str และ []T แทนด้วย slice 2 word: { ptr, len }
+            Self::Str | Self::Slice => (16, 8),
+            Self::Result(id) => results
+                .get(id.0 as usize)
+                .map_or((0, 1), |r| (r.size, r.align)),
             Self::Struct(id) => structs
                 .get(id.0 as usize)
                 .map_or((0, 1), |st| (st.size, st.align)),
@@ -136,6 +151,11 @@ impl IrType {
             Type::Str => Some(Self::Str),
             Type::Void => Some(Self::Void),
             Type::ConstPtr(_) | Type::MutPtr(_) => Some(Self::Ptr),
+            Type::Slice(_) => Some(Self::Slice),
+            // `SlotMap[T]`/`Handle[T]` และ `Result[T, E]` resolve ผ่าน ModuleLowerer
+            Type::Handle(_) => Some(Self::U64),
+            Type::SlotMap(_) => Some(Self::Ptr),
+            Type::Result { .. } => None,
             Type::Struct(name) => struct_ids.get(name).copied().map(Self::Struct),
         }
     }
@@ -193,6 +213,17 @@ pub struct IrStruct {
     pub size: u32,
     pub align: u32,
     pub span: Span,
+}
+
+/// Layout ของ tagged union built-in `Result[T, E]` (`tag: u8` ที่ offset 0, payload ที่ `payload_offset`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrResult {
+    pub id: ResultId,
+    pub ok: IrType,
+    pub err: IrType,
+    pub payload_offset: u32,
+    pub size: u32,
+    pub align: u32,
 }
 
 /// ลายเซ็นฟังก์ชัน `extern "C"` ระดับ IR
@@ -329,6 +360,51 @@ pub enum IrInstKind {
         val: ValueId,
         val_ty: IrType,
     },
+    /// สร้างค่า `Result::Ok(val)` (tag = 0)
+    ResultOk {
+        result_id: ResultId,
+        val: Option<ValueId>,
+    },
+    /// สร้างค่า `Result::Err(val)` (tag = 1)
+    ResultErr {
+        result_id: ResultId,
+        val: Option<ValueId>,
+    },
+    /// อ่าน tag ของ `Result[T, E]` (`0` = Ok, `1` = Err)
+    ResultTag {
+        val: ValueId,
+        result_id: ResultId,
+    },
+    /// ดึง payload ฝั่ง `Ok` จาก `Result[T, E]`
+    ResultUnwrapOk {
+        val: ValueId,
+        result_id: ResultId,
+    },
+    /// ดึง payload ฝั่ง `Err` จาก `Result[T, E]`
+    ResultUnwrapErr {
+        val: ValueId,
+        result_id: ResultId,
+    },
+    /// ล้าง zero-alloc Error Return Trace ring buffer เมื่อเริ่มสร้าง `Err(...)`
+    ErrTraceClear,
+    /// บันทึกตำแหน่ง `(file, line, col)` ลง ring buffer (`is_origin = true` สำหรับ `Err`, `false` สำหรับ `?`)
+    ErrTracePush {
+        is_origin: bool,
+    },
+    /// ดึง pointer ของ slice (`[]T`)
+    SlicePtr {
+        val: ValueId,
+    },
+    /// ดึงความยาว (`usize`) ของ slice (`[]T`)
+    SliceLen {
+        val: ValueId,
+    },
+    /// อ่านสมาชิก `slice[index]` พร้อม bounds check (`E0910`)
+    SliceIndex {
+        slice: ValueId,
+        index: ValueId,
+        elem_ty: IrType,
+    },
 }
 
 /// คำสั่งปิดท้าย basic block (ต้องมีพอดี 1 ตัวต่อ block)
@@ -382,6 +458,7 @@ pub(crate) struct RawIrModule {
     pub span: Span,
     pub profile: BuildProfile,
     pub structs: Vec<IrStruct>,
+    pub results: Vec<IrResult>,
     pub externs: Vec<IrExternFn>,
     pub functions: Vec<IrFunction>,
     pub strings: Vec<String>,

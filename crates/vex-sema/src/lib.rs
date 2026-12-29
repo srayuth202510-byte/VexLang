@@ -10,8 +10,8 @@ pub use types::{BuildProfile, CheckOptions, CheckedProgram, FieldInfo, FuncSig, 
 use std::collections::{BTreeMap, BTreeSet};
 use vex_diag::{Diagnostic, Severity, Span, SuggestedEdit};
 use vex_parser::{
-    Ast, BinaryOp, Block, ElseBranch, Expr, ExprKind, ExternBlock, ForStmt, FuncDecl, IfStmt, Stmt,
-    StructDecl, TopDecl, TypeExpr, TypeKind, UnaryOp, Unchecked,
+    Ast, BinaryOp, Block, DeferBody, ElseBranch, Expr, ExprKind, ExternBlock, ForStmt, FuncDecl,
+    IfStmt, Stmt, StructDecl, TopDecl, TypeExpr, TypeKind, UnaryOp, Unchecked,
 };
 
 /// AST ที่ผ่านการตรวจจาก `vex-sema` แล้วเท่านั้น
@@ -116,6 +116,7 @@ struct Checker {
     functions: BTreeMap<String, FuncSig>,
     scopes: Vec<BTreeMap<String, VarBinding>>,
     loop_depth: usize,
+    defer_depth: usize,
     unsafe_depth: usize,
     current_ret: Type,
     diagnostics: Vec<Diagnostic>,
@@ -129,6 +130,7 @@ impl Checker {
             functions: BTreeMap::new(),
             scopes: Vec::new(),
             loop_depth: 0,
+            defer_depth: 0,
             unsafe_depth: 0,
             current_ret: Type::Void,
             diagnostics: Vec::new(),
@@ -152,6 +154,22 @@ impl Checker {
             message_th: message_th.into(),
             suggested_edits: Vec::new(),
         });
+    }
+
+    fn emit_invalid_defer_control_flow(&mut self, span: Span, kw: &str) {
+        let edit = SuggestedEdit {
+            span: span.clone(),
+            replacement: String::new(),
+            description: format!("ย้ายคำสั่ง `{kw}` ออกไปนอกบล็อก `defer {{ ... }}`"),
+        };
+        self.emit_with_edits(
+            "E0213",
+            "invalid_defer_control_flow",
+            span,
+            format!("`{kw}` cannot escape a `defer` block"),
+            format!("ห้ามใช้ `{kw}` ข้ามออกจากบล็อก `defer`"),
+            vec![edit],
+        );
     }
 
     fn emit_unsafe_required(
@@ -427,6 +445,32 @@ impl Checker {
             TypeKind::MutPtr(inner) => self
                 .resolve_type_expr(inner)
                 .map(|t| Type::MutPtr(Box::new(t))),
+            TypeKind::Slice(elem) => self
+                .resolve_type_expr(elem)
+                .map(|t| Type::Slice(Box::new(t))),
+            TypeKind::Result { ok, err } => {
+                let ok_ty = self.resolve_type_expr(ok)?;
+                let err_ty = self.resolve_type_expr(err)?;
+                if err_ty == Type::Void {
+                    self.emit(
+                        "E0202",
+                        "invalid_result_error_type",
+                        err.span.clone(),
+                        "`Result[T, E]` error type `E` cannot be `void`",
+                        "ชนิดข้อผิดพลาด `E` ใน `Result[T, E]` เป็น `void` ไม่ได้",
+                    );
+                }
+                Some(Type::Result {
+                    ok: Box::new(ok_ty),
+                    err: Box::new(err_ty),
+                })
+            }
+            TypeKind::SlotMap(elem) => self
+                .resolve_type_expr(elem)
+                .map(|t| Type::SlotMap(Box::new(t))),
+            TypeKind::Handle(elem) => self
+                .resolve_type_expr(elem)
+                .map(|t| Type::Handle(Box::new(t))),
         }
     }
 
@@ -447,13 +491,11 @@ impl Checker {
             .structs
             .get(name)
             .map(|info| {
-                info.fields
-                    .iter()
-                    .filter_map(|field| match &field.ty {
-                        Type::Struct(target) => Some((target.clone(), field.span.clone())),
-                        _ => None,
-                    })
-                    .collect()
+                let mut out = Vec::new();
+                for field in &info.fields {
+                    Self::collect_value_struct_deps(&field.ty, &field.span, &mut out);
+                }
+                out
             })
             .unwrap_or_default();
 
@@ -477,6 +519,17 @@ impl Checker {
         color.insert(name.to_string(), 2);
     }
 
+    fn collect_value_struct_deps(ty: &Type, span: &Span, out: &mut Vec<(String, Span)>) {
+        match ty {
+            Type::Struct(target) => out.push((target.clone(), span.clone())),
+            Type::Result { ok, err } => {
+                Self::collect_value_struct_deps(ok, span, out);
+                Self::collect_value_struct_deps(err, span, out);
+            }
+            _ => {}
+        }
+    }
+
     /// Pass 2: ตรวจเนื้อหาของทุกฟังก์ชันในไฟล์
     fn pass2_check_bodies(&mut self, decls: &[TopDecl]) {
         for decl in decls {
@@ -493,6 +546,7 @@ impl Checker {
         self.scopes.clear();
         self.push_scope();
         self.loop_depth = 0;
+        self.defer_depth = 0;
         self.unsafe_depth = 0;
         self.current_ret = sig.ret.clone();
 
@@ -694,6 +748,14 @@ impl Checker {
                 false
             }
             Stmt::Return { value, span } => {
+                if self.defer_depth > 0 {
+                    self.emit_invalid_defer_control_flow(span.clone(), "return");
+                    if let Some(expr) = value {
+                        let expected = self.current_ret.clone();
+                        let _ = self.check_expr(expr, Some(&expected));
+                    }
+                    return false;
+                }
                 let expected = self.current_ret.clone();
                 match (value, expected) {
                     (None, Type::Void) => {}
@@ -727,7 +789,9 @@ impl Checker {
                 true
             }
             Stmt::Break { span } => {
-                if self.loop_depth == 0 {
+                if self.defer_depth > 0 && self.loop_depth == 0 {
+                    self.emit_invalid_defer_control_flow(span.clone(), "break");
+                } else if self.loop_depth == 0 {
                     self.emit(
                         "E0207",
                         "break_outside_loop",
@@ -739,7 +803,9 @@ impl Checker {
                 false
             }
             Stmt::Continue { span } => {
-                if self.loop_depth == 0 {
+                if self.defer_depth > 0 && self.loop_depth == 0 {
+                    self.emit_invalid_defer_control_flow(span.clone(), "continue");
+                } else if self.loop_depth == 0 {
                     self.emit(
                         "E0207",
                         "continue_outside_loop",
@@ -755,6 +821,22 @@ impl Checker {
                 let returns = self.check_block(body, true);
                 self.unsafe_depth -= 1;
                 returns
+            }
+            Stmt::Defer { body, .. } => {
+                let prev_loop_depth = self.loop_depth;
+                self.loop_depth = 0;
+                self.defer_depth += 1;
+                match body {
+                    DeferBody::Block(block) => {
+                        let _ = self.check_block(block, true);
+                    }
+                    DeferBody::Expr(expr) => {
+                        let _ = self.check_expr(expr, None);
+                    }
+                }
+                self.defer_depth -= 1;
+                self.loop_depth = prev_loop_depth;
+                false
             }
             Stmt::Expr { expr, .. } => {
                 let _ = self.check_expr(expr, None);
@@ -1072,7 +1154,9 @@ impl Checker {
             ExprKind::Binary { op, lhs, rhs } => {
                 self.check_binary(*op, lhs, rhs, expected, &expr.span)?
             }
-            ExprKind::Call { callee, args } => self.check_call(callee, args, &expr.span)?,
+            ExprKind::Call { callee, args } => {
+                self.check_call(callee, args, expected, &expr.span)?
+            }
             ExprKind::Dbg { expr: inner } => {
                 if self.options.profile == BuildProfile::Release {
                     self.emit(
@@ -1099,6 +1183,86 @@ impl Checker {
                 ty
             }
             ExprKind::Field { base, name } => self.check_field_type(base, name, &expr.span)?,
+            ExprKind::Try { expr: inner } => {
+                if self.defer_depth > 0 {
+                    self.emit_invalid_defer_control_flow(expr.span.clone(), "?");
+                    let _ = self.check_expr(inner, None);
+                    return None;
+                }
+                let inner_ty = self.check_expr(inner, None)?;
+                let Type::Result { ok, err } = inner_ty else {
+                    self.emit(
+                        "E0202",
+                        "invalid_try_operand",
+                        inner.span.clone(),
+                        format!(
+                            "`?` can only be applied to `Result[T, E]`, found `{}`",
+                            inner_ty.display_name()
+                        ),
+                        format!(
+                            "ตัวดำเนินการ `?` ใช้ได้กับ `Result[T, E]` เท่านั้น (พบ `{}`)",
+                            inner_ty.display_name()
+                        ),
+                    );
+                    return None;
+                };
+                match self.current_ret.clone() {
+                    Type::Result { err: ret_err, .. } if *err == *ret_err => *ok,
+                    Type::Result { err: ret_err, .. } => {
+                        self.emit(
+                            "E0202",
+                            "type_mismatch",
+                            expr.span.clone(),
+                            format!(
+                                "`?` error type mismatch: function returns `{}`, found `{}`",
+                                ret_err.display_name(),
+                                err.display_name()
+                            ),
+                            format!(
+                                "ชนิดข้อผิดพลาดของ `?` ไม่ตรงกัน: ฟังก์ชันคืน `{}` แต่พบ `{}`",
+                                ret_err.display_name(),
+                                err.display_name()
+                            ),
+                        );
+                        return None;
+                    }
+                    other => {
+                        self.emit(
+                            "E0202",
+                            "invalid_try_context",
+                            expr.span.clone(),
+                            format!(
+                                "`?` requires enclosing function to return `Result[_, {}]`, found `{}`",
+                                err.display_name(),
+                                other.display_name()
+                            ),
+                            format!(
+                                "การใช้ `?` ต้องอยู่ในฟังก์ชันที่คืน `Result[_, {}]` (พบ `{}`)",
+                                err.display_name(),
+                                other.display_name()
+                            ),
+                        );
+                        return None;
+                    }
+                }
+            }
+            ExprKind::Index { base, index } => {
+                let base_ty = self.check_expr(base, None)?;
+                let _ = self.check_expr(index, Some(&Type::Usize));
+                match base_ty {
+                    Type::Slice(elem) => *elem,
+                    other => {
+                        self.emit(
+                            "E0202",
+                            "invalid_index",
+                            base.span.clone(),
+                            format!("cannot index non-slice type `{}`", other.display_name()),
+                            format!("ไม่สามารถ index ชนิดที่ไม่ใช่ slice (`{}`)", other.display_name()),
+                        );
+                        return None;
+                    }
+                }
+            }
             ExprKind::StructLit { name, fields } => {
                 self.check_struct_lit(name, fields, &expr.span)?
             }
@@ -1346,7 +1510,13 @@ impl Checker {
         }
     }
 
-    fn check_call(&mut self, callee: &Expr, args: &[Expr], span: &Span) -> Option<Type> {
+    fn check_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        expected: Option<&Type>,
+        span: &Span,
+    ) -> Option<Type> {
         let ExprKind::Ident(name) = &callee.kind else {
             self.emit(
                 "E0201",
@@ -1357,6 +1527,45 @@ impl Checker {
             );
             return None;
         };
+
+        // built-in constructor `Ok(...)` / `Err(...)` ของ `Result[T, E]` (ใช้ contextual typing)
+        if matches!(name.as_str(), "Ok" | "Err") {
+            let is_ok = name == "Ok";
+            let Some(Type::Result { ok, err }) = expected else {
+                self.emit(
+                    "E0202",
+                    "missing_result_context",
+                    span.clone(),
+                    format!("`{name}(...)` requires a known `Result[T, E]` type from context"),
+                    format!("`{name}(...)` ต้องมีชนิด `Result[T, E]` ที่ชัดเจนจากบริบท"),
+                );
+                return None;
+            };
+            let target = if is_ok { ok } else { err };
+            if is_ok && **target == Type::Void && args.is_empty() {
+                return expected.cloned();
+            }
+            if args.len() != 1 {
+                self.emit(
+                    "E0202",
+                    "wrong_arity",
+                    span.clone(),
+                    format!(
+                        "`{name}(...)` expects {} argument(s), found {}",
+                        if **target == Type::Void { 0 } else { 1 },
+                        args.len()
+                    ),
+                    format!(
+                        "`{name}(...)` ต้องการ {} อาร์กิวเมนต์ แต่พบ {}",
+                        if **target == Type::Void { 0 } else { 1 },
+                        args.len()
+                    ),
+                );
+                return None;
+            }
+            let _ = self.check_expr(&args[0], Some(target));
+            return expected.cloned();
+        }
 
         // กรณี explicit cast เช่น `u64(x)`
         if let Some(target_ty) = Type::from_primitive_name(name) {
@@ -1466,6 +1675,33 @@ impl Checker {
                         span.clone(),
                         format!("type `str` has no field `{field_name}`"),
                         format!("ชนิด `str` ไม่มีฟิลด์ `{field_name}`"),
+                    );
+                    None
+                }
+            },
+            Type::Slice(elem) => match field_name {
+                "ptr" => Some(Type::ConstPtr(elem)),
+                "len" => Some(Type::Usize),
+                _ => {
+                    self.emit(
+                        "E0201",
+                        "unknown_field",
+                        span.clone(),
+                        format!("slice type has no field `{field_name}`"),
+                        format!("ชนิด slice ไม่มีฟิลด์ `{field_name}`"),
+                    );
+                    None
+                }
+            },
+            Type::Result { .. } => match field_name {
+                "is_ok" | "is_err" => Some(Type::Bool),
+                _ => {
+                    self.emit(
+                        "E0201",
+                        "unknown_field",
+                        span.clone(),
+                        format!("type `Result` has no field `{field_name}`"),
+                        format!("ชนิด `Result` ไม่มีฟิลด์ `{field_name}`"),
                     );
                     None
                 }
@@ -1974,5 +2210,60 @@ func main() {
         assert_eq!(errs_fn.len(), 1);
         assert_eq!(errs_fn[0].code, "E0201");
         assert_eq!(errs_fn[0].kind, "duplicate_function");
+    }
+
+    #[test]
+    fn phase2_result_try_and_defer_rules() {
+        let ok_src = r#"package main
+func leaf() Result[i64, str] {
+    return Ok(42)
+}
+func mid() Result[i64, str] {
+    defer { _ = 1 }
+    v := leaf()?
+    return Ok(v)
+}
+func main() Result[void, str] {
+    r := mid()?
+    _ = r
+    return Ok()
+}
+"#;
+        assert!(check_src(ok_src, CheckOptions::dev()).is_ok());
+
+        let mismatch_err = r#"package main
+func leaf() Result[i64, i32] {
+    return Err(1)
+}
+func outer() Result[i64, str] {
+    _ = leaf()?
+    return Ok(1)
+}
+"#;
+        assert_eq!(
+            error_codes(mismatch_err, CheckOptions::dev()),
+            vec!["E0202"]
+        );
+
+        let bad_defer = r#"package main
+func leaf() Result[i64, str] { return Ok(1) }
+func f() Result[i64, str] {
+    defer { return Ok(0) }
+    defer { _ = leaf()? }
+    for {
+        defer {
+            break
+            continue
+        }
+    }
+    return Ok(1)
+}
+"#;
+        let errs = check_src(bad_defer, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs.len(), 4);
+        for err in &errs {
+            assert_eq!(err.code, "E0213");
+            assert!(!err.suggested_edits.is_empty());
+        }
     }
 }

@@ -1,0 +1,39 @@
+package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+func say(s str) {
+    unsafe {
+        puts(s.ptr)
+    }
+}
+
+func check_loop() {
+    for var i i32 = 0; i < 3; i = i + 1 {
+        defer say("iter")
+        if i == 1 {
+            continue
+        }
+        if i == 2 {
+            break
+        }
+    }
+}
+
+func early() i32 {
+    defer say("early-1")
+    defer {
+        say("early-2")
+    }
+    return 1
+}
+
+pub func main() i32 {
+    defer say("main-1")
+    defer say("main-2")
+    check_loop()
+    _ = early()
+    return 0
+}

@@ -1,0 +1,10 @@
+package main
+
+func leaf() Result[i64, i32] {
+    return Err(7)
+}
+
+pub func outer() Result[i64, str] {
+    v := leaf()?
+    return Ok(v)
+}

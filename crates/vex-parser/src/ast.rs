@@ -84,7 +84,7 @@ pub struct TypeExpr {
     pub span: Span,
 }
 
-/// รูปแบบชนิดข้อมูลที่รองรับใน Phase 1
+/// รูปแบบชนิดข้อมูลที่รองรับใน Phase 1–2 (`docs/spec/02-safety.md` §2.2)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeKind {
     /// ชนิดพื้นฐานหรือชื่อ `struct`
@@ -93,6 +93,17 @@ pub enum TypeKind {
     ConstPtr(Box<TypeExpr>),
     /// ตัวชี้แบบแก้ไขได้ (`*mut T`)
     MutPtr(Box<TypeExpr>),
+    /// slice view (`[]T`) ที่จองจาก `@arena`
+    Slice(Box<TypeExpr>),
+    /// ชนิดผลลัพธ์ built-in (`Result[T, E]`)
+    Result {
+        ok: Box<TypeExpr>,
+        err: Box<TypeExpr>,
+    },
+    /// ชนิด generational map built-in (`SlotMap[T]`)
+    SlotMap(Box<TypeExpr>),
+    /// ชนิด handle คู่กับ `SlotMap[T]` (`Handle[T]`)
+    Handle(Box<TypeExpr>),
 }
 
 /// บล็อกของคำสั่ง `{ stmt* }`
@@ -136,8 +147,17 @@ pub enum Stmt {
     Continue { span: Span },
     /// ขอบเขต `unsafe { ... }` ในรูปคำสั่ง
     Unsafe { body: Block, span: Span },
+    /// คำสั่ง `defer` สำหรับรัน cleanup แบบ LIFO ตอนออกจาก scope (`D-013`)
+    Defer { body: DeferBody, span: Span },
     /// นิพจน์ที่ใช้เป็นคำสั่ง
     Expr { expr: Expr, span: Span },
+}
+
+/// รูปแบบเนื้อหาของคำสั่ง `defer` (`defer { ... }` หรือ `defer expr`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeferBody {
+    Block(Block),
+    Expr(Expr),
 }
 
 /// โครงสร้างคำสั่ง `if`
@@ -218,6 +238,15 @@ pub enum ExprKind {
     Field {
         base: Box<Expr>,
         name: String,
+    },
+    /// การส่งต่อข้อผิดพลาดแบบ postfix (`expr?`)
+    Try {
+        expr: Box<Expr>,
+    },
+    /// การเข้าถึงสมาชิก slice (`s[i]`)
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
     },
     /// Struct literal (`ผู้ใช้ { ชื่อ: "สมชาย", คะแนน: 10 }`)
     StructLit {

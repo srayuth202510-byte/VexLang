@@ -10,8 +10,8 @@ mod verify;
 
 pub use ir::{
     BinOpKind, BlockId, CmpOp, ExternId, FuncId, IrBlock, IrExternFn, IrField, IrFunction, IrInst,
-    IrInstKind, IrLocalSlot, IrParam, IrStruct, IrTerminator, IrType, OverflowMode, SlotId,
-    StringId, StructId, ValueId,
+    IrInstKind, IrLocalSlot, IrParam, IrResult, IrStruct, IrTerminator, IrType, OverflowMode,
+    ResultId, SlotId, StringId, StructId, ValueId,
 };
 
 use std::marker::PhantomData;
@@ -37,6 +37,7 @@ pub struct IrModule<State> {
     span: Span,
     profile: BuildProfile,
     structs: Vec<IrStruct>,
+    results: Vec<IrResult>,
     externs: Vec<IrExternFn>,
     functions: Vec<IrFunction>,
     strings: Vec<String>,
@@ -62,6 +63,11 @@ impl<State> IrModule<State> {
     #[must_use]
     pub fn structs(&self) -> &[IrStruct] {
         &self.structs
+    }
+
+    #[must_use]
+    pub fn results(&self) -> &[IrResult] {
+        &self.results
     }
 
     #[must_use]
@@ -103,6 +109,7 @@ pub fn lower(ast: TypedAst) -> Result<IrModule<Verified>, Vec<Diagnostic>> {
         span: raw.span,
         profile: raw.profile,
         structs: raw.structs,
+        results: raw.results,
         externs: raw.externs,
         functions: raw.functions,
         strings: raw.strings,
@@ -296,5 +303,34 @@ func add(a i64, b i64) i64 {
             })
         });
         assert!(!has_dbg);
+    }
+
+    #[test]
+    fn lowers_phase2_result_try_and_lifo_defer() {
+        let src = r#"package main
+func leaf() Result[i64, str] {
+    return Err("boom")
+}
+func mid() Result[i64, str] {
+    defer { _ = 1 }
+    defer { _ = 2 }
+    v := leaf()?
+    return Ok(v)
+}
+func main() Result[void, str] {
+    _ = mid()?
+    return Ok()
+}
+"#;
+        let ir = lower_src(src, CheckOptions::dev()).unwrap();
+        assert!(!ir.results().is_empty());
+        let has_trace_push = ir.functions().iter().any(|f| {
+            f.blocks.iter().any(|b| {
+                b.insts
+                    .iter()
+                    .any(|i| matches!(i.kind, IrInstKind::ErrTracePush { .. }))
+            })
+        });
+        assert!(has_trace_push);
     }
 }

@@ -2,17 +2,15 @@
 
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::FuncId as ClFuncId;
+use cranelift_module::{FuncId as ClFuncId, Linkage};
 use vex_diag::{Diagnostic, Severity};
-use vex_ir::{IrModule, IrType, Verified};
+use vex_ir::{IrModule, Verified};
 use vex_sema::BuildProfile;
 
-use crate::lower::{backend_err, find_main_func, lower_module};
+use crate::lower::{backend_err, define_entry_wrapper, find_main_func, lower_module};
 use crate::runtime;
 
-fn build_jit_module(
-    ir: &IrModule<Verified>,
-) -> Result<(JITModule, ClFuncId, IrType), Box<Diagnostic>> {
+fn build_jit_module(ir: &IrModule<Verified>) -> Result<(JITModule, ClFuncId), Box<Diagnostic>> {
     let main_fn = find_main_func(ir)?;
     let main_ret = main_fn.ret;
     let main_ir_id = main_fn.id;
@@ -67,6 +65,18 @@ fn build_jit_module(
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     builder.symbol("__vex_panic", runtime::vex_panic_jit as *const u8);
     builder.symbol("__vex_panicked", runtime::vex_panicked as *const u8);
+    builder.symbol(
+        "__vex_err_trace_clear",
+        runtime::vex_err_trace_clear_jit as *const u8,
+    );
+    builder.symbol(
+        "__vex_err_trace_push",
+        runtime::vex_err_trace_push_jit as *const u8,
+    );
+    builder.symbol(
+        "__vex_err_trace_report",
+        runtime::vex_err_trace_report_jit as *const u8,
+    );
     builder.symbol("__vex_str_eq", runtime::vex_str_eq as *const u8);
     builder.symbol("__vex_dbg_i64", runtime::vex_dbg_i64 as *const u8);
     builder.symbol("__vex_dbg_u64", runtime::vex_dbg_u64 as *const u8);
@@ -86,6 +96,15 @@ fn build_jit_module(
         ));
     };
 
+    let entry_cl_id = define_entry_wrapper(
+        &mut module,
+        "__vex_entry",
+        Linkage::Local,
+        main_cl_id,
+        main_ret,
+        ir,
+    )?;
+
     module.finalize_definitions().map_err(|e| Diagnostic {
         code: "E0401",
         kind: "jit_finalize_failed",
@@ -96,43 +115,26 @@ fn build_jit_module(
         suggested_edits: Vec::new(),
     })?;
 
-    Ok((module, main_cl_id, main_ret))
+    Ok((module, entry_cl_id))
 }
 
 /// คอมไพล์ตรวจโมดูลในโหมด JIT โดยไม่เรียก `main`
 pub(crate) fn compile_jit_verify(ir: &IrModule<Verified>) -> Result<(), Box<Diagnostic>> {
-    let (_module, _main_id, _main_ret) = build_jit_module(ir)?;
+    let (_module, _entry_id) = build_jit_module(ir)?;
     Ok(())
 }
 
 /// คอมไพล์และเรียก `main` ด้วย `cranelift-jit` พร้อมคืน exit code หรือ diagnostic ของ panic
 pub(crate) fn run_jit(ir: &IrModule<Verified>) -> Result<i32, Box<Diagnostic>> {
-    let (module, main_cl_id, main_ret) = build_jit_module(ir)?;
-    let code_ptr = module.get_finalized_function(main_cl_id);
+    let (module, entry_cl_id) = build_jit_module(ir)?;
+    let code_ptr = module.get_finalized_function(entry_cl_id);
 
     runtime::clear_panic();
-    let exit_code = match main_ret {
-        IrType::Void => {
-            // SAFETY: `main_cl_id` ถูกตรวจลายเซ็นโดย `find_main_func` แล้วว่าเป็น `() -> void`
-            // และ `module.finalize_definitions()` ผ่านสำเร็จแล้ว รวมถึง `module` ยังมีชีวิตอยู่ตลอดการเรียก
-            let entry: extern "C" fn() = unsafe { std::mem::transmute(code_ptr) };
-            entry();
-            0
-        }
-        IrType::I32 => {
-            // SAFETY: `main_cl_id` ถูกตรวจลายเซ็นโดย `find_main_func` แล้วว่าเป็น `() -> i32`
-            // และ `module.finalize_definitions()` ผ่านสำเร็จแล้ว รวมถึง `module` ยังมีชีวิตอยู่ตลอดการเรียก
-            let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
-            entry()
-        }
-        other => {
-            return Err(backend_err(
-                ir.span(),
-                format!("unsupported `main` return type in JIT: `{other:?}`"),
-                format!("ไม่รองรับชนิดคืนค่าของ `main` ในโหมด JIT: `{other:?}`"),
-            ));
-        }
-    };
+    runtime::clear_err_trace();
+    // SAFETY: `entry_cl_id` สร้างจาก `define_entry_wrapper` ที่มีลายเซ็น `() -> i32`
+    // และ `module.finalize_definitions()` ผ่านสำเร็จแล้ว รวมถึง `module` ยังมีชีวิตตลอดการเรียก
+    let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
+    let exit_code = entry();
 
     if let Some(panic_diag) = runtime::take_panic() {
         return Err(Box::new(panic_diag));

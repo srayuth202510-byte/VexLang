@@ -747,6 +747,7 @@ impl<'a> Lexer<'a> {
             ':' => Some(TokenKind::Colon),
             ';' => Some(TokenKind::Semi),
             '@' => Some(TokenKind::At),
+            '?' => Some(TokenKind::Question),
             _ => None,
         };
 
@@ -855,13 +856,40 @@ mod tests {
             "case",
             "default",
             "range",
-            "inout",
-            "move",
-            "defer",
         ] {
             let err = tokenize("res.vex", reserved).unwrap_err();
             assert_eq!(err.code, "E0106", "expected E0106 for `{reserved}`");
         }
+
+        // คำสงวนที่เลื่อนสถานะเป็น active ใน Phase 2 (`docs/spec/02-safety.md` §2.1)
+        assert_eq!(
+            kinds("inout move defer"),
+            vec![
+                TokenKind::KwInout,
+                TokenKind::KwMove,
+                TokenKind::KwDefer,
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn question_mark_tokenizes_and_triggers_asi() {
+        assert_eq!(
+            kinds("x := f()?\ny"),
+            vec![
+                TokenKind::Ident("x".to_string()),
+                TokenKind::ColonEq,
+                TokenKind::Ident("f".to_string()),
+                TokenKind::LParen,
+                TokenKind::RParen,
+                TokenKind::Question,
+                TokenKind::Semi,
+                TokenKind::Ident("y".to_string()),
+                TokenKind::Semi,
+                TokenKind::Eof,
+            ]
+        );
     }
 
     #[test]

@@ -260,4 +260,29 @@ func main() i32 {
             "Hello native Vex!\n"
         );
     }
+
+    #[test]
+    fn result_try_and_lifo_defer_run_in_jit() {
+        let src = r#"package main
+
+func leaf(ok bool) Result[i32, str] {
+    if ok {
+        return Ok(42)
+    }
+    return Err("failed")
+}
+
+func mid(ok bool) Result[i32, str] {
+    v := leaf(ok)?
+    return Ok(v)
+}
+
+func main() Result[i32, str] {
+    ans := mid(true)?
+    return Ok(ans)
+}
+"#;
+        let ir = compile_src("res.vex", src, CheckOptions::dev()).unwrap();
+        assert_eq!(run_jit(&ir).unwrap(), 42);
+    }
 }

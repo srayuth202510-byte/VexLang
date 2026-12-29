@@ -582,6 +582,133 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, *val_ty, span, "DbgPrint.result");
             }
+            IrInstKind::ResultOk { result_id, val } => {
+                if let Some(res) = self.raw.results.get(result_id.0 as usize).cloned() {
+                    match (res.ok, val) {
+                        (IrType::Void, None) => {}
+                        (expected, Some(vid)) => {
+                            if let Some(vt) = self.check_value_use(ctx, *vid, b_idx, use_pos, span)
+                            {
+                                self.verify_type_eq(vt, expected, span, "ResultOk.val");
+                            }
+                        }
+                        _ => {
+                            self.emit(
+                                "E0301",
+                                "ir_result_arity",
+                                span,
+                                "ResultOk payload presence mismatch",
+                                "จำนวน payload ของ ResultOk ไม่ตรงกับชนิด",
+                            );
+                        }
+                    }
+                    self.verify_type_eq(
+                        inst.result_ty,
+                        IrType::Result(*result_id),
+                        span,
+                        "ResultOk",
+                    );
+                } else {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_result_id",
+                        span,
+                        format!("result id {} out of bounds", result_id.0),
+                        format!("result id {} เกินขอบเขต", result_id.0),
+                    );
+                }
+            }
+            IrInstKind::ResultErr { result_id, val } => {
+                if let Some(res) = self.raw.results.get(result_id.0 as usize).cloned() {
+                    match (res.err, val) {
+                        (IrType::Void, None) => {}
+                        (expected, Some(vid)) => {
+                            if let Some(vt) = self.check_value_use(ctx, *vid, b_idx, use_pos, span)
+                            {
+                                self.verify_type_eq(vt, expected, span, "ResultErr.val");
+                            }
+                        }
+                        _ => {
+                            self.emit(
+                                "E0301",
+                                "ir_result_arity",
+                                span,
+                                "ResultErr payload presence mismatch",
+                                "จำนวน payload ของ ResultErr ไม่ตรงกับชนิด",
+                            );
+                        }
+                    }
+                    self.verify_type_eq(
+                        inst.result_ty,
+                        IrType::Result(*result_id),
+                        span,
+                        "ResultErr",
+                    );
+                } else {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_result_id",
+                        span,
+                        format!("result id {} out of bounds", result_id.0),
+                        format!("result id {} เกินขอบเขต", result_id.0),
+                    );
+                }
+            }
+            IrInstKind::ResultTag { val, result_id } => {
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Result(*result_id), span, "ResultTag.val");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::U8, span, "ResultTag.result");
+            }
+            IrInstKind::ResultUnwrapOk { val, result_id } => {
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Result(*result_id), span, "ResultUnwrapOk.val");
+                }
+                if let Some(res) = self.raw.results.get(result_id.0 as usize).cloned() {
+                    self.verify_type_eq(inst.result_ty, res.ok, span, "ResultUnwrapOk.result");
+                }
+            }
+            IrInstKind::ResultUnwrapErr { val, result_id } => {
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(
+                        vt,
+                        IrType::Result(*result_id),
+                        span,
+                        "ResultUnwrapErr.val",
+                    );
+                }
+                if let Some(res) = self.raw.results.get(result_id.0 as usize).cloned() {
+                    self.verify_type_eq(inst.result_ty, res.err, span, "ResultUnwrapErr.result");
+                }
+            }
+            IrInstKind::ErrTraceClear | IrInstKind::ErrTracePush { .. } => {
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "ErrTrace");
+            }
+            IrInstKind::SlicePtr { val } => {
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Slice, span, "SlicePtr.val");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Ptr, span, "SlicePtr.result");
+            }
+            IrInstKind::SliceLen { val } => {
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Slice, span, "SliceLen.val");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Usize, span, "SliceLen.result");
+            }
+            IrInstKind::SliceIndex {
+                slice,
+                index,
+                elem_ty,
+            } => {
+                if let Some(st) = self.check_value_use(ctx, *slice, b_idx, use_pos, span) {
+                    self.verify_type_eq(st, IrType::Slice, span, "SliceIndex.slice");
+                }
+                if let Some(it) = self.check_value_use(ctx, *index, b_idx, use_pos, span) {
+                    self.verify_type_eq(it, IrType::Usize, span, "SliceIndex.index");
+                }
+                self.verify_type_eq(inst.result_ty, *elem_ty, span, "SliceIndex.result");
+            }
         }
     }
 
@@ -731,6 +858,7 @@ mod tests {
             span: sp(),
             profile,
             structs: Vec::new(),
+            results: Vec::new(),
             externs: Vec::new(),
             functions: vec![IrFunction {
                 id: FuncId(0),

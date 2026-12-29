@@ -6,8 +6,117 @@ use std::cell::RefCell;
 use std::io::Write;
 use vex_diag::{Diagnostic, Severity, Span};
 
+/// ขนาดคงที่ของ Error Return Trace ring buffer (zero heap allocation, `D-013`)
+const MAX_ERR_TRACE_FRAMES: usize = 16;
+
+#[derive(Clone, Copy)]
+struct ErrTraceFrame {
+    file_ptr: usize,
+    file_len: u64,
+    line: u32,
+    col: u32,
+    /// `0` = จุดกำเนิด `Err(...)`, `1` = จุดส่งต่อ `?`
+    kind: u8,
+}
+
+impl ErrTraceFrame {
+    const fn empty() -> Self {
+        Self {
+            file_ptr: 0,
+            file_len: 0,
+            line: 0,
+            col: 0,
+            kind: 0,
+        }
+    }
+}
+
+struct ErrTraceBuffer {
+    frames: [ErrTraceFrame; MAX_ERR_TRACE_FRAMES],
+    head: usize,
+    len: usize,
+    dropped: u32,
+}
+
+impl ErrTraceBuffer {
+    const fn new() -> Self {
+        Self {
+            frames: [ErrTraceFrame::empty(); MAX_ERR_TRACE_FRAMES],
+            head: 0,
+            len: 0,
+            dropped: 0,
+        }
+    }
+}
+
 thread_local! {
     static LAST_PANIC: RefCell<Option<Diagnostic>> = const { RefCell::new(None) };
+    static ERR_TRACE: RefCell<ErrTraceBuffer> = const { RefCell::new(ErrTraceBuffer::new()) };
+}
+
+/// ล้าง Error Return Trace ring buffer ก่อนรันรอบใหม่
+pub(crate) fn clear_err_trace() {
+    ERR_TRACE.with(|slot| {
+        let mut buf = slot.borrow_mut();
+        buf.head = 0;
+        buf.len = 0;
+        buf.dropped = 0;
+    });
+}
+
+/// callback สำหรับโค้ด JIT เมื่อเริ่มสร้าง `Err(...)`
+pub(crate) extern "C" fn vex_err_trace_clear_jit() {
+    clear_err_trace();
+}
+
+/// บันทึกตำแหน่ง `(file, line, col)` ลง fixed ring buffer (ห้ามเก็บ payload ตาม `INH-002`)
+pub(crate) extern "C" fn vex_err_trace_push_jit(
+    file_ptr: *const u8,
+    file_len: u64,
+    line: u32,
+    col: u32,
+    kind: u8,
+) {
+    ERR_TRACE.with(|slot| {
+        let mut buf = slot.borrow_mut();
+        let frame = ErrTraceFrame {
+            file_ptr: file_ptr as usize,
+            file_len,
+            line,
+            col,
+            kind,
+        };
+        if buf.len < MAX_ERR_TRACE_FRAMES {
+            let idx = (buf.head + buf.len) % MAX_ERR_TRACE_FRAMES;
+            buf.frames[idx] = frame;
+            buf.len += 1;
+        } else {
+            let head = buf.head;
+            buf.frames[head] = frame;
+            buf.head = (head + 1) % MAX_ERR_TRACE_FRAMES;
+            buf.dropped = buf.dropped.saturating_add(1);
+        }
+    });
+}
+
+/// พิมพ์ Error Return Trace จาก ring buffer ออก `stderr` (ไม่เก็บ/ไม่พิมพ์ payload ของ `Err`)
+pub(crate) extern "C" fn vex_err_trace_report_jit() {
+    ERR_TRACE.with(|slot| {
+        let buf = slot.borrow();
+        let mut stderr = std::io::stderr();
+        let _ = writeln!(stderr, "error[E0910]: unhandled `Err` returned from `main`");
+        if buf.dropped > 0 {
+            let _ = writeln!(stderr, "  ... ({} older frames dropped)", buf.dropped);
+        }
+        for i in 0..buf.len {
+            let frame = buf.frames[(buf.head + i) % MAX_ERR_TRACE_FRAMES];
+            // SAFETY: file_ptr/file_len มาจาก static rodata ที่ Cranelift emit ไว้ใน JITModule ที่ยังมีชีวิต
+            let file = unsafe { slice_str(frame.file_ptr as *const u8, frame.file_len) };
+            let label = if frame.kind == 0 { "Err" } else { "?" };
+            let _ = writeln!(stderr, "  at {file}:{}:{} ({label})", frame.line, frame.col);
+        }
+        let _ = stderr.flush();
+    });
 }
 
 /// ล้างสถานะ panic ก่อนเริ่มเรียก `main` ในรอบใหม่

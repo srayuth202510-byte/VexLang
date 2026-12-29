@@ -3,20 +3,18 @@
 //! โมดูลนี้ปราศจาก `unsafe` โดยสิ้นเชิง (`#[forbid(unsafe_code)]`)
 
 use cranelift_codegen::Context;
-use cranelift_codegen::ir::{AbiParam, InstBuilder};
 use cranelift_codegen::settings::{self, Configurable};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{FuncId as ClFuncId, Linkage, Module};
+use cranelift_module::{FuncId as ClFuncId, Linkage};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use vex_diag::{Diagnostic, Lang, Severity};
-use vex_ir::{IrModule, IrType, Verified};
+use vex_ir::{IrModule, Verified};
 use vex_sema::BuildProfile;
 
 use crate::dwarf::{self, FuncLineInfo};
-use crate::lower::{backend_err, find_main_func, lower_module};
+use crate::lower::{backend_err, define_entry_wrapper, find_main_func, lower_module};
 
 /// C99 runtime shim สำหรับ native executable (`__vex_panic`, `__vex_dbg_*`, `__vex_str_eq`)
 const C_RUNTIME_SHIM: &str = r#"#include <stdint.h>
@@ -60,6 +58,62 @@ void __vex_panic(
 
 uint8_t __vex_panicked(void) {
     return 0;
+}
+
+#define VEX_MAX_ERR_TRACE 16
+
+typedef struct {
+    const uint8_t *file_ptr;
+    uint64_t file_len;
+    uint32_t line;
+    uint32_t col;
+    uint8_t kind;
+} vex_err_trace_frame_t;
+
+static vex_err_trace_frame_t g_err_trace[VEX_MAX_ERR_TRACE];
+static uint32_t g_err_head = 0;
+static uint32_t g_err_len = 0;
+static uint32_t g_err_dropped = 0;
+
+void __vex_err_trace_clear(void) {
+    g_err_head = 0;
+    g_err_len = 0;
+    g_err_dropped = 0;
+}
+
+void __vex_err_trace_push(
+    const uint8_t *file_ptr, uint64_t file_len,
+    uint32_t line, uint32_t col, uint8_t kind
+) {
+    vex_err_trace_frame_t f;
+    f.file_ptr = file_ptr;
+    f.file_len = file_len;
+    f.line = line;
+    f.col = col;
+    f.kind = kind;
+    if (g_err_len < VEX_MAX_ERR_TRACE) {
+        g_err_trace[(g_err_head + g_err_len) % VEX_MAX_ERR_TRACE] = f;
+        g_err_len += 1;
+    } else {
+        g_err_trace[g_err_head] = f;
+        g_err_head = (g_err_head + 1) % VEX_MAX_ERR_TRACE;
+        g_err_dropped += 1;
+    }
+}
+
+void __vex_err_trace_report(void) {
+    fprintf(stderr, "error[E0910]: unhandled `Err` returned from `main`\n");
+    if (g_err_dropped > 0) {
+        fprintf(stderr, "  ... (%u older frames dropped)\n", (unsigned)g_err_dropped);
+    }
+    for (uint32_t i = 0; i < g_err_len; i++) {
+        vex_err_trace_frame_t f = g_err_trace[(g_err_head + i) % VEX_MAX_ERR_TRACE];
+        const char *label = (f.kind == 0) ? "Err" : "?";
+        fprintf(stderr, "  at %.*s:%u:%u (%s)\n",
+            (int)f.file_len, (const char *)f.file_ptr,
+            (unsigned)f.line, (unsigned)f.col, label);
+    }
+    fflush(stderr);
 }
 
 uint8_t __vex_str_eq(const uint8_t *p1, uint64_t l1, const uint8_t *p2, uint64_t l2) {
@@ -161,58 +215,6 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// สร้าง C-ABI entrypoint `main() -> i32` ที่เรียก `__vex_fn_<main_id>`
-fn define_c_main_wrapper(
-    module: &mut ObjectModule,
-    vex_main_id: ClFuncId,
-    vex_main_ret: IrType,
-    ir: &IrModule<Verified>,
-) -> Result<(), Box<Diagnostic>> {
-    let mut sig = module.make_signature();
-    sig.returns
-        .push(AbiParam::new(cranelift_codegen::ir::types::I32));
-    let wrapper_id = module
-        .declare_function("main", Linkage::Export, &sig)
-        .map_err(|e| {
-            backend_err(
-                ir.span(),
-                format!("failed to declare C `main` wrapper: {e}"),
-                format!("ประกาศ C `main` wrapper ไม่สำเร็จ: {e}"),
-            )
-        })?;
-
-    let mut ctx = module.make_context();
-    ctx.func.signature = sig;
-    let mut fb_ctx = FunctionBuilderContext::new();
-    {
-        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-        let entry = builder.create_block();
-        builder.switch_to_block(entry);
-        builder.seal_block(entry);
-
-        let callee = module.declare_func_in_func(vex_main_id, builder.func);
-        let call = builder.ins().call(callee, &[]);
-        let exit_val = if vex_main_ret == IrType::I32 {
-            let results = builder.inst_results(call);
-            results[0]
-        } else {
-            builder.ins().iconst(cranelift_codegen::ir::types::I32, 0)
-        };
-        builder.ins().return_(&[exit_val]);
-        builder.finalize();
-    }
-
-    module.define_function(wrapper_id, &mut ctx).map_err(|e| {
-        backend_err(
-            ir.span(),
-            format!("failed to define C `main` wrapper: {e}"),
-            format!("สร้าง C `main` wrapper ไม่สำเร็จ: {e}"),
-        )
-    })?;
-    module.clear_context(&mut ctx);
-    Ok(())
-}
-
 /// คอมไพล์ `IrModule<Verified>` เป็นไบต์ของ ELF object (`.o`) พร้อม `.debug_line`
 pub(crate) fn compile_object(ir: &IrModule<Verified>) -> Result<Vec<u8>, Box<Diagnostic>> {
     let main_fn = find_main_func(ir)?;
@@ -301,7 +303,14 @@ pub(crate) fn compile_object(ir: &IrModule<Verified>) -> Result<Vec<u8>, Box<Dia
             "ข้อผิดพลาดภายใน: ไม่พบ id ของฟังก์ชัน `main` หลังแปลง IR",
         ));
     };
-    define_c_main_wrapper(&mut module, main_cl_id, main_ret, ir)?;
+    let _ = define_entry_wrapper(
+        &mut module,
+        "main",
+        Linkage::Export,
+        main_cl_id,
+        main_ret,
+        ir,
+    )?;
 
     let mut product = module.finish();
     let mut sym_lines: Vec<FuncLineInfo> = Vec::with_capacity(raw_lines.len());

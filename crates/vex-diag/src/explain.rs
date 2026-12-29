@@ -53,7 +53,7 @@ impl ErrorExplanation {
 const KNOWN_CODES: &[&str] = &[
     "E0001", "E0002", "E0003", "E0101", "E0102", "E0103", "E0104", "E0105", "E0106", "E0150",
     "E0151", "E0200", "E0201", "E0202", "E0203", "E0205", "E0206", "E0207", "E0210", "E0211",
-    "E0220", "E0300", "E0301", "E0401", "E0402", "E0900", "E0910",
+    "E0212", "E0213", "E0220", "E0300", "E0301", "E0401", "E0402", "E0900", "E0910",
 ];
 
 const EXPLANATIONS: &[ErrorExplanation] = &[
@@ -236,6 +236,24 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         summary_th: "Phase 1 รองรับเฉพาะ `extern \"C\"` เท่านั้นสำหรับการเชื่อมฟังก์ชันภายนอก",
         bad_example: "extern \"stdcall\" { func foo() }",
         good_example: "extern \"C\" { func foo() }",
+    },
+    ErrorExplanation {
+        code: "E0212",
+        title_en: "User-defined generics are not supported in Phase 2",
+        title_th: "ยังไม่รองรับ user-defined generics ใน Phase 2",
+        summary_en: "Phase 2 provides built-in parameterized types (`Result[T, E]`, `SlotMap[T]`, `Handle[T]`, `[]T`) only (`D-013`). User-defined generic types and functions are scheduled for Phase 3.",
+        summary_th: "Phase 2 รองรับเฉพาะชนิดพารามิเตอร์แบบ built-in (`Result[T, E]`, `SlotMap[T]`, `Handle[T]`, `[]T`) เท่านั้น (`D-013`) การประกาศ generic โดยผู้ใช้จะเปิดใน Phase 3",
+        bad_example: "type Box[T] struct { val T }",
+        good_example: "type BoxI64 struct { val i64 }",
+    },
+    ErrorExplanation {
+        code: "E0213",
+        title_en: "Control flow cannot escape a `defer` block",
+        title_th: "ห้ามใช้คำสั่งควบคุมข้ามออกจากบล็อก `defer`",
+        summary_en: "`return`, `?`, `break`, and `continue` are forbidden inside `defer` so LIFO cleanup always finishes predictably (`D-013`).",
+        summary_th: "ห้ามใช้ `return`, `?`, `break` หรือ `continue` ภายใน `defer` เพื่อให้ลำดับการล้างทรัพยากรแบบ LIFO ทำงานครบทุกครั้ง (`D-013`)",
+        bad_example: "defer { return 1 }",
+        good_example: "defer puts(\"cleanup\")",
     },
     ErrorExplanation {
         code: "E0220",

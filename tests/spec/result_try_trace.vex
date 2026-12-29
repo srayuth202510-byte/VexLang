@@ -1,0 +1,34 @@
+package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+func say(s str) {
+    unsafe {
+        puts(s.ptr)
+    }
+}
+
+func leaf(x i64) Result[i64, str] {
+    if x < 0 {
+        return Err("negative")
+    }
+    return Ok(x + 1)
+}
+
+func mid(x i64) Result[i64, str] {
+    defer say("mid-cleanup")
+    v := leaf(x)?
+    return Ok(v * 2)
+}
+
+pub func main() Result[void, str] {
+    defer say("main-cleanup")
+    ans := mid(20)?
+    if ans == 42 {
+        say("result_try_trace ok")
+        return Ok()
+    }
+    return Err("unexpected value")
+}
