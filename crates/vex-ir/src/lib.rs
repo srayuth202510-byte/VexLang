@@ -1,21 +1,45 @@
 #![forbid(unsafe_code)]
 //! Vex Mid-level SSA IR พร้อม type-state `IrModule<Verified>` (`P8`)
 //!
-//! รับเฉพาะ [`TypedAst`] จาก `vex-sema` เท่านั้น ไม่สามารถส่ง `Ast<Unchecked>` ข้ามมาได้
+//! รับเฉพาะ [`TypedAst`] จาก `vex-sema` และต้องผ่าน verifier (`verify::verify_raw_module`)
+//! ครบทุก invariant ก่อนคืน `IrModule<Verified>` ที่ฟิลด์ภายในทั้งหมดเป็น private
+
+mod ir;
+mod lower;
+mod verify;
+
+pub use ir::{
+    BinOpKind, BlockId, CmpOp, ExternId, FuncId, IrBlock, IrExternFn, IrField, IrFunction, IrInst,
+    IrInstKind, IrLocalSlot, IrParam, IrStruct, IrTerminator, IrType, OverflowMode, SlotId,
+    StringId, StructId, ValueId,
+};
 
 use std::marker::PhantomData;
-use vex_diag::{Diagnostic, Severity, Span};
-use vex_sema::TypedAst;
+use vex_diag::{Diagnostic, Span};
+use vex_sema::{BuildProfile, TypedAst};
 
-/// สถานะของ IR ที่ผ่านการตรวจสอบโครงสร้างก่อนส่งให้ Backend
+/// สถานะของ IR ที่ผ่านการตรวจสอบโครงสร้าง CFG, SSA dominance และ type ครบแล้ว
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Verified;
 
 /// โมดูล IR ที่ฟิลด์ภายในเป็น private เพื่อกันการแก้ไขหลังผ่านการตรวจ (`P8`)
+///
+/// ```compile_fail
+/// use vex_ir::{IrModule, Verified};
+///
+/// fn forge(m: &mut IrModule<Verified>) {
+///     m.package = "forged".to_string();
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrModule<State> {
     package: String,
     span: Span,
+    profile: BuildProfile,
+    structs: Vec<IrStruct>,
+    externs: Vec<IrExternFn>,
+    functions: Vec<IrFunction>,
+    strings: Vec<String>,
     _state: PhantomData<State>,
 }
 
@@ -29,9 +53,34 @@ impl<State> IrModule<State> {
     pub fn span(&self) -> &Span {
         &self.span
     }
+
+    #[must_use]
+    pub const fn profile(&self) -> BuildProfile {
+        self.profile
+    }
+
+    #[must_use]
+    pub fn structs(&self) -> &[IrStruct] {
+        &self.structs
+    }
+
+    #[must_use]
+    pub fn externs(&self) -> &[IrExternFn] {
+        &self.externs
+    }
+
+    #[must_use]
+    pub fn functions(&self) -> &[IrFunction] {
+        &self.functions
+    }
+
+    #[must_use]
+    pub fn strings(&self) -> &[String] {
+        &self.strings
+    }
 }
 
-/// แปลง [`TypedAst`] เป็น `IrModule<Verified>` (fail-closed เมื่อข้อมูลไม่สมบูรณ์)
+/// แปลง [`TypedAst`] เป็น `IrModule<Verified>` พร้อมรัน verifier (fail-closed ตาม P1/P8)
 ///
 /// ไม่สามารถข้าม `vex-sema` ด้วยการส่ง `Ast<Unchecked>` เข้าฟังก์ชันนี้ได้:
 ///
@@ -43,21 +92,20 @@ impl<State> IrModule<State> {
 /// let _ = vex_ir::lower(unchecked);
 /// ```
 pub fn lower(ast: TypedAst) -> Result<IrModule<Verified>, Vec<Diagnostic>> {
-    if ast.package().trim().is_empty() {
-        return Err(vec![Diagnostic {
-            code: "E0300",
-            kind: "ir_empty_package",
-            severity: Severity::Error,
-            span: Some(ast.span().clone()),
-            message_en: "cannot lower IR module with an empty package name".to_string(),
-            message_th: "ไม่สามารถแปลงเป็น IR ได้เนื่องจากชื่อ package ว่าง".to_string(),
-            suggested_edits: Vec::new(),
-        }]);
+    let raw = lower::lower_typed_ast(ast)?;
+    let errors = verify::verify_raw_module(&raw);
+    if !errors.is_empty() {
+        return Err(errors);
     }
 
     Ok(IrModule {
-        package: ast.package().to_string(),
-        span: ast.span().clone(),
+        package: raw.package,
+        span: raw.span,
+        profile: raw.profile,
+        structs: raw.structs,
+        externs: raw.externs,
+        functions: raw.functions,
+        strings: raw.strings,
         _state: PhantomData,
     })
 }
@@ -65,8 +113,16 @@ pub fn lower(ast: TypedAst) -> Result<IrModule<Verified>, Vec<Diagnostic>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vex_parser::Ast;
-    use vex_sema::check;
+    use vex_lexer::tokenize;
+    use vex_parser::{Ast, parse};
+    use vex_sema::{CheckOptions, check, check_with_options};
+
+    fn lower_src(src: &str, opts: CheckOptions) -> Result<IrModule<Verified>, Vec<Diagnostic>> {
+        let tokens = tokenize("test.vex", src).unwrap();
+        let ast = parse("test.vex", &tokens).unwrap();
+        let typed = check_with_options(ast, opts)?;
+        lower(typed)
+    }
 
     #[test]
     fn lowers_checked_typed_ast_to_verified_ir() {
@@ -75,5 +131,168 @@ mod tests {
         let ir = lower(typed).unwrap();
         assert_eq!(ir.package(), "billing");
         assert_eq!(ir.span(), &span);
+    }
+
+    #[test]
+    fn lowers_full_phase1_thai_program_and_verifies_layout_and_ops() {
+        let src = r#"package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+pub type ผู้ใช้ struct {
+    pub ชื่อ str
+    คะแนน u64
+}
+
+pub func เพิ่มคะแนน(u ผู้ใช้, delta u32) u64 {
+    รวม := dbg(u.คะแนน +% u64(delta))
+    if รวม > 100 {
+        return 100
+    } else {
+        return รวม
+    }
+}
+
+pub func main() {
+    var u = ผู้ใช้ { ชื่อ: "สมชาย", คะแนน: 10 }
+    var i u32 = 0
+    for i < 3 {
+        i = i + 1
+    }
+    unsafe {
+        puts("สวัสดี")
+    }
+    _ = เพิ่มคะแนน(u, i)
+}
+"#;
+        let ir = lower_src(src, CheckOptions::dev()).unwrap();
+        assert_eq!(ir.structs().len(), 1);
+        let user_st = &ir.structs()[0];
+        assert_eq!(user_st.name, "ผู้ใช้");
+        // str = 16 bytes (align 8) + u64 = 8 bytes (align 8) => size 24, align 8
+        assert_eq!(user_st.size, 24);
+        assert_eq!(user_st.align, 8);
+        assert_eq!(user_st.fields[0].offset, 0);
+        assert_eq!(user_st.fields[1].offset, 16);
+
+        let has_wrap_add = ir.functions().iter().any(|f| {
+            f.blocks.iter().any(|b| {
+                b.insts.iter().any(|i| {
+                    matches!(
+                        i.kind,
+                        IrInstKind::BinOp {
+                            op: BinOpKind::Add,
+                            overflow: OverflowMode::Wrap,
+                            ..
+                        }
+                    )
+                })
+            })
+        });
+        let has_checked_add = ir.functions().iter().any(|f| {
+            f.blocks.iter().any(|b| {
+                b.insts.iter().any(|i| {
+                    matches!(
+                        i.kind,
+                        IrInstKind::BinOp {
+                            op: BinOpKind::Add,
+                            overflow: OverflowMode::Checked,
+                            ..
+                        }
+                    )
+                })
+            })
+        });
+        let has_dbg = ir.functions().iter().any(|f| {
+            f.blocks.iter().any(|b| {
+                b.insts
+                    .iter()
+                    .any(|i| matches!(i.kind, IrInstKind::DbgPrint { .. }))
+            })
+        });
+        let has_extern_call = ir.functions().iter().any(|f| {
+            f.blocks.iter().any(|b| {
+                b.insts
+                    .iter()
+                    .any(|i| matches!(i.kind, IrInstKind::CallExtern { .. }))
+            })
+        });
+        assert!(has_wrap_add);
+        assert!(has_checked_add);
+        assert!(has_dbg);
+        assert!(has_extern_call);
+    }
+
+    #[test]
+    fn lowers_short_circuit_logic_into_multiple_blocks() {
+        let src = r#"package main
+func both(a bool, b bool) bool {
+    return a && b || !a
+}
+"#;
+        let ir = lower_src(src, CheckOptions::dev()).unwrap();
+        assert!(ir.functions()[0].blocks.len() >= 5);
+    }
+
+    #[test]
+    fn lowers_classic_for_with_continue_and_break_and_separate_scope() {
+        let src = r#"package main
+func sum(n u64) u64 {
+    var total u64 = 0
+    for var i u64 = 0; i < n; i = i + 1 {
+        if i == 2 {
+            continue
+        }
+        if i == 5 {
+            break
+        }
+        i := 10
+        total = total + u64(i)
+    }
+    return total
+}
+"#;
+        let ir = lower_src(src, CheckOptions::dev()).unwrap();
+        assert_eq!(ir.functions()[0].name, "sum");
+    }
+
+    #[test]
+    fn lowers_pointers_symmetric_cmp_and_unsafe_expr() {
+        let src = r#"package main
+type P struct { x i32 }
+func f(mp *mut P, n u64) bool {
+    unsafe {
+        (*mp).x = 7
+    }
+    var y u64 = unsafe { 1 }
+    if 1 < n {
+        return y == 1
+    }
+    return false
+}
+"#;
+        let ir = lower_src(src, CheckOptions::dev()).unwrap();
+        assert_eq!(ir.functions()[0].name, "f");
+    }
+
+    #[test]
+    fn release_profile_ir_contains_no_dbg_print() {
+        let src = r#"package main
+func add(a i64, b i64) i64 {
+    return a + b
+}
+"#;
+        let ir = lower_src(src, CheckOptions::release()).unwrap();
+        assert_eq!(ir.profile(), BuildProfile::Release);
+        let has_dbg = ir.functions().iter().any(|f| {
+            f.blocks.iter().any(|b| {
+                b.insts
+                    .iter()
+                    .any(|i| matches!(i.kind, IrInstKind::DbgPrint { .. }))
+            })
+        });
+        assert!(!has_dbg);
     }
 }

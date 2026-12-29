@@ -1,0 +1,1308 @@
+//! ตัวแปลง `TypedAst` จาก `vex-sema` ไปเป็น `RawIrModule` (SSA IR + CFG)
+//!
+//! ใช้ local stack slot สำหรับพารามิเตอร์และตัวแปรท้องถิ่น (`:=` / `var`) เพื่อให้
+//! การแก้ไขค่าข้าม `if`/`for`, `&x` และ `(*mp).field = val` ทำงานตรงไปตรงมาโดยไม่เสี่ยงบั๊ก phi
+
+use std::collections::BTreeMap;
+use vex_diag::{Diagnostic, Severity, Span};
+use vex_parser::{
+    BinaryOp, Block, ElseBranch, Expr, ExprKind, ForStmt, FuncDecl, IfStmt, Stmt, TopDecl, UnaryOp,
+};
+use vex_sema::{FuncSig, Type, TypedAst};
+
+use crate::ir::{
+    BinOpKind, BlockId, CmpOp, ExternId, FuncId, IrBlock, IrExternFn, IrField, IrFunction, IrInst,
+    IrInstKind, IrLocalSlot, IrParam, IrStruct, IrTerminator, IrType, OverflowMode, RawIrModule,
+    SlotId, StringId, StructId, ValueId, align_up,
+};
+
+/// แปลง `TypedAst` เป็น `RawIrModule` (คืน `Err` แบบ fail-closed หากพบสภาพไม่คาดคิด)
+pub(crate) fn lower_typed_ast(ast: TypedAst) -> Result<RawIrModule, Vec<Diagnostic>> {
+    let mut ctx = ModuleLowerer {
+        ast_structs: ast.structs().clone(),
+        ast_funcs: ast.functions().clone(),
+        struct_ids: BTreeMap::new(),
+        func_ids: BTreeMap::new(),
+        extern_ids: BTreeMap::new(),
+        structs: Vec::new(),
+        externs: Vec::new(),
+        functions: Vec::new(),
+        strings: Vec::new(),
+        string_map: BTreeMap::new(),
+        diagnostics: Vec::new(),
+    };
+
+    ctx.lower_decls(ast.ast().decls());
+
+    if !ctx.diagnostics.is_empty() {
+        return Err(ctx.diagnostics);
+    }
+
+    Ok(RawIrModule {
+        package: ast.package().to_string(),
+        span: ast.span().clone(),
+        profile: ast.profile(),
+        structs: ctx.structs,
+        externs: ctx.externs,
+        functions: ctx.functions,
+        strings: ctx.strings,
+    })
+}
+
+struct ModuleLowerer {
+    ast_structs: BTreeMap<String, vex_sema::StructInfo>,
+    ast_funcs: BTreeMap<String, FuncSig>,
+    struct_ids: BTreeMap<String, StructId>,
+    func_ids: BTreeMap<String, FuncId>,
+    extern_ids: BTreeMap<String, ExternId>,
+    structs: Vec<IrStruct>,
+    externs: Vec<IrExternFn>,
+    functions: Vec<IrFunction>,
+    strings: Vec<String>,
+    string_map: BTreeMap<String, StringId>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl ModuleLowerer {
+    fn emit(&mut self, span: &Span, en: impl Into<String>, th: impl Into<String>) {
+        self.diagnostics.push(Diagnostic {
+            code: "E0301",
+            kind: "ir_lowering_error",
+            severity: Severity::Error,
+            span: Some(span.clone()),
+            message_en: en.into(),
+            message_th: th.into(),
+            suggested_edits: Vec::new(),
+        });
+    }
+
+    fn intern_string(&mut self, s: &str) -> StringId {
+        if let Some(&id) = self.string_map.get(s) {
+            return id;
+        }
+        let id = StringId(self.strings.len() as u32);
+        self.strings.push(s.to_string());
+        self.string_map.insert(s.to_string(), id);
+        id
+    }
+
+    fn sema_to_ir(&mut self, ty: &Type, span: &Span) -> Option<IrType> {
+        match IrType::from_sema(ty, &self.struct_ids) {
+            Some(t) => Some(t),
+            None => {
+                self.emit(
+                    span,
+                    format!("cannot lower unknown type `{}`", ty.display_name()),
+                    format!("ไม่สามารถแปลงชนิด `{}` เป็น IR ได้", ty.display_name()),
+                );
+                None
+            }
+        }
+    }
+
+    fn lower_decls(&mut self, decls: &[TopDecl]) {
+        // 1) กำหนด StructId ให้ครบก่อนเพื่อให้ layout อ้างข้ามกันได้
+        let struct_names: Vec<String> = self.ast_structs.keys().cloned().collect();
+        for name in &struct_names {
+            let id = StructId(self.structs.len() as u32);
+            self.struct_ids.insert(name.clone(), id);
+            if let Some(info) = self.ast_structs.get(name) {
+                self.structs.push(IrStruct {
+                    id,
+                    name: info.name.clone(),
+                    fields: Vec::new(),
+                    size: 0,
+                    align: 1,
+                    span: info.span.clone(),
+                });
+            }
+        }
+
+        // คำนวณ field offset, size และ align แบบ C (วนแก้จนครบในกรณีประกาศสลับลำดับ)
+        let mut computed = vec![false; self.structs.len()];
+        for _ in 0..=self.structs.len() {
+            let mut progress = false;
+            for (idx, name) in struct_names.iter().enumerate() {
+                if computed[idx] {
+                    continue;
+                }
+                let Some(info) = self.ast_structs.get(name).cloned() else {
+                    continue;
+                };
+                let deps_ready = info.fields.iter().all(|f| match &f.ty {
+                    Type::Struct(dep) => self
+                        .struct_ids
+                        .get(dep)
+                        .is_some_and(|did| computed[did.0 as usize]),
+                    _ => true,
+                });
+                if !deps_ready {
+                    continue;
+                }
+                let mut offset: u32 = 0;
+                let mut max_align: u32 = 1;
+                let mut ir_fields = Vec::with_capacity(info.fields.len());
+                for f in &info.fields {
+                    let Some(ir_ty) = self.sema_to_ir(&f.ty, &f.span) else {
+                        continue;
+                    };
+                    let (fsize, falign) = ir_ty.size_and_align(&self.structs);
+                    offset = align_up(offset, falign);
+                    ir_fields.push(IrField {
+                        name: f.name.clone(),
+                        ty: ir_ty,
+                        offset,
+                    });
+                    offset = offset.saturating_add(fsize);
+                    max_align = max_align.max(falign);
+                }
+                let total_size = align_up(offset, max_align);
+                self.structs[idx].fields = ir_fields;
+                self.structs[idx].size = total_size;
+                self.structs[idx].align = max_align;
+                computed[idx] = true;
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+
+        // 2) ลงทะเบียน extern "C" และฟังก์ชันภาษา Vex ทั้งหมดก่อน lower body
+        let func_sigs: Vec<FuncSig> = self.ast_funcs.values().cloned().collect();
+        for sig in func_sigs {
+            let mut ir_params = Vec::with_capacity(sig.params.len());
+            for p in &sig.params {
+                if let Some(t) = self.sema_to_ir(p, &sig.span) {
+                    ir_params.push(t);
+                }
+            }
+            let ret = self.sema_to_ir(&sig.ret, &sig.span).unwrap_or(IrType::Void);
+            if sig.is_extern {
+                let id = ExternId(self.externs.len() as u32);
+                self.extern_ids.insert(sig.name.clone(), id);
+                self.externs.push(IrExternFn {
+                    id,
+                    name: sig.name,
+                    params: ir_params,
+                    ret,
+                    is_variadic: sig.is_variadic,
+                    span: sig.span,
+                });
+            } else {
+                let id = FuncId(self.functions.len() as u32);
+                self.func_ids.insert(sig.name.clone(), id);
+                self.functions.push(IrFunction {
+                    id,
+                    name: sig.name,
+                    params: Vec::new(),
+                    ret,
+                    slots: Vec::new(),
+                    blocks: Vec::new(),
+                    span: sig.span,
+                });
+            }
+        }
+
+        // 3) Lower เนื้อหาของทุกฟังก์ชัน
+        for decl in decls {
+            if let TopDecl::Func(func) = decl {
+                self.lower_func_body(func);
+            }
+        }
+    }
+
+    fn lower_func_body(&mut self, func: &FuncDecl) {
+        let Some(&func_id) = self.func_ids.get(&func.name) else {
+            return;
+        };
+        let Some(sig) = self.ast_funcs.get(&func.name).cloned() else {
+            return;
+        };
+        let ret_ir = self
+            .sema_to_ir(&sig.ret, &func.span)
+            .unwrap_or(IrType::Void);
+
+        let mut fl = FnLowerer {
+            module: self,
+            next_val: 0,
+            slots: Vec::new(),
+            blocks: Vec::new(),
+            cur_bb: BlockId(0),
+            scopes: Vec::new(),
+            loop_stack: Vec::new(),
+            ret_sema: sig.ret.clone(),
+            ret_ir,
+        };
+
+        let entry = fl.new_block();
+        fl.cur_bb = entry;
+        fl.push_scope();
+
+        let mut ir_params = Vec::with_capacity(func.params.len());
+        for (p_ast, p_sema) in func.params.iter().zip(sig.params.iter()) {
+            let Some(p_ir) = fl.module.sema_to_ir(p_sema, &p_ast.span) else {
+                continue;
+            };
+            let val = fl.fresh_val();
+            ir_params.push(IrParam {
+                name: p_ast.name.clone(),
+                ty: p_ir,
+                val,
+                span: p_ast.span.clone(),
+            });
+            let slot = fl.new_slot(&p_ast.name, p_ir, &p_ast.span);
+            let slot_addr = fl.emit_val(
+                IrType::Ptr,
+                IrInstKind::SlotAddr { slot },
+                p_ast.span.clone(),
+            );
+            fl.emit_void(
+                IrInstKind::Store {
+                    ptr: slot_addr,
+                    val,
+                    ty: p_ir,
+                },
+                p_ast.span.clone(),
+            );
+            fl.bind_var(p_ast.name.clone(), slot, p_sema.clone(), p_ir);
+        }
+
+        fl.lower_block(&func.body, false);
+
+        if !fl.is_terminated() {
+            if fl.ret_ir == IrType::Void {
+                fl.terminate(IrTerminator::Ret {
+                    value: None,
+                    span: func.body.span.clone(),
+                });
+            } else {
+                let code = fl.module.intern_string("E0910");
+                let msg = fl
+                    .module
+                    .intern_string("reached end of non-void function without return");
+                fl.terminate(IrTerminator::Panic {
+                    code,
+                    msg,
+                    span: func.body.span.clone(),
+                });
+            }
+        }
+
+        fl.pop_scope();
+        let target_fn = &mut fl.module.functions[func_id.0 as usize];
+        target_fn.params = ir_params;
+        target_fn.slots = fl.slots;
+        target_fn.blocks = fl.blocks;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LocalVar {
+    slot: SlotId,
+    sema_ty: Type,
+    ir_ty: IrType,
+}
+
+struct FnLowerer<'m> {
+    module: &'m mut ModuleLowerer,
+    next_val: u32,
+    slots: Vec<IrLocalSlot>,
+    blocks: Vec<IrBlock>,
+    cur_bb: BlockId,
+    scopes: Vec<BTreeMap<String, LocalVar>>,
+    /// `(continue_bb, break_bb)` ของลูปที่ซ้อนอยู่
+    loop_stack: Vec<(BlockId, BlockId)>,
+    ret_sema: Type,
+    ret_ir: IrType,
+}
+
+impl<'m> FnLowerer<'m> {
+    fn fresh_val(&mut self) -> ValueId {
+        let id = ValueId(self.next_val);
+        self.next_val += 1;
+        id
+    }
+
+    fn new_slot(&mut self, name: &str, ty: IrType, span: &Span) -> SlotId {
+        let id = SlotId(self.slots.len() as u32);
+        self.slots.push(IrLocalSlot {
+            id,
+            name: name.to_string(),
+            ty,
+            span: span.clone(),
+        });
+        id
+    }
+
+    fn new_block(&mut self) -> BlockId {
+        let id = BlockId(self.blocks.len() as u32);
+        self.blocks.push(IrBlock {
+            id,
+            insts: Vec::new(),
+            terminator: None,
+        });
+        id
+    }
+
+    fn is_terminated(&self) -> bool {
+        self.blocks
+            .get(self.cur_bb.0 as usize)
+            .is_some_and(|b| b.terminator.is_some())
+    }
+
+    fn emit_val(&mut self, ty: IrType, kind: IrInstKind, span: Span) -> ValueId {
+        let id = self.fresh_val();
+        if let Some(block) = self.blocks.get_mut(self.cur_bb.0 as usize)
+            && block.terminator.is_none()
+        {
+            block.insts.push(IrInst {
+                result: Some(id),
+                result_ty: ty,
+                kind,
+                span,
+            });
+        }
+        id
+    }
+
+    fn emit_void(&mut self, kind: IrInstKind, span: Span) {
+        if let Some(block) = self.blocks.get_mut(self.cur_bb.0 as usize)
+            && block.terminator.is_none()
+        {
+            block.insts.push(IrInst {
+                result: None,
+                result_ty: IrType::Void,
+                kind,
+                span,
+            });
+        }
+    }
+
+    fn terminate(&mut self, term: IrTerminator) {
+        if let Some(block) = self.blocks.get_mut(self.cur_bb.0 as usize)
+            && block.terminator.is_none()
+        {
+            block.terminator = Some(term);
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(BTreeMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        let _ = self.scopes.pop();
+    }
+
+    fn bind_var(&mut self, name: String, slot: SlotId, sema_ty: Type, ir_ty: IrType) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(
+                name,
+                LocalVar {
+                    slot,
+                    sema_ty,
+                    ir_ty,
+                },
+            );
+        }
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<&LocalVar> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(v) = scope.get(name) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn lower_block(&mut self, block: &Block, create_scope: bool) {
+        if create_scope {
+            self.push_scope();
+        }
+        for stmt in &block.stmts {
+            if self.is_terminated() {
+                break;
+            }
+            self.lower_stmt(stmt);
+        }
+        if create_scope {
+            self.pop_scope();
+        }
+    }
+
+    fn lower_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::ShortVarDecl { name, value, span } => {
+                if let Some((val, sema_ty, ir_ty)) = self.lower_expr(value, None)
+                    && name != "_"
+                {
+                    let slot = self.new_slot(name, ir_ty, span);
+                    let addr =
+                        self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
+                    self.emit_void(
+                        IrInstKind::Store {
+                            ptr: addr,
+                            val,
+                            ty: ir_ty,
+                        },
+                        span.clone(),
+                    );
+                    self.bind_var(name.clone(), slot, sema_ty, ir_ty);
+                }
+            }
+            Stmt::VarDecl {
+                name,
+                ty,
+                value,
+                span,
+            } => {
+                let expected = ty.as_ref().and_then(|t| self.resolve_ast_type(t));
+                let Some(val_expr) = value else {
+                    return;
+                };
+                if let Some((val, sema_ty, ir_ty)) = self.lower_expr(val_expr, expected.as_ref())
+                    && name != "_"
+                {
+                    let slot = self.new_slot(name, ir_ty, span);
+                    let addr =
+                        self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
+                    self.emit_void(
+                        IrInstKind::Store {
+                            ptr: addr,
+                            val,
+                            ty: ir_ty,
+                        },
+                        span.clone(),
+                    );
+                    self.bind_var(name.clone(), slot, sema_ty, ir_ty);
+                }
+            }
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => {
+                if matches!(&target.kind, ExprKind::Ident(n) if n == "_") {
+                    let _ = self.lower_expr(value, None);
+                    return;
+                }
+                if let Some((ptr, target_sema, target_ir)) = self.lower_place_addr(target)
+                    && let Some((val, _, _)) = self.lower_expr(value, Some(&target_sema))
+                {
+                    self.emit_void(
+                        IrInstKind::Store {
+                            ptr,
+                            val,
+                            ty: target_ir,
+                        },
+                        span.clone(),
+                    );
+                }
+            }
+            Stmt::If(if_stmt) => self.lower_if(if_stmt),
+            Stmt::For(for_stmt) => self.lower_for(for_stmt),
+            Stmt::Return { value, span } => {
+                if let Some(expr) = value {
+                    let expected = self.ret_sema.clone();
+                    if let Some((val, _, _)) = self.lower_expr(expr, Some(&expected)) {
+                        self.terminate(IrTerminator::Ret {
+                            value: Some(val),
+                            span: span.clone(),
+                        });
+                    }
+                } else {
+                    self.terminate(IrTerminator::Ret {
+                        value: None,
+                        span: span.clone(),
+                    });
+                }
+            }
+            Stmt::Break { span } => {
+                if let Some(&(_, break_bb)) = self.loop_stack.last() {
+                    self.terminate(IrTerminator::Br {
+                        target: break_bb,
+                        span: span.clone(),
+                    });
+                }
+            }
+            Stmt::Continue { span } => {
+                if let Some(&(continue_bb, _)) = self.loop_stack.last() {
+                    self.terminate(IrTerminator::Br {
+                        target: continue_bb,
+                        span: span.clone(),
+                    });
+                }
+            }
+            Stmt::Unsafe { body, .. } => self.lower_block(body, true),
+            Stmt::Expr { expr, .. } => {
+                let _ = self.lower_expr(expr, None);
+            }
+        }
+    }
+
+    fn lower_if(&mut self, if_stmt: &IfStmt) {
+        let Some((cond, _, _)) = self.lower_expr(&if_stmt.cond, Some(&Type::Bool)) else {
+            return;
+        };
+        let then_bb = self.new_block();
+        let else_bb = self.new_block();
+        self.terminate(IrTerminator::CondBr {
+            cond,
+            then_bb,
+            else_bb,
+            span: if_stmt.cond.span.clone(),
+        });
+
+        self.cur_bb = then_bb;
+        self.lower_block(&if_stmt.then_block, true);
+        let then_end = self.cur_bb;
+        let then_open = !self.is_terminated();
+
+        self.cur_bb = else_bb;
+        match &if_stmt.else_branch {
+            Some(ElseBranch::If(nested)) => self.lower_if(nested),
+            Some(ElseBranch::Block(block)) => self.lower_block(block, true),
+            None => {}
+        }
+        let else_end = self.cur_bb;
+        let else_open = !self.is_terminated();
+
+        if then_open || else_open {
+            let merge_bb = self.new_block();
+            if then_open {
+                self.cur_bb = then_end;
+                self.terminate(IrTerminator::Br {
+                    target: merge_bb,
+                    span: if_stmt.then_block.span.clone(),
+                });
+            }
+            if else_open {
+                self.cur_bb = else_end;
+                self.terminate(IrTerminator::Br {
+                    target: merge_bb,
+                    span: if_stmt.span.clone(),
+                });
+            }
+            self.cur_bb = merge_bb;
+        }
+    }
+
+    fn lower_for(&mut self, for_stmt: &ForStmt) {
+        match for_stmt {
+            ForStmt::Infinite { body, span } => {
+                let body_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.terminate(IrTerminator::Br {
+                    target: body_bb,
+                    span: span.clone(),
+                });
+
+                self.cur_bb = body_bb;
+                self.loop_stack.push((body_bb, exit_bb));
+                self.lower_block(body, true);
+                let _ = self.loop_stack.pop();
+                if !self.is_terminated() {
+                    self.terminate(IrTerminator::Br {
+                        target: body_bb,
+                        span: body.span.clone(),
+                    });
+                }
+                self.cur_bb = exit_bb;
+            }
+            ForStmt::While { cond, body, span } => {
+                let cond_bb = self.new_block();
+                let body_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.terminate(IrTerminator::Br {
+                    target: cond_bb,
+                    span: span.clone(),
+                });
+
+                self.cur_bb = cond_bb;
+                if let Some((cond_val, _, _)) = self.lower_expr(cond, Some(&Type::Bool)) {
+                    self.terminate(IrTerminator::CondBr {
+                        cond: cond_val,
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                        span: cond.span.clone(),
+                    });
+                }
+
+                self.cur_bb = body_bb;
+                self.loop_stack.push((cond_bb, exit_bb));
+                self.lower_block(body, true);
+                let _ = self.loop_stack.pop();
+                if !self.is_terminated() {
+                    self.terminate(IrTerminator::Br {
+                        target: cond_bb,
+                        span: body.span.clone(),
+                    });
+                }
+                self.cur_bb = exit_bb;
+            }
+            ForStmt::Classic {
+                init,
+                cond,
+                post,
+                body,
+                span,
+            } => {
+                self.push_scope();
+                if let Some(init_stmt) = init {
+                    self.lower_stmt(init_stmt);
+                }
+                let cond_bb = self.new_block();
+                let body_bb = self.new_block();
+                let post_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.terminate(IrTerminator::Br {
+                    target: cond_bb,
+                    span: span.clone(),
+                });
+
+                self.cur_bb = cond_bb;
+                if let Some(cond_expr) = cond {
+                    if let Some((cond_val, _, _)) = self.lower_expr(cond_expr, Some(&Type::Bool)) {
+                        self.terminate(IrTerminator::CondBr {
+                            cond: cond_val,
+                            then_bb: body_bb,
+                            else_bb: exit_bb,
+                            span: cond_expr.span.clone(),
+                        });
+                    }
+                } else {
+                    self.terminate(IrTerminator::Br {
+                        target: body_bb,
+                        span: span.clone(),
+                    });
+                }
+
+                self.cur_bb = body_bb;
+                // แยก scope ของ body ออกจาก init/post และให้ continue กระโดดไป post_bb
+                self.loop_stack.push((post_bb, exit_bb));
+                self.lower_block(body, true);
+                let _ = self.loop_stack.pop();
+                if !self.is_terminated() {
+                    self.terminate(IrTerminator::Br {
+                        target: post_bb,
+                        span: body.span.clone(),
+                    });
+                }
+
+                self.cur_bb = post_bb;
+                if let Some(post_stmt) = post {
+                    self.lower_stmt(post_stmt);
+                }
+                if !self.is_terminated() {
+                    self.terminate(IrTerminator::Br {
+                        target: cond_bb,
+                        span: span.clone(),
+                    });
+                }
+
+                self.cur_bb = exit_bb;
+                self.pop_scope();
+            }
+        }
+    }
+
+    fn resolve_ast_type(&self, ty_expr: &vex_parser::TypeExpr) -> Option<Type> {
+        match &ty_expr.kind {
+            vex_parser::TypeKind::Named(name) => {
+                if let Some(prim) = Type::from_primitive_name(name) {
+                    Some(prim)
+                } else if self.module.ast_structs.contains_key(name) {
+                    Some(Type::Struct(name.clone()))
+                } else {
+                    None
+                }
+            }
+            vex_parser::TypeKind::ConstPtr(inner) => self
+                .resolve_ast_type(inner)
+                .map(|t| Type::ConstPtr(Box::new(t))),
+            vex_parser::TypeKind::MutPtr(inner) => self
+                .resolve_ast_type(inner)
+                .map(|t| Type::MutPtr(Box::new(t))),
+        }
+    }
+
+    fn is_untyped_literal(expr: &Expr) -> bool {
+        matches!(
+            expr.kind,
+            ExprKind::IntLit(_) | ExprKind::UnitLit { .. } | ExprKind::FloatLit(_)
+        )
+    }
+
+    /// คืน `(ptr_value, sema_ty, ir_ty)` ของตำแหน่งที่อยู่หน่วยความจำ (`x`, `s.f`, `*p`)
+    fn lower_place_addr(&mut self, expr: &Expr) -> Option<(ValueId, Type, IrType)> {
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                let var = self.lookup_var(name)?.clone();
+                let addr = self.emit_val(
+                    IrType::Ptr,
+                    IrInstKind::SlotAddr { slot: var.slot },
+                    expr.span.clone(),
+                );
+                Some((addr, var.sema_ty, var.ir_ty))
+            }
+            ExprKind::Field { base, name } => {
+                let (base_ptr, base_sema, _) = self.lower_place_addr(base)?;
+                let Type::Struct(sname) = base_sema else {
+                    self.module.emit(
+                        &expr.span,
+                        "cannot take address of non-struct field",
+                        "ไม่สามารถหาที่อยู่ของฟิลด์ที่ไม่ใช่ struct ได้",
+                    );
+                    return None;
+                };
+                let struct_id = *self.module.struct_ids.get(&sname)?;
+                let info = self.module.ast_structs.get(&sname)?.clone();
+                let (idx, finfo) = info
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, f)| f.name == *name)?;
+                let f_ir = self.module.sema_to_ir(&finfo.ty, &expr.span)?;
+                let addr = self.emit_val(
+                    IrType::Ptr,
+                    IrInstKind::FieldAddr {
+                        base_ptr,
+                        struct_id,
+                        field_idx: idx as u32,
+                    },
+                    expr.span.clone(),
+                );
+                Some((addr, finfo.ty.clone(), f_ir))
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => {
+                let (ptr_val, ptr_sema, _) = self.lower_expr(operand, None)?;
+                let inner_sema = match ptr_sema {
+                    Type::ConstPtr(inner) | Type::MutPtr(inner) => *inner,
+                    _ => return None,
+                };
+                let inner_ir = self.module.sema_to_ir(&inner_sema, &expr.span)?;
+                Some((ptr_val, inner_sema, inner_ir))
+            }
+            _ => {
+                // กรณี `&rvalue` ให้พักค่าใน stack slot ชั่วคราวแล้วคืน address ของ slot
+                let (val, sema_ty, ir_ty) = self.lower_expr(expr, None)?;
+                let slot = self.new_slot("$addr_tmp", ir_ty, &expr.span);
+                let addr = self.emit_val(
+                    IrType::Ptr,
+                    IrInstKind::SlotAddr { slot },
+                    expr.span.clone(),
+                );
+                self.emit_void(
+                    IrInstKind::Store {
+                        ptr: addr,
+                        val,
+                        ty: ir_ty,
+                    },
+                    expr.span.clone(),
+                );
+                Some((addr, sema_ty, ir_ty))
+            }
+        }
+    }
+
+    fn lower_expr(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+    ) -> Option<(ValueId, Type, IrType)> {
+        match &expr.kind {
+            ExprKind::IntLit(v) => {
+                let sema_ty = match expected {
+                    Some(t) if t.is_int() => t.clone(),
+                    _ => Type::I64,
+                };
+                let ir_ty = self.module.sema_to_ir(&sema_ty, &expr.span)?;
+                let val = self.emit_val(
+                    ir_ty,
+                    IrInstKind::ConstInt {
+                        ty: ir_ty,
+                        bits: *v,
+                    },
+                    expr.span.clone(),
+                );
+                Some((val, sema_ty, ir_ty))
+            }
+            ExprKind::UnitLit { value, .. } => {
+                let sema_ty = match expected {
+                    Some(t) if t.is_int() => t.clone(),
+                    _ => Type::Usize,
+                };
+                let ir_ty = self.module.sema_to_ir(&sema_ty, &expr.span)?;
+                let val = self.emit_val(
+                    ir_ty,
+                    IrInstKind::ConstInt {
+                        ty: ir_ty,
+                        bits: *value,
+                    },
+                    expr.span.clone(),
+                );
+                Some((val, sema_ty, ir_ty))
+            }
+            ExprKind::FloatLit(raw) => {
+                let (sema_ty, ir_ty, bits) = match expected {
+                    Some(Type::F32) => {
+                        let parsed = raw.parse::<f32>().unwrap_or(0.0);
+                        (Type::F32, IrType::F32, parsed.to_bits() as u64)
+                    }
+                    _ => {
+                        let parsed = raw.parse::<f64>().unwrap_or(0.0);
+                        (Type::F64, IrType::F64, parsed.to_bits())
+                    }
+                };
+                let val = self.emit_val(
+                    ir_ty,
+                    IrInstKind::ConstFloat { ty: ir_ty, bits },
+                    expr.span.clone(),
+                );
+                Some((val, sema_ty, ir_ty))
+            }
+            ExprKind::StrLit(s) => {
+                let string_id = self.module.intern_string(s);
+                let val = self.emit_val(
+                    IrType::Str,
+                    IrInstKind::ConstStr { string_id },
+                    expr.span.clone(),
+                );
+                Some((val, Type::Str, IrType::Str))
+            }
+            ExprKind::BoolLit(b) => {
+                let val = self.emit_val(IrType::Bool, IrInstKind::ConstBool(*b), expr.span.clone());
+                Some((val, Type::Bool, IrType::Bool))
+            }
+            ExprKind::Ident(name) => {
+                let var = self.lookup_var(name)?.clone();
+                let addr = self.emit_val(
+                    IrType::Ptr,
+                    IrInstKind::SlotAddr { slot: var.slot },
+                    expr.span.clone(),
+                );
+                let val = self.emit_val(
+                    var.ir_ty,
+                    IrInstKind::Load {
+                        ptr: addr,
+                        ty: var.ir_ty,
+                    },
+                    expr.span.clone(),
+                );
+                Some((val, var.sema_ty, var.ir_ty))
+            }
+            ExprKind::Unary { op, operand } => self.lower_unary(*op, operand, expected, &expr.span),
+            ExprKind::Binary { op, lhs, rhs } => {
+                self.lower_binary(*op, lhs, rhs, expected, &expr.span)
+            }
+            ExprKind::Call { callee, args } => self.lower_call(callee, args, &expr.span),
+            ExprKind::Dbg { expr: inner } => {
+                let (val, sema_ty, ir_ty) = self.lower_expr(inner, expected)?;
+                let label_text =
+                    format!("{}:{}:{}", inner.span.file, inner.span.line, inner.span.col);
+                let label_id = self.module.intern_string(&label_text);
+                let ty_name_id = self.module.intern_string(&sema_ty.display_name());
+                let dbg_val = self.emit_val(
+                    ir_ty,
+                    IrInstKind::DbgPrint {
+                        label_id,
+                        ty_name_id,
+                        val,
+                        val_ty: ir_ty,
+                    },
+                    expr.span.clone(),
+                );
+                Some((dbg_val, sema_ty, ir_ty))
+            }
+            ExprKind::Field { base, name } => {
+                let (base_val, base_sema, _) = self.lower_expr(base, None)?;
+                match base_sema {
+                    Type::Str if name == "ptr" => {
+                        let ptr = self.emit_val(
+                            IrType::Ptr,
+                            IrInstKind::StrPtr { val: base_val },
+                            expr.span.clone(),
+                        );
+                        Some((ptr, Type::ConstPtr(Box::new(Type::U8)), IrType::Ptr))
+                    }
+                    Type::Str if name == "len" => {
+                        let len = self.emit_val(
+                            IrType::Usize,
+                            IrInstKind::StrLen { val: base_val },
+                            expr.span.clone(),
+                        );
+                        Some((len, Type::Usize, IrType::Usize))
+                    }
+                    Type::Struct(sname) => {
+                        let struct_id = *self.module.struct_ids.get(&sname)?;
+                        let info = self.module.ast_structs.get(&sname)?.clone();
+                        let (idx, finfo) = info
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| f.name == *name)?;
+                        let f_ir = self.module.sema_to_ir(&finfo.ty, &expr.span)?;
+                        let val = self.emit_val(
+                            f_ir,
+                            IrInstKind::FieldGet {
+                                base: base_val,
+                                struct_id,
+                                field_idx: idx as u32,
+                            },
+                            expr.span.clone(),
+                        );
+                        Some((val, finfo.ty.clone(), f_ir))
+                    }
+                    _ => None,
+                }
+            }
+            ExprKind::StructLit { name, fields } => {
+                let struct_id = *self.module.struct_ids.get(name)?;
+                let info = self.module.ast_structs.get(name)?.clone();
+                let mut ordered_vals = Vec::with_capacity(info.fields.len());
+                // จัดเรียงค่าตามลำดับการประกาศใน struct ไม่ใช่ลำดับที่เขียนใน literal
+                for f_decl in &info.fields {
+                    let init = fields.iter().find(|i| i.name == f_decl.name)?;
+                    let (f_val, _, _) = self.lower_expr(&init.value, Some(&f_decl.ty))?;
+                    ordered_vals.push(f_val);
+                }
+                let ir_ty = IrType::Struct(struct_id);
+                let val = self.emit_val(
+                    ir_ty,
+                    IrInstKind::StructInit {
+                        struct_id,
+                        fields: ordered_vals,
+                    },
+                    expr.span.clone(),
+                );
+                Some((val, Type::Struct(name.clone()), ir_ty))
+            }
+            ExprKind::UnsafeBlock(block) => {
+                self.push_scope();
+                let last_idx = block.stmts.len().saturating_sub(1);
+                let mut out: Option<(ValueId, Type, IrType)> = None;
+                for (idx, stmt) in block.stmts.iter().enumerate() {
+                    if self.is_terminated() {
+                        break;
+                    }
+                    if idx == last_idx
+                        && let Stmt::Expr { expr: tail, .. } = stmt
+                    {
+                        out = self.lower_expr(tail, expected);
+                    } else {
+                        self.lower_stmt(stmt);
+                    }
+                }
+                self.pop_scope();
+                out
+            }
+        }
+    }
+
+    fn lower_unary(
+        &mut self,
+        op: UnaryOp,
+        operand: &Expr,
+        expected: Option<&Type>,
+        span: &Span,
+    ) -> Option<(ValueId, Type, IrType)> {
+        match op {
+            UnaryOp::Neg => {
+                if let ExprKind::IntLit(mag) = operand.kind {
+                    let sema_ty = match expected {
+                        Some(t) if t.is_signed_int() => t.clone(),
+                        _ => Type::I64,
+                    };
+                    let ir_ty = self.module.sema_to_ir(&sema_ty, span)?;
+                    let bits = 0u64.wrapping_sub(mag);
+                    let val = self.emit_val(
+                        ir_ty,
+                        IrInstKind::ConstInt { ty: ir_ty, bits },
+                        span.clone(),
+                    );
+                    return Some((val, sema_ty, ir_ty));
+                }
+                let (op_val, sema_ty, ir_ty) = self.lower_expr(operand, expected)?;
+                let val = self.emit_val(
+                    ir_ty,
+                    IrInstKind::UnaryNeg {
+                        ty: ir_ty,
+                        operand: op_val,
+                    },
+                    span.clone(),
+                );
+                Some((val, sema_ty, ir_ty))
+            }
+            UnaryOp::Not => {
+                let (op_val, _, _) = self.lower_expr(operand, Some(&Type::Bool))?;
+                let val = self.emit_val(
+                    IrType::Bool,
+                    IrInstKind::UnaryNot { operand: op_val },
+                    span.clone(),
+                );
+                Some((val, Type::Bool, IrType::Bool))
+            }
+            UnaryOp::Deref => {
+                let (ptr_val, ptr_sema, _) = self.lower_expr(operand, None)?;
+                let inner_sema = match ptr_sema {
+                    Type::ConstPtr(inner) | Type::MutPtr(inner) => *inner,
+                    _ => return None,
+                };
+                let inner_ir = self.module.sema_to_ir(&inner_sema, span)?;
+                let val = self.emit_val(
+                    inner_ir,
+                    IrInstKind::Load {
+                        ptr: ptr_val,
+                        ty: inner_ir,
+                    },
+                    span.clone(),
+                );
+                Some((val, inner_sema, inner_ir))
+            }
+            UnaryOp::AddrOf => {
+                let (addr, inner_sema, _) = self.lower_place_addr(operand)?;
+                let ptr_sema = Type::ConstPtr(Box::new(inner_sema));
+                Some((addr, ptr_sema, IrType::Ptr))
+            }
+        }
+    }
+
+    fn lower_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        expected: Option<&Type>,
+        span: &Span,
+    ) -> Option<(ValueId, Type, IrType)> {
+        // short-circuit `&&` และ `||` ด้วย basic block แยกและ temp bool slot
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            let slot = self.new_slot("$sc_tmp", IrType::Bool, span);
+            let (lval, _, _) = self.lower_expr(lhs, Some(&Type::Bool))?;
+            let slot_addr_l =
+                self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
+            self.emit_void(
+                IrInstKind::Store {
+                    ptr: slot_addr_l,
+                    val: lval,
+                    ty: IrType::Bool,
+                },
+                span.clone(),
+            );
+            let rhs_bb = self.new_block();
+            let merge_bb = self.new_block();
+            if op == BinaryOp::And {
+                self.terminate(IrTerminator::CondBr {
+                    cond: lval,
+                    then_bb: rhs_bb,
+                    else_bb: merge_bb,
+                    span: span.clone(),
+                });
+            } else {
+                self.terminate(IrTerminator::CondBr {
+                    cond: lval,
+                    then_bb: merge_bb,
+                    else_bb: rhs_bb,
+                    span: span.clone(),
+                });
+            }
+
+            self.cur_bb = rhs_bb;
+            if let Some((rval, _, _)) = self.lower_expr(rhs, Some(&Type::Bool)) {
+                let slot_addr_r =
+                    self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
+                self.emit_void(
+                    IrInstKind::Store {
+                        ptr: slot_addr_r,
+                        val: rval,
+                        ty: IrType::Bool,
+                    },
+                    span.clone(),
+                );
+            }
+            if !self.is_terminated() {
+                self.terminate(IrTerminator::Br {
+                    target: merge_bb,
+                    span: span.clone(),
+                });
+            }
+
+            self.cur_bb = merge_bb;
+            let slot_addr_m =
+                self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
+            let res = self.emit_val(
+                IrType::Bool,
+                IrInstKind::Load {
+                    ptr: slot_addr_m,
+                    ty: IrType::Bool,
+                },
+                span.clone(),
+            );
+            return Some((res, Type::Bool, IrType::Bool));
+        }
+
+        // แยก operand_hint ออกจาก expected ของผลลัพธ์ให้ตรงกับ vex-sema (ไม่ให้ 1 < x พลาด)
+        let is_cmp = matches!(
+            op,
+            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+        );
+        let operand_hint = if is_cmp { None } else { expected };
+
+        let ((lval, lsema, lir), (rval, _, _)) = if operand_hint.is_none()
+            && Self::is_untyped_literal(lhs)
+            && !Self::is_untyped_literal(rhs)
+        {
+            let r = self.lower_expr(rhs, None)?;
+            let l = self.lower_expr(lhs, Some(&r.1))?;
+            (l, r)
+        } else {
+            let l = self.lower_expr(lhs, operand_hint)?;
+            let r = self.lower_expr(rhs, Some(&l.1))?;
+            (l, r)
+        };
+
+        let cmp_op = match op {
+            BinaryOp::Eq => Some(CmpOp::Eq),
+            BinaryOp::Ne => Some(CmpOp::Ne),
+            BinaryOp::Lt => Some(CmpOp::Lt),
+            BinaryOp::Le => Some(CmpOp::Le),
+            BinaryOp::Gt => Some(CmpOp::Gt),
+            BinaryOp::Ge => Some(CmpOp::Ge),
+            _ => None,
+        };
+        if let Some(cop) = cmp_op {
+            let val = self.emit_val(
+                IrType::Bool,
+                IrInstKind::Cmp {
+                    op: cop,
+                    ty: lir,
+                    lhs: lval,
+                    rhs: rval,
+                },
+                span.clone(),
+            );
+            return Some((val, Type::Bool, IrType::Bool));
+        }
+
+        let (kind, overflow) = match op {
+            BinaryOp::Add => (BinOpKind::Add, OverflowMode::Checked),
+            BinaryOp::Sub => (BinOpKind::Sub, OverflowMode::Checked),
+            BinaryOp::Mul => (BinOpKind::Mul, OverflowMode::Checked),
+            BinaryOp::AddWrap => (BinOpKind::Add, OverflowMode::Wrap),
+            BinaryOp::SubWrap => (BinOpKind::Sub, OverflowMode::Wrap),
+            BinaryOp::MulWrap => (BinOpKind::Mul, OverflowMode::Wrap),
+            BinaryOp::Div => (BinOpKind::Div, OverflowMode::Checked),
+            BinaryOp::Rem => (BinOpKind::Rem, OverflowMode::Checked),
+            BinaryOp::BitAnd => (BinOpKind::BitAnd, OverflowMode::Wrap),
+            BinaryOp::BitOr => (BinOpKind::BitOr, OverflowMode::Wrap),
+            BinaryOp::BitXor => (BinOpKind::BitXor, OverflowMode::Wrap),
+            BinaryOp::Shl => (BinOpKind::Shl, OverflowMode::Wrap),
+            BinaryOp::Shr => (BinOpKind::Shr, OverflowMode::Wrap),
+            _ => return None,
+        };
+
+        let val = self.emit_val(
+            lir,
+            IrInstKind::BinOp {
+                op: kind,
+                ty: lir,
+                overflow,
+                lhs: lval,
+                rhs: rval,
+            },
+            span.clone(),
+        );
+        Some((val, lsema, lir))
+    }
+
+    fn lower_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: &Span,
+    ) -> Option<(ValueId, Type, IrType)> {
+        let ExprKind::Ident(name) = &callee.kind else {
+            return None;
+        };
+
+        // Explicit cast เช่น `u64(x)`
+        if let Some(target_sema) = Type::from_primitive_name(name) {
+            let arg_expr = args.first()?;
+            let (val, src_sema, src_ir) = self.lower_expr(arg_expr, None)?;
+            let to_ir = self.module.sema_to_ir(&target_sema, span)?;
+            let res = self.emit_val(
+                to_ir,
+                IrInstKind::Cast {
+                    from: src_ir,
+                    to: to_ir,
+                    val,
+                    signed: src_sema.is_signed_int(),
+                },
+                span.clone(),
+            );
+            return Some((res, target_sema, to_ir));
+        }
+
+        let sig = self.module.ast_funcs.get(name)?.clone();
+        let ret_ir = self.module.sema_to_ir(&sig.ret, span)?;
+
+        if sig.is_extern {
+            let extern_id = *self.module.extern_ids.get(name)?;
+            let mut arg_vals = Vec::with_capacity(args.len());
+            for (idx, arg) in args.iter().enumerate() {
+                if let Some(expected_ty) = sig.params.get(idx) {
+                    let is_c_str_bridge = matches!(arg.kind, ExprKind::StrLit(_))
+                        && matches!(expected_ty, Type::ConstPtr(inner) if **inner == Type::U8);
+                    if is_c_str_bridge {
+                        let (sval, _, _) = self.lower_expr(arg, None)?;
+                        let ptr = self.emit_val(
+                            IrType::Ptr,
+                            IrInstKind::StrPtr { val: sval },
+                            arg.span.clone(),
+                        );
+                        arg_vals.push(ptr);
+                    } else if let Some((v, _, _)) = self.lower_expr(arg, Some(expected_ty)) {
+                        arg_vals.push(v);
+                    }
+                } else if let Some((v, _, _)) = self.lower_expr(arg, None) {
+                    arg_vals.push(v);
+                }
+            }
+            let kind = IrInstKind::CallExtern {
+                extern_id,
+                args: arg_vals,
+            };
+            if ret_ir == IrType::Void {
+                self.emit_void(kind, span.clone());
+                None
+            } else {
+                let res = self.emit_val(ret_ir, kind, span.clone());
+                Some((res, sig.ret, ret_ir))
+            }
+        } else {
+            let func_id = *self.module.func_ids.get(name)?;
+            let mut arg_vals = Vec::with_capacity(args.len());
+            for (arg, expected_ty) in args.iter().zip(sig.params.iter()) {
+                if let Some((v, _, _)) = self.lower_expr(arg, Some(expected_ty)) {
+                    arg_vals.push(v);
+                }
+            }
+            let kind = IrInstKind::Call {
+                func_id,
+                args: arg_vals,
+            };
+            if ret_ir == IrType::Void {
+                self.emit_void(kind, span.clone());
+                None
+            } else {
+                let res = self.emit_val(ret_ir, kind, span.clone());
+                Some((res, sig.ret, ret_ir))
+            }
+        }
+    }
+}

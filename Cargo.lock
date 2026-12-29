@@ -33,6 +33,7 @@ name = "vex-ir"
 version = "0.1.0"
 dependencies = [
  "vex-diag",
+ "vex-lexer",
  "vex-parser",
  "vex-sema",
 ]

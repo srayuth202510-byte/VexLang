@@ -1,0 +1,400 @@
+//! โครงสร้างข้อมูลกลางแบบ SSA IR ของภาษา Vex (`docs/spec/01-mvp.md` §6)
+//!
+//! ทุก instruction และ terminator เก็บ `Span` จริงจากซอร์สโค้ดเพื่อสร้าง
+//! source-mapped panic และตาราง DWARF line table ใน backend (`P4`)
+
+use vex_diag::Span;
+use vex_sema::{BuildProfile, Type};
+
+/// ตัวระบุค่า SSA ภายในฟังก์ชันหนึ่ง (ต้องถูกนิยามครั้งเดียวและ dominate ทุกจุดใช้งาน)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ValueId(pub u32);
+
+/// ตัวระบุ basic block ภายในฟังก์ชันหนึ่ง
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BlockId(pub u32);
+
+/// ตัวระบุ stack slot สำหรับตัวแปรท้องถิ่น (`:=`, `var`, พารามิเตอร์ และ temp ของ short-circuit)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SlotId(pub u32);
+
+/// ตัวระบุโครงสร้าง `struct` ในตารางโมดูล
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StructId(pub u32);
+
+/// ตัวระบุฟังก์ชันภาษา Vex ในตารางโมดูล
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FuncId(pub u32);
+
+/// ตัวระบุฟังก์ชัน `extern "C"` ในตารางโมดูล
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExternId(pub u32);
+
+/// ตัวระบุข้อความใน string pool (backend สามารถเติม `\0` ใน rodata เมื่อสร้าง `StrPtr` ให้ C ABI)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StringId(pub u32);
+
+/// ชนิดข้อมูลระดับ Vex IR (สอดคล้องกับ `vex_sema::Type` แต่ใช้ `StructId` แทนชื่อ)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrType {
+    I8,
+    I16,
+    I32,
+    I64,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+    F32,
+    F64,
+    Bool,
+    Ptr,
+    Str,
+    Struct(StructId),
+    Void,
+}
+
+impl IrType {
+    /// ตรวจว่าเป็นจำนวนเต็มแบบมีเครื่องหมายหรือไม่
+    #[must_use]
+    pub const fn is_signed_int(self) -> bool {
+        matches!(
+            self,
+            Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::Isize
+        )
+    }
+
+    /// ตรวจว่าเป็นจำนวนเต็มหรือไม่
+    #[must_use]
+    pub const fn is_int(self) -> bool {
+        matches!(
+            self,
+            Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::Isize
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+                | Self::Usize
+        )
+    }
+
+    /// ตรวจว่าเป็นจำนวนทศนิยมหรือไม่
+    #[must_use]
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
+    }
+
+    /// ตรวจว่าเป็นชนิดตัวเลขหรือไม่
+    #[must_use]
+    pub const fn is_numeric(self) -> bool {
+        self.is_int() || self.is_float()
+    }
+
+    /// คำนวณ `(size, align)` หน่วยเป็นไบต์ตามการจัดวางแบบ C (เป้าหมาย 64-bit)
+    #[must_use]
+    pub fn size_and_align(self, structs: &[IrStruct]) -> (u32, u32) {
+        match self {
+            Self::Void => (0, 1),
+            Self::I8 | Self::U8 | Self::Bool => (1, 1),
+            Self::I16 | Self::U16 => (2, 2),
+            Self::I32 | Self::U32 | Self::F32 => (4, 4),
+            Self::I64 | Self::U64 | Self::Isize | Self::Usize | Self::F64 | Self::Ptr => (8, 8),
+            // str แทนด้วย slice 2 word: { ptr: *const u8, len: usize }
+            Self::Str => (16, 8),
+            Self::Struct(id) => structs
+                .get(id.0 as usize)
+                .map_or((0, 1), |st| (st.size, st.align)),
+        }
+    }
+
+    /// แปลง `vex_sema::Type` เป็น `IrType` (pointer ทุกชนิดยุบเป็น `IrType::Ptr`)
+    #[must_use]
+    pub fn from_sema(
+        ty: &Type,
+        struct_ids: &std::collections::BTreeMap<String, StructId>,
+    ) -> Option<Self> {
+        match ty {
+            Type::I8 => Some(Self::I8),
+            Type::I16 => Some(Self::I16),
+            Type::I32 => Some(Self::I32),
+            Type::I64 => Some(Self::I64),
+            Type::Isize => Some(Self::Isize),
+            Type::U8 => Some(Self::U8),
+            Type::U16 => Some(Self::U16),
+            Type::U32 => Some(Self::U32),
+            Type::U64 => Some(Self::U64),
+            Type::Usize => Some(Self::Usize),
+            Type::F32 => Some(Self::F32),
+            Type::F64 => Some(Self::F64),
+            Type::Bool => Some(Self::Bool),
+            Type::Str => Some(Self::Str),
+            Type::Void => Some(Self::Void),
+            Type::ConstPtr(_) | Type::MutPtr(_) => Some(Self::Ptr),
+            Type::Struct(name) => struct_ids.get(name).copied().map(Self::Struct),
+        }
+    }
+}
+
+/// โหมดจัดการ integer overflow ของคำสั่ง `+`, `-`, `*`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverflowMode {
+    /// ตรวจ overflow และ panic พร้อม span ใน dev build
+    Checked,
+    /// wrap-around แบบ 2's complement (`+%`, `-%`, `*%`)
+    Wrap,
+}
+
+/// ชนิดตัวดำเนินการคำนวณ/บิตระดับ IR
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOpKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+/// ชนิดตัวดำเนินการเปรียบเทียบระดับ IR
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// ฟิลด์ของ `struct` พร้อม byte offset ที่จัดแนว (aligned) แล้ว
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrField {
+    pub name: String,
+    pub ty: IrType,
+    pub offset: u32,
+}
+
+/// โครงสร้าง `struct` ระดับ IR พร้อมขนาดรวมและ alignment แบบ C
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrStruct {
+    pub id: StructId,
+    pub name: String,
+    pub fields: Vec<IrField>,
+    pub size: u32,
+    pub align: u32,
+    pub span: Span,
+}
+
+/// ลายเซ็นฟังก์ชัน `extern "C"` ระดับ IR
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrExternFn {
+    pub id: ExternId,
+    pub name: String,
+    pub params: Vec<IrType>,
+    pub ret: IrType,
+    pub is_variadic: bool,
+    pub span: Span,
+}
+
+/// ช่องเก็บข้อมูลบน stack ของฟังก์ชัน
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrLocalSlot {
+    pub id: SlotId,
+    pub name: String,
+    pub ty: IrType,
+    pub span: Span,
+}
+
+/// พารามิเตอร์ขาเข้าของฟังก์ชัน (นิยาม `val` ณ ต้น entry block `BlockId(0)`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrParam {
+    pub name: String,
+    pub ty: IrType,
+    pub val: ValueId,
+    pub span: Span,
+}
+
+/// หนึ่งคำสั่ง SSA ภายใน basic block
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrInst {
+    /// `Some(ValueId)` เมื่อคำสั่งสร้างผลลัพธ์; `None` สำหรับคำสั่ง side-effect (`Store`, call คืน `Void`)
+    pub result: Option<ValueId>,
+    pub result_ty: IrType,
+    pub kind: IrInstKind,
+    pub span: Span,
+}
+
+/// รายละเอียดคำสั่ง SSA แต่ละชนิด
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IrInstKind {
+    ConstInt {
+        ty: IrType,
+        bits: u64,
+    },
+    ConstFloat {
+        ty: IrType,
+        /// เก็บ IEEE-754 bits ของ f32/f64 เพื่อให้ `Eq` ทำงานแม่นยำกับ NaN/-0.0
+        bits: u64,
+    },
+    ConstBool(bool),
+    ConstStr {
+        string_id: StringId,
+    },
+    /// คืน pointer ชี้ไปยัง stack slot
+    SlotAddr {
+        slot: SlotId,
+    },
+    /// คำนวณ pointer ไปยังฟิลด์ของ struct จาก `base_ptr`
+    FieldAddr {
+        base_ptr: ValueId,
+        struct_id: StructId,
+        field_idx: u32,
+    },
+    /// อ่านค่าชนิด `ty` จาก pointer
+    Load {
+        ptr: ValueId,
+        ty: IrType,
+    },
+    /// เขียนค่าลง pointer
+    Store {
+        ptr: ValueId,
+        val: ValueId,
+        ty: IrType,
+    },
+    UnaryNeg {
+        ty: IrType,
+        operand: ValueId,
+    },
+    UnaryNot {
+        operand: ValueId,
+    },
+    BinOp {
+        op: BinOpKind,
+        ty: IrType,
+        overflow: OverflowMode,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    Cmp {
+        op: CmpOp,
+        ty: IrType,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    Cast {
+        from: IrType,
+        to: IrType,
+        val: ValueId,
+        signed: bool,
+    },
+    StructInit {
+        struct_id: StructId,
+        fields: Vec<ValueId>,
+    },
+    FieldGet {
+        base: ValueId,
+        struct_id: StructId,
+        field_idx: u32,
+    },
+    /// ดึง pointer (`*const u8`) ของ `str`
+    StrPtr {
+        val: ValueId,
+    },
+    /// ดึงความยาว (`usize`) ของ `str`
+    StrLen {
+        val: ValueId,
+    },
+    Call {
+        func_id: FuncId,
+        args: Vec<ValueId>,
+    },
+    CallExtern {
+        extern_id: ExternId,
+        args: Vec<ValueId>,
+    },
+    /// พิมพ์ค่าดีบักออก `stderr` แล้วคืนค่าเดิม (ห้ามปรากฏในโปรไฟล์ `Release`)
+    DbgPrint {
+        label_id: StringId,
+        ty_name_id: StringId,
+        val: ValueId,
+        val_ty: IrType,
+    },
+}
+
+/// คำสั่งปิดท้าย basic block (ต้องมีพอดี 1 ตัวต่อ block)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IrTerminator {
+    Br {
+        target: BlockId,
+        span: Span,
+    },
+    CondBr {
+        cond: ValueId,
+        then_bb: BlockId,
+        else_bb: BlockId,
+        span: Span,
+    },
+    Ret {
+        value: Option<ValueId>,
+        span: Span,
+    },
+    Panic {
+        code: StringId,
+        msg: StringId,
+        span: Span,
+    },
+}
+
+/// หนึ่ง basic block ภายในฟังก์ชัน
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrBlock {
+    pub id: BlockId,
+    pub insts: Vec<IrInst>,
+    pub terminator: Option<IrTerminator>,
+}
+
+/// หนึ่งฟังก์ชันภาษา Vex ในระดับ IR
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrFunction {
+    pub id: FuncId,
+    pub name: String,
+    pub params: Vec<IrParam>,
+    pub ret: IrType,
+    pub slots: Vec<IrLocalSlot>,
+    pub blocks: Vec<IrBlock>,
+    pub span: Span,
+}
+
+/// โครงสร้างภายในก่อนผ่าน `verify::verify_raw_module` (ห้าม expose ออกนอก crate โดยตรง)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawIrModule {
+    pub package: String,
+    pub span: Span,
+    pub profile: BuildProfile,
+    pub structs: Vec<IrStruct>,
+    pub externs: Vec<IrExternFn>,
+    pub functions: Vec<IrFunction>,
+    pub strings: Vec<String>,
+}
+
+/// ปัด `offset` ขึ้นให้เป็นพหุคูณของ `align` (ป้องกัน overflow)
+#[must_use]
+pub(crate) fn align_up(offset: u32, align: u32) -> u32 {
+    let a = align.max(1);
+    let rem = offset % a;
+    if rem == 0 {
+        offset
+    } else {
+        offset.saturating_add(a - rem)
+    }
+}

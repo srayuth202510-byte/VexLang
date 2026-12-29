@@ -1,0 +1,962 @@
+//! ตัวตรวจความถูกต้องของ Vex SSA IR แบบ Fail-Closed (`docs/spec/01-mvp.md` §6.2)
+//!
+//! ตรวจ invariant ทั้ง 7 ข้อก่อนอนุญาตให้สร้าง `IrModule<Verified>` (`P8`):
+//! 1. ชื่อ package ไม่ว่าง (`E0300`)
+//! 2. ทุกฟังก์ชันมีอย่างน้อย 1 block, ID ตรง index, และทุก block มี terminator (`E0301`)
+//! 3. ไม่มี `ValueId` นิยามซ้ำ และทุก operand ต้อง dominate จุดใช้งานใน CFG (`E0301`)
+//! 4. ชนิดของ operand ตรงกับคำสั่งและ signature ของ callee (`E0301`)
+//! 5. ทุก `Br` / `CondBr` ชี้ไป `BlockId` ที่มีอยู่จริง (`E0301`)
+//! 6. ไม่มี `DbgPrint` ในโปรไฟล์ `Release` (`E0301`)
+//! 7. ทุก `SlotId`, `StructId`, `FuncId`, `ExternId`, `StringId`, `field_idx` อยู่ในขอบเขต (`E0301`)
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use vex_diag::{Diagnostic, Severity, Span};
+use vex_sema::BuildProfile;
+
+use crate::ir::{IrFunction, IrInst, IrInstKind, IrTerminator, IrType, RawIrModule, ValueId};
+
+/// บริบทการตรวจของฟังก์ชันหนึ่ง (เก็บ def_map และ CFG dominator sets)
+struct FnCheckCtx<'f> {
+    func: &'f IrFunction,
+    def_map: BTreeMap<ValueId, (usize, usize, IrType)>,
+    dom: Vec<BTreeSet<usize>>,
+}
+
+/// ตรวจโมดูล IR ทั้งหมดแล้วคืนรายการข้อผิดพลาด (ว่าง = ผ่านทุก invariant)
+pub(crate) fn verify_raw_module(raw: &RawIrModule) -> Vec<Diagnostic> {
+    let mut verifier = Verifier {
+        raw,
+        diagnostics: Vec::new(),
+    };
+    verifier.verify();
+    verifier.diagnostics
+}
+
+struct Verifier<'a> {
+    raw: &'a RawIrModule,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl<'a> Verifier<'a> {
+    fn emit(
+        &mut self,
+        code: &'static str,
+        kind: &'static str,
+        span: &Span,
+        message_en: impl Into<String>,
+        message_th: impl Into<String>,
+    ) {
+        self.diagnostics.push(Diagnostic {
+            code,
+            kind,
+            severity: Severity::Error,
+            span: Some(span.clone()),
+            message_en: message_en.into(),
+            message_th: message_th.into(),
+            suggested_edits: Vec::new(),
+        });
+    }
+
+    fn verify(&mut self) {
+        if self.raw.package.trim().is_empty() {
+            self.emit(
+                "E0300",
+                "ir_empty_package",
+                &self.raw.span,
+                "cannot lower IR module with an empty package name",
+                "ไม่สามารถแปลงเป็น IR ได้เนื่องจากชื่อ package ว่าง",
+            );
+            return;
+        }
+
+        for func in &self.raw.functions {
+            self.verify_function(func);
+        }
+    }
+
+    fn verify_function(&mut self, func: &IrFunction) {
+        if func.blocks.is_empty() {
+            self.emit(
+                "E0301",
+                "ir_empty_function",
+                &func.span,
+                format!("IR function `{}` has no basic blocks", func.name),
+                format!("ฟังก์ชัน IR `{}` ไม่มี basic block", func.name),
+            );
+            return;
+        }
+
+        let block_count = func.blocks.len();
+        // 1) ตรวจ BlockId, terminator และขอบเขตปลายทางของการกระโดด
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); block_count];
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); block_count];
+        for (idx, block) in func.blocks.iter().enumerate() {
+            if block.id.0 as usize != idx {
+                self.emit(
+                    "E0301",
+                    "ir_invalid_block_id",
+                    &func.span,
+                    format!(
+                        "function `{}` block index {idx} has mismatched id {}",
+                        func.name, block.id.0
+                    ),
+                    format!(
+                        "ฟังก์ชัน `{}` block ลำดับ {idx} มี id {} ไม่ตรงกัน",
+                        func.name, block.id.0
+                    ),
+                );
+            }
+            let Some(term) = &block.terminator else {
+                self.emit(
+                    "E0301",
+                    "ir_missing_terminator",
+                    &func.span,
+                    format!(
+                        "function `{}` block bb{} is missing terminator",
+                        func.name, idx
+                    ),
+                    format!("ฟังก์ชัน `{}` block bb{} ไม่มี terminator ปิดท้าย", func.name, idx),
+                );
+                continue;
+            };
+            match term {
+                IrTerminator::Br { target, span } => {
+                    let t = target.0 as usize;
+                    if t >= block_count {
+                        self.emit(
+                            "E0301",
+                            "ir_invalid_block_target",
+                            span,
+                            format!("branch target bb{t} does not exist in `{}`", func.name),
+                            format!("ปลายทางการกระโดด bb{t} ไม่มีอยู่ในฟังก์ชัน `{}`", func.name),
+                        );
+                    } else {
+                        succs[idx].push(t);
+                        preds[t].push(idx);
+                    }
+                }
+                IrTerminator::CondBr {
+                    then_bb,
+                    else_bb,
+                    span,
+                    ..
+                } => {
+                    for target in [*then_bb, *else_bb] {
+                        let t = target.0 as usize;
+                        if t >= block_count {
+                            self.emit(
+                                "E0301",
+                                "ir_invalid_block_target",
+                                span,
+                                format!("branch target bb{t} does not exist in `{}`", func.name),
+                                format!("ปลายทางการกระโดด bb{t} ไม่มีอยู่ในฟังก์ชัน `{}`", func.name),
+                            );
+                        } else {
+                            succs[idx].push(t);
+                            preds[t].push(idx);
+                        }
+                    }
+                }
+                IrTerminator::Ret { .. } | IrTerminator::Panic { .. } => {}
+            }
+        }
+
+        // 2) เก็บตำแหน่งนิยามของทุก ValueId และกันการนิยามซ้ำ
+        //    ค่า def_pos: (block_idx, inst_idx) โดยพารามิเตอร์ฟังก์ชันมี inst_idx = usize::MIN (0)
+        //    และคำสั่งใน block มี inst_idx = index + 1
+        let mut def_map: BTreeMap<ValueId, (usize, usize, IrType)> = BTreeMap::new();
+        for p in &func.params {
+            if def_map.insert(p.val, (0, 0, p.ty)).is_some() {
+                self.emit(
+                    "E0301",
+                    "ir_duplicate_value_def",
+                    &p.span,
+                    format!(
+                        "duplicate definition of ValueId({}) in `{}`",
+                        p.val.0, func.name
+                    ),
+                    format!("นิยาม ValueId({}) ซ้ำในฟังก์ชัน `{}`", p.val.0, func.name),
+                );
+            }
+        }
+        for (b_idx, block) in func.blocks.iter().enumerate() {
+            for (i_idx, inst) in block.insts.iter().enumerate() {
+                if let Some(val) = inst.result
+                    && def_map
+                        .insert(val, (b_idx, i_idx + 1, inst.result_ty))
+                        .is_some()
+                {
+                    self.emit(
+                        "E0301",
+                        "ir_duplicate_value_def",
+                        &inst.span,
+                        format!(
+                            "duplicate definition of ValueId({}) in `{}`",
+                            val.0, func.name
+                        ),
+                        format!("นิยาม ValueId({}) ซ้ำในฟังก์ชัน `{}`", val.0, func.name),
+                    );
+                }
+            }
+        }
+
+        // 3) คำนวณ reachable blocks และ CFG dominators จาก entry (bb0)
+        let reachable = compute_reachable(block_count, &succs);
+        let dom = compute_dominators(block_count, &reachable, &preds);
+        let ctx = FnCheckCtx { func, def_map, dom };
+
+        // 4) ตรวจทุก instruction และ terminator บนทุก reachable block
+        for (b_idx, block) in func.blocks.iter().enumerate() {
+            if !reachable.contains(&b_idx) {
+                continue;
+            }
+            for (i_idx, inst) in block.insts.iter().enumerate() {
+                self.verify_inst(&ctx, inst, b_idx, i_idx + 1);
+            }
+            if let Some(term) = &block.terminator {
+                self.verify_terminator(&ctx, term, b_idx);
+            }
+        }
+    }
+
+    /// ตรวจว่า `val` ถูกนิยามแล้วและ dominate จุดใช้งาน `(use_b, use_pos)` แล้วคืนชนิดของมัน
+    fn check_value_use(
+        &mut self,
+        ctx: &FnCheckCtx<'_>,
+        val: ValueId,
+        use_b: usize,
+        use_pos: usize,
+        span: &Span,
+    ) -> Option<IrType> {
+        let Some(&(def_b, def_pos, ty)) = ctx.def_map.get(&val) else {
+            self.emit(
+                "E0301",
+                "ir_undefined_value",
+                span,
+                format!("use of undefined ValueId({}) in `{}`", val.0, ctx.func.name),
+                format!(
+                    "ใช้งาน ValueId({}) ที่ไม่ได้นิยามในฟังก์ชัน `{}`",
+                    val.0, ctx.func.name
+                ),
+            );
+            return None;
+        };
+
+        let dominates = if def_b == use_b {
+            def_pos < use_pos
+        } else {
+            ctx.dom.get(use_b).is_some_and(|set| set.contains(&def_b))
+        };
+        if !dominates {
+            self.emit(
+                "E0301",
+                "ir_non_dominating_use",
+                span,
+                format!(
+                    "ValueId({}) used in bb{use_b} is not dominated by its definition in bb{def_b}",
+                    val.0
+                ),
+                format!(
+                    "ValueId({}) ที่ใช้ใน bb{use_b} ไม่ได้ถูก dominate โดยจุดนิยามใน bb{def_b}",
+                    val.0
+                ),
+            );
+            return None;
+        }
+        Some(ty)
+    }
+
+    fn verify_type_eq(&mut self, actual: IrType, expected: IrType, span: &Span, context: &str) {
+        if actual != expected {
+            self.emit(
+                "E0301",
+                "ir_type_mismatch",
+                span,
+                format!("IR type mismatch in {context}: expected {expected:?}, found {actual:?}"),
+                format!("ชนิด IR ไม่ตรงกันใน {context}: คาดว่า {expected:?} แต่พบ {actual:?}"),
+            );
+        }
+    }
+
+    fn verify_string_id(&mut self, id: crate::ir::StringId, span: &Span) {
+        if (id.0 as usize) >= self.raw.strings.len() {
+            self.emit(
+                "E0301",
+                "ir_invalid_string_id",
+                span,
+                format!("string id {} out of bounds", id.0),
+                format!("string id {} เกินขอบเขต", id.0),
+            );
+        }
+    }
+
+    fn verify_inst(&mut self, ctx: &FnCheckCtx<'_>, inst: &IrInst, b_idx: usize, use_pos: usize) {
+        let func = ctx.func;
+        let span = &inst.span;
+        match &inst.kind {
+            IrInstKind::ConstInt { ty, .. } => {
+                if !ty.is_int() {
+                    self.emit(
+                        "E0301",
+                        "ir_type_mismatch",
+                        span,
+                        "ConstInt requires integer type",
+                        "ConstInt ต้องเป็นชนิดจำนวนเต็ม",
+                    );
+                }
+                self.verify_type_eq(inst.result_ty, *ty, span, "ConstInt");
+            }
+            IrInstKind::ConstFloat { ty, .. } => {
+                if !ty.is_float() {
+                    self.emit(
+                        "E0301",
+                        "ir_type_mismatch",
+                        span,
+                        "ConstFloat requires float type",
+                        "ConstFloat ต้องเป็นชนิดทศนิยม",
+                    );
+                }
+                self.verify_type_eq(inst.result_ty, *ty, span, "ConstFloat");
+            }
+            IrInstKind::ConstBool(_) => {
+                self.verify_type_eq(inst.result_ty, IrType::Bool, span, "ConstBool");
+            }
+            IrInstKind::ConstStr { string_id } => {
+                self.verify_string_id(*string_id, span);
+                self.verify_type_eq(inst.result_ty, IrType::Str, span, "ConstStr");
+            }
+            IrInstKind::SlotAddr { slot } => {
+                if (slot.0 as usize) >= func.slots.len() {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_slot_id",
+                        span,
+                        format!("slot id {} out of bounds in `{}`", slot.0, func.name),
+                        format!("slot id {} เกินขอบเขตในฟังก์ชัน `{}`", slot.0, func.name),
+                    );
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Ptr, span, "SlotAddr");
+            }
+            IrInstKind::FieldAddr {
+                base_ptr,
+                struct_id,
+                field_idx,
+            } => {
+                if let Some(t) = self.check_value_use(ctx, *base_ptr, b_idx, use_pos, span) {
+                    self.verify_type_eq(t, IrType::Ptr, span, "FieldAddr.base_ptr");
+                }
+                self.verify_struct_field(*struct_id, *field_idx, span);
+                self.verify_type_eq(inst.result_ty, IrType::Ptr, span, "FieldAddr");
+            }
+            IrInstKind::Load { ptr, ty } => {
+                if let Some(t) = self.check_value_use(ctx, *ptr, b_idx, use_pos, span) {
+                    self.verify_type_eq(t, IrType::Ptr, span, "Load.ptr");
+                }
+                self.verify_type_eq(inst.result_ty, *ty, span, "Load");
+            }
+            IrInstKind::Store { ptr, val, ty } => {
+                if let Some(t) = self.check_value_use(ctx, *ptr, b_idx, use_pos, span) {
+                    self.verify_type_eq(t, IrType::Ptr, span, "Store.ptr");
+                }
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, *ty, span, "Store.val");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "Store");
+            }
+            IrInstKind::UnaryNeg { ty, operand } => {
+                if let Some(t) = self.check_value_use(ctx, *operand, b_idx, use_pos, span) {
+                    self.verify_type_eq(t, *ty, span, "UnaryNeg");
+                }
+                if !(ty.is_signed_int() || ty.is_float()) {
+                    self.emit(
+                        "E0301",
+                        "ir_type_mismatch",
+                        span,
+                        "UnaryNeg requires signed integer or float",
+                        "UnaryNeg ใช้ได้เฉพาะ signed int หรือ float",
+                    );
+                }
+                self.verify_type_eq(inst.result_ty, *ty, span, "UnaryNeg.result");
+            }
+            IrInstKind::UnaryNot { operand } => {
+                if let Some(t) = self.check_value_use(ctx, *operand, b_idx, use_pos, span) {
+                    self.verify_type_eq(t, IrType::Bool, span, "UnaryNot");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Bool, span, "UnaryNot.result");
+            }
+            IrInstKind::BinOp { ty, lhs, rhs, .. } => {
+                if let Some(lt) = self.check_value_use(ctx, *lhs, b_idx, use_pos, span) {
+                    self.verify_type_eq(lt, *ty, span, "BinOp.lhs");
+                }
+                if let Some(rt) = self.check_value_use(ctx, *rhs, b_idx, use_pos, span) {
+                    self.verify_type_eq(rt, *ty, span, "BinOp.rhs");
+                }
+                self.verify_type_eq(inst.result_ty, *ty, span, "BinOp.result");
+            }
+            IrInstKind::Cmp { ty, lhs, rhs, .. } => {
+                if let Some(lt) = self.check_value_use(ctx, *lhs, b_idx, use_pos, span) {
+                    self.verify_type_eq(lt, *ty, span, "Cmp.lhs");
+                }
+                if let Some(rt) = self.check_value_use(ctx, *rhs, b_idx, use_pos, span) {
+                    self.verify_type_eq(rt, *ty, span, "Cmp.rhs");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Bool, span, "Cmp.result");
+            }
+            IrInstKind::Cast { from, to, val, .. } => {
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, *from, span, "Cast.val");
+                }
+                self.verify_type_eq(inst.result_ty, *to, span, "Cast.result");
+            }
+            IrInstKind::StructInit { struct_id, fields } => {
+                if let Some(st) = self.raw.structs.get(struct_id.0 as usize).cloned() {
+                    if fields.len() != st.fields.len() {
+                        self.emit(
+                            "E0301",
+                            "ir_struct_init_arity",
+                            span,
+                            format!(
+                                "StructInit `{}` expects {} fields, found {}",
+                                st.name,
+                                st.fields.len(),
+                                fields.len()
+                            ),
+                            format!(
+                                "StructInit `{}` ต้องการ {} ฟิลด์ แต่พบ {}",
+                                st.name,
+                                st.fields.len(),
+                                fields.len()
+                            ),
+                        );
+                    } else {
+                        for (val, f) in fields.iter().zip(st.fields.iter()) {
+                            if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span)
+                            {
+                                self.verify_type_eq(vt, f.ty, span, "StructInit.field");
+                            }
+                        }
+                    }
+                    self.verify_type_eq(
+                        inst.result_ty,
+                        IrType::Struct(*struct_id),
+                        span,
+                        "StructInit",
+                    );
+                } else {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_struct_id",
+                        span,
+                        format!("struct id {} out of bounds", struct_id.0),
+                        format!("struct id {} เกินขอบเขต", struct_id.0),
+                    );
+                }
+            }
+            IrInstKind::FieldGet {
+                base,
+                struct_id,
+                field_idx,
+            } => {
+                if let Some(bt) = self.check_value_use(ctx, *base, b_idx, use_pos, span) {
+                    self.verify_type_eq(bt, IrType::Struct(*struct_id), span, "FieldGet.base");
+                }
+                if let Some(expected_ty) = self.verify_struct_field(*struct_id, *field_idx, span) {
+                    self.verify_type_eq(inst.result_ty, expected_ty, span, "FieldGet.result");
+                }
+            }
+            IrInstKind::StrPtr { val } => {
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Str, span, "StrPtr.val");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Ptr, span, "StrPtr.result");
+            }
+            IrInstKind::StrLen { val } => {
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Str, span, "StrLen.val");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Usize, span, "StrLen.result");
+            }
+            IrInstKind::Call { func_id, args } => {
+                let Some(callee) = self.raw.functions.get(func_id.0 as usize) else {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_func_id",
+                        span,
+                        format!("func id {} out of bounds", func_id.0),
+                        format!("func id {} เกินขอบเขต", func_id.0),
+                    );
+                    return;
+                };
+                let expected_params: Vec<IrType> = callee.params.iter().map(|p| p.ty).collect();
+                let expected_ret = callee.ret;
+                if args.len() != expected_params.len() {
+                    self.emit(
+                        "E0301",
+                        "ir_call_arity",
+                        span,
+                        format!(
+                            "Call expects {} args, found {}",
+                            expected_params.len(),
+                            args.len()
+                        ),
+                        format!(
+                            "Call ต้องการ {} อาร์กิวเมนต์ แต่พบ {}",
+                            expected_params.len(),
+                            args.len()
+                        ),
+                    );
+                } else {
+                    for (arg, pty) in args.iter().zip(expected_params.iter()) {
+                        if let Some(at) = self.check_value_use(ctx, *arg, b_idx, use_pos, span) {
+                            self.verify_type_eq(at, *pty, span, "Call.arg");
+                        }
+                    }
+                }
+                self.verify_type_eq(inst.result_ty, expected_ret, span, "Call.ret");
+            }
+            IrInstKind::CallExtern { extern_id, args } => {
+                let Some(callee) = self.raw.externs.get(extern_id.0 as usize) else {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_extern_id",
+                        span,
+                        format!("extern id {} out of bounds", extern_id.0),
+                        format!("extern id {} เกินขอบเขต", extern_id.0),
+                    );
+                    return;
+                };
+                let expected_params = callee.params.clone();
+                let expected_ret = callee.ret;
+                let is_variadic = callee.is_variadic;
+                let arity_ok = if is_variadic {
+                    args.len() >= expected_params.len()
+                } else {
+                    args.len() == expected_params.len()
+                };
+                if !arity_ok {
+                    self.emit(
+                        "E0301",
+                        "ir_call_arity",
+                        span,
+                        format!(
+                            "CallExtern expects {} args, found {}",
+                            expected_params.len(),
+                            args.len()
+                        ),
+                        format!(
+                            "CallExtern ต้องการ {} อาร์กิวเมนต์ แต่พบ {}",
+                            expected_params.len(),
+                            args.len()
+                        ),
+                    );
+                } else {
+                    for (idx, arg) in args.iter().enumerate() {
+                        if let Some(at) = self.check_value_use(ctx, *arg, b_idx, use_pos, span)
+                            && let Some(pty) = expected_params.get(idx)
+                        {
+                            self.verify_type_eq(at, *pty, span, "CallExtern.arg");
+                        }
+                    }
+                }
+                self.verify_type_eq(inst.result_ty, expected_ret, span, "CallExtern.ret");
+            }
+            IrInstKind::DbgPrint {
+                label_id,
+                ty_name_id,
+                val,
+                val_ty,
+            } => {
+                if self.raw.profile == BuildProfile::Release {
+                    self.emit(
+                        "E0301",
+                        "dbg_in_release_ir",
+                        span,
+                        "DbgPrint instruction is forbidden in Release IR",
+                        "ห้ามมีคำสั่ง DbgPrint ใน IR โหมด Release",
+                    );
+                }
+                self.verify_string_id(*label_id, span);
+                self.verify_string_id(*ty_name_id, span);
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, *val_ty, span, "DbgPrint.val");
+                }
+                self.verify_type_eq(inst.result_ty, *val_ty, span, "DbgPrint.result");
+            }
+        }
+    }
+
+    fn verify_struct_field(
+        &mut self,
+        struct_id: crate::ir::StructId,
+        field_idx: u32,
+        span: &Span,
+    ) -> Option<IrType> {
+        let Some(st) = self.raw.structs.get(struct_id.0 as usize) else {
+            self.emit(
+                "E0301",
+                "ir_invalid_struct_id",
+                span,
+                format!("struct id {} out of bounds", struct_id.0),
+                format!("struct id {} เกินขอบเขต", struct_id.0),
+            );
+            return None;
+        };
+        let Some(field) = st.fields.get(field_idx as usize) else {
+            self.emit(
+                "E0301",
+                "ir_invalid_field_idx",
+                span,
+                format!(
+                    "field index {field_idx} out of bounds for struct `{}`",
+                    st.name
+                ),
+                format!("ดัชนีฟิลด์ {field_idx} เกินขอบเขตของ struct `{}`", st.name),
+            );
+            return None;
+        };
+        Some(field.ty)
+    }
+
+    fn verify_terminator(&mut self, ctx: &FnCheckCtx<'_>, term: &IrTerminator, b_idx: usize) {
+        let func = ctx.func;
+        let use_pos = usize::MAX;
+        match term {
+            IrTerminator::Br { .. } => {}
+            IrTerminator::CondBr { cond, span, .. } => {
+                if let Some(ct) = self.check_value_use(ctx, *cond, b_idx, use_pos, span) {
+                    self.verify_type_eq(ct, IrType::Bool, span, "CondBr.cond");
+                }
+            }
+            IrTerminator::Ret { value, span } => match (value, func.ret) {
+                (None, IrType::Void) => {}
+                (Some(val), expected) if expected != IrType::Void => {
+                    if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                        self.verify_type_eq(vt, expected, span, "Ret.value");
+                    }
+                }
+                _ => {
+                    self.emit(
+                        "E0301",
+                        "ir_return_mismatch",
+                        span,
+                        format!(
+                            "return terminator does not match function return type {:?}",
+                            func.ret
+                        ),
+                        format!("คำสั่ง return ไม่ตรงกับชนิดคืนค่าของฟังก์ชัน {:?}", func.ret),
+                    );
+                }
+            },
+            IrTerminator::Panic { code, msg, span } => {
+                self.verify_string_id(*code, span);
+                self.verify_string_id(*msg, span);
+            }
+        }
+    }
+}
+
+/// หา set ของ basic block ที่เดินถึงได้จาก entry block (`0`) ด้วย BFS
+fn compute_reachable(block_count: usize, succs: &[Vec<usize>]) -> BTreeSet<usize> {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    if block_count > 0 {
+        visited.insert(0);
+        queue.push_back(0);
+    }
+    while let Some(cur) = queue.pop_front() {
+        for &next in &succs[cur] {
+            if visited.insert(next) {
+                queue.push_back(next);
+            }
+        }
+    }
+    visited
+}
+
+/// คำนวณ dominator set ของทุก reachable block แบบ iterative fixed-point
+fn compute_dominators(
+    block_count: usize,
+    reachable: &BTreeSet<usize>,
+    preds: &[Vec<usize>],
+) -> Vec<BTreeSet<usize>> {
+    let mut dom: Vec<BTreeSet<usize>> = (0..block_count)
+        .map(|b| {
+            if b == 0 {
+                BTreeSet::from([0])
+            } else if reachable.contains(&b) {
+                reachable.clone()
+            } else {
+                BTreeSet::new()
+            }
+        })
+        .collect();
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in reachable {
+            if b == 0 {
+                continue;
+            }
+            let mut pred_iter = preds[b].iter().copied().filter(|p| reachable.contains(p));
+            let Some(first) = pred_iter.next() else {
+                continue;
+            };
+            let mut new_set = dom[first].clone();
+            for p in pred_iter {
+                new_set.retain(|node| dom[p].contains(node));
+            }
+            new_set.insert(b);
+            if new_set != dom[b] {
+                dom[b] = new_set;
+                changed = true;
+            }
+        }
+    }
+    dom
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BlockId, FuncId, IrBlock, IrInst, IrInstKind, StringId};
+
+    fn sp() -> Span {
+        Span::point("bad.vex", 1, 1, 0)
+    }
+
+    fn base_raw(blocks: Vec<IrBlock>, profile: BuildProfile) -> RawIrModule {
+        RawIrModule {
+            package: "demo".to_string(),
+            span: sp(),
+            profile,
+            structs: Vec::new(),
+            externs: Vec::new(),
+            functions: vec![IrFunction {
+                id: FuncId(0),
+                name: "main".to_string(),
+                params: Vec::new(),
+                ret: IrType::Void,
+                slots: Vec::new(),
+                blocks,
+                span: sp(),
+            }],
+            strings: vec!["x".to_string(), "i64".to_string()],
+        }
+    }
+
+    #[test]
+    fn rejects_missing_terminator() {
+        let raw = base_raw(
+            vec![IrBlock {
+                id: BlockId(0),
+                insts: Vec::new(),
+                terminator: None,
+            }],
+            BuildProfile::Dev,
+        );
+        let errs = verify_raw_module(&raw);
+        assert!(errs.iter().any(|d| d.kind == "ir_missing_terminator"));
+    }
+
+    #[test]
+    fn rejects_duplicate_and_undefined_value_id() {
+        let raw_dup = base_raw(
+            vec![IrBlock {
+                id: BlockId(0),
+                insts: vec![
+                    IrInst {
+                        result: Some(ValueId(0)),
+                        result_ty: IrType::I64,
+                        kind: IrInstKind::ConstInt {
+                            ty: IrType::I64,
+                            bits: 1,
+                        },
+                        span: sp(),
+                    },
+                    IrInst {
+                        result: Some(ValueId(0)),
+                        result_ty: IrType::I64,
+                        kind: IrInstKind::ConstInt {
+                            ty: IrType::I64,
+                            bits: 2,
+                        },
+                        span: sp(),
+                    },
+                ],
+                terminator: Some(IrTerminator::Ret {
+                    value: None,
+                    span: sp(),
+                }),
+            }],
+            BuildProfile::Dev,
+        );
+        assert!(
+            verify_raw_module(&raw_dup)
+                .iter()
+                .any(|d| d.kind == "ir_duplicate_value_def")
+        );
+
+        let raw_undef = base_raw(
+            vec![IrBlock {
+                id: BlockId(0),
+                insts: Vec::new(),
+                terminator: Some(IrTerminator::CondBr {
+                    cond: ValueId(99),
+                    then_bb: BlockId(0),
+                    else_bb: BlockId(0),
+                    span: sp(),
+                }),
+            }],
+            BuildProfile::Dev,
+        );
+        assert!(
+            verify_raw_module(&raw_undef)
+                .iter()
+                .any(|d| d.kind == "ir_undefined_value")
+        );
+    }
+
+    #[test]
+    fn rejects_non_dominating_cross_branch_value_use() {
+        // v1 นิยามใน bb1 แต่ถูกใช้ใน bb2 (ซึ่ง bb1 ไม่ dominate bb2)
+        let raw = base_raw(
+            vec![
+                IrBlock {
+                    id: BlockId(0),
+                    insts: vec![IrInst {
+                        result: Some(ValueId(0)),
+                        result_ty: IrType::Bool,
+                        kind: IrInstKind::ConstBool(true),
+                        span: sp(),
+                    }],
+                    terminator: Some(IrTerminator::CondBr {
+                        cond: ValueId(0),
+                        then_bb: BlockId(1),
+                        else_bb: BlockId(2),
+                        span: sp(),
+                    }),
+                },
+                IrBlock {
+                    id: BlockId(1),
+                    insts: vec![IrInst {
+                        result: Some(ValueId(1)),
+                        result_ty: IrType::Bool,
+                        kind: IrInstKind::ConstBool(false),
+                        span: sp(),
+                    }],
+                    terminator: Some(IrTerminator::Br {
+                        target: BlockId(2),
+                        span: sp(),
+                    }),
+                },
+                IrBlock {
+                    id: BlockId(2),
+                    insts: vec![IrInst {
+                        result: Some(ValueId(2)),
+                        result_ty: IrType::Bool,
+                        kind: IrInstKind::UnaryNot {
+                            operand: ValueId(1),
+                        },
+                        span: sp(),
+                    }],
+                    terminator: Some(IrTerminator::Ret {
+                        value: None,
+                        span: sp(),
+                    }),
+                },
+            ],
+            BuildProfile::Dev,
+        );
+        assert!(
+            verify_raw_module(&raw)
+                .iter()
+                .any(|d| d.kind == "ir_non_dominating_use")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_branch_target_and_non_bool_cond_and_release_dbg() {
+        let raw_bad_bb = base_raw(
+            vec![IrBlock {
+                id: BlockId(0),
+                insts: Vec::new(),
+                terminator: Some(IrTerminator::Br {
+                    target: BlockId(7),
+                    span: sp(),
+                }),
+            }],
+            BuildProfile::Dev,
+        );
+        assert!(
+            verify_raw_module(&raw_bad_bb)
+                .iter()
+                .any(|d| d.kind == "ir_invalid_block_target")
+        );
+
+        let raw_non_bool = base_raw(
+            vec![IrBlock {
+                id: BlockId(0),
+                insts: vec![IrInst {
+                    result: Some(ValueId(0)),
+                    result_ty: IrType::I64,
+                    kind: IrInstKind::ConstInt {
+                        ty: IrType::I64,
+                        bits: 1,
+                    },
+                    span: sp(),
+                }],
+                terminator: Some(IrTerminator::CondBr {
+                    cond: ValueId(0),
+                    then_bb: BlockId(0),
+                    else_bb: BlockId(0),
+                    span: sp(),
+                }),
+            }],
+            BuildProfile::Dev,
+        );
+        assert!(
+            verify_raw_module(&raw_non_bool)
+                .iter()
+                .any(|d| d.kind == "ir_type_mismatch")
+        );
+
+        let raw_dbg_release = base_raw(
+            vec![IrBlock {
+                id: BlockId(0),
+                insts: vec![
+                    IrInst {
+                        result: Some(ValueId(0)),
+                        result_ty: IrType::I64,
+                        kind: IrInstKind::ConstInt {
+                            ty: IrType::I64,
+                            bits: 42,
+                        },
+                        span: sp(),
+                    },
+                    IrInst {
+                        result: Some(ValueId(1)),
+                        result_ty: IrType::I64,
+                        kind: IrInstKind::DbgPrint {
+                            label_id: StringId(0),
+                            ty_name_id: StringId(1),
+                            val: ValueId(0),
+                            val_ty: IrType::I64,
+                        },
+                        span: sp(),
+                    },
+                ],
+                terminator: Some(IrTerminator::Ret {
+                    value: None,
+                    span: sp(),
+                }),
+            }],
+            BuildProfile::Release,
+        );
+        assert!(
+            verify_raw_module(&raw_dbg_release)
+                .iter()
+                .any(|d| d.kind == "dbg_in_release_ir")
+        );
+    }
+}
