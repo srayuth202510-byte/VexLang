@@ -1,0 +1,120 @@
+# VexLang Phase 3 — Usability & Core Stdlib Contract
+
+เอกสารนี้ล็อกสัญญา Phase 3 ต่อยอดจาก [01-mvp.md](01-mvp.md) และ [02-safety.md](02-safety.md)
+โดยไม่รื้อการตัดสินใจ `D-001`–`D-017` และผูกกับ `D-018`–`D-024`
+
+## 1. Syntax Additions
+
+### 1.1 Generics (`[T]`) — `D-018`
+```vex
+type Box[T] struct { pub val T }
+func identity[T](x T) T { return x }
+func main() i32 {
+    b := Box[i64] { val: identity(42) }
+    return i32(b.val - 42)
+}
+```
+- ประกาศ generic ได้ทั้ง `type Name[T, U] struct`, `type Name[T] enum` และ `func name[T](...)`.
+- การเรียก generic function อนุมาน type argument จากอาร์กิวเมนต์แบบ structural unification; หากอนุมานไม่ได้หรือขัดกันคืน `E0212`.
+- specialization ภายในใช้ชื่อ deterministic `Name$i64` และต้องผ่าน ownership/exclusivity ราย specialization.
+- generic struct ต้องระบุ type argument ชัดเจนที่ชนิดตัวแปร/struct literal; ห้าม recursive instantiation ไม่สิ้นสุด (fail-closed `E0202`).
+
+### 1.2 Tagged Unions (`type ... enum`) — `D-018`
+```vex
+type Shape enum {
+    Unit
+    Circle(i64)
+    Rect(i64, i64)
+}
+func main() i32 {
+    s := Shape.Circle(7)
+    if s.tag == 1 { return 0 }
+    return 1
+}
+```
+- variant มีได้ทั้งแบบ unit และ tuple fields; ชื่อ variant ห้ามซ้ำ (`E0201`).
+- layout: reluctant tag `u8` ที่ offset 0, payload เริ่มที่ offset ที่จัดแนวแล้ว; ขนาด/aligned ตาม C layout.
+- `.tag` อ่านค่า `u32` (0 ตามลำดับ variant).
+
+### 1.3 Imports & Modules — `D-018`
+- `import "foo"` (ไฟล์ `foo.vex` เทียบ relative กับไฟล์ที่ import) และ `import "std/text"` (built-in/in-repo std).
+- โหลดเฉพาะ declaration ที่ `pub`; symbol ภายนอกอ้างด้วย `foo.Name`.
+- ตรวจ dependency graph แบบ deterministic; cycle ใดๆ คืน `E0230` พร้อม span ของ import ที่ปิดวงจร.
+- ไม่มี mutable global (`KL-003`).
+
+### 1.4 Dev Contracts — `D-015`/`D-018`
+```vex
+func ratio(x i64, d i64) i64
+    requires d > 0
+    ensures true
+{
+    return x / d
+}
+```
+- วางหลัง return type ก่อน `{`; มีได้หลาย clause.
+- dev build ตรวจ `requires` ตอนเข้าและ `ensures` ก่อน `return` ทุกจุด; false → panic `E0214` พร้อม span.
+- contract expression ต้องเป็น `bool` และมองเห็นพารามิเตอร์; `ensures` ที่อ้างตัวแปรท้องถิ่นให้รายงาน `E0201` (สัญญาอยู่ในขอบเขตพารามิเตอร์).
+- `vex inspect --json` แสดงข้อความ source ของ clause แต่ละรายการพร้อม span.
+- `--release` ไม่ instrument assertion แต่ยัง type-check expression.
+
+### 1.5 Pointer Cast — `D-024`
+```vex
+unsafe {
+    q := (*const i32)(p)
+}
+```
+- รองรับเฉพาะ pointer→pointer; ต้องอยู่ใน `unsafe`; ตรวจชนิดปลายทางอ้างถึงได้ (`*mut T`, `*const T`).
+
+## 2. Manifest, Lock & Capabilities — `D-019`
+`vex.toml` ตัวอย่าง:
+```toml
+name = "demo"
+version = "0.1.0"
+edition = "phase3"
+capabilities = ["ffi"]
+```
+- คีย์ที่รองรับ: `name`, `version`, `edition`, `capabilities`, `dependencies`, `[dependencies]` (`path = "..."` ต่อรายการ) — คีย์ไม่รู้จัก/ขาด `name`/`version` = `E0240`.
+- `vex.lock` canonical:
+```text
+version = 1
+package = "demo"
+manifest_sha256 = "<hex>"
+dependency = "<name> <tree_sha256> <file_count>"
+```
+ tree digest = SHA-256 ของรายการ `relative_path\0file_sha256\n` ที่เรียง path แบบ bytewise.
+- `--locked`: ต้องมี lock และ digest ตรงทั้ง manifest และ dependency tree; มิฉะนั้น `E0241` โดยไม่เขียนไฟล์.
+- capabilities ที่อนุญาต: `unsafe`, `ffi`, `os`, `net`, `clock` (ค่าเริ่มต้นว่าง). การใช้ `extern "C"` ต้องมี `ffi`, `unsafe { ... }` ต้องมี `unsafe`, `std/os` ต้องมี `os`, `std/net` ต้องมี `net`, `std/clock` ต้องมี `clock`; มิฉะนั้น `E0242`.
+- manifest-less single-file mode ทำงานแบบ original ได้ แต่ถ้าพบ `extern "C"`/`unsafe` ใน project mode ที่ประกาศ capabilities ต้องตรวจสิทธิ์.
+
+## 3. CLI Tooling — `D-020`/`D-021`
+- `vex fmt [file...]` / `--check` / `-w` / `--write`; `--check` return 1 เมื่อต้องจัดรูปแบบ; parse/lex error fail-closed; idempotent.
+- `vex inspect <file> --json` และ `vex inspect --unsafe --json` schema ตาม `D-020`; ทุก entry มี `file,line,col,byte_start,byte_end`.
+- `vex graph <file|dir> --json`: call graph + module graph; cycle → `ok:false` + `E0230`.
+- `vex test -f <name> --trace --format=json`: เพิ่ม `trace` ในแต่ละ case (`events` bounded 256, `dropped`), events เป็น metadata เท่านั้น; test schema หลัก stable.
+- pretty printers: `scripts/pretty/vex_gdb.py`, `scripts/pretty/vex_lldb.py`.
+
+## 4. Standard Library — `D-022`
+- Built-in module names: `std/io`, `std/collections`, `std/os`, `std/testing`, `std/text`, `std/net`, `std/clock`.
+- `std/text`: `utf8_byte_len(str) usize`, `utf8_codepoint_count(str) usize`, `utf8_grapheme_count(str) usize`, `grapheme_next(str, usize) usize`, `nfc(str) str`, `is_valid_utf8(str) bool`.
+- `std/io`: `print(str)`, `println(str)`, `eprint(str)` (libc-backed).
+- `std/testing`: `testing.T` (`Fail(str)`, `Assert(bool,str)`, `eq[T](T,T)`, `must[T,E](Result[T,E]) T` ผ่าน compiler built-in methods `t.eq(a,b)` และ `t.must(r)`).
+- `std/collections`: `Vec[T]` (`push`, `len`, `get`) และ `Map[K,V]` (`insert`, `get`, `len`) ผ่าน compiler intrinsics ที่ใช้ `@arena`/SlotMap.
+- `std/os`: `args() []str`, `getenv(str) Result[str,str]`, `exit(i32) void` — ต้องมี capability `os`.
+- `std/net` / `std/clock`: `clock.now_ms() u64` deterministic 0.. เพิ่มทีละ 1 ใน test runner; `net` เปิดเฉพาะมี capability `net` และยังคง fail-closed.
+- Thai grapheme/NFC: จัดลำดับ CCC ไทย/ละติน, compose คู่ base+mark ที่รู้จัก, นับ grapheme โดยรวม base + combining marks (ไทยบน/ล่าง/วรรณยุกต์/ทัณฑฆาต) เป็น cluster เดียว และไม่แยก `ำ`.
+
+## 5. Complete Thai Diagnostic Catalog
+ทุก error code ที่ระบบสร้างต้องมีคำอธิบาย EN/TH ใน `vex explain <code>` และ `--lang=th` ต้องมี `message_th` ที่ไม่ว่างทุก diagnostic; เพิ่ม `E0214`, `E0230`, `E0240`, `E0241`, `E0242`, `E0921` (trace/capability/contract/module errors).
+
+## 6. Acceptance Checklist
+- [ ] generic struct/function specialization ผ่าน `vex check` และ `vex run`
+- [ ] enum construction/layout/`.tag` ผ่าน IR verifier + JIT
+- [ ] circular import ถูกปฏิเสธ `E0230`
+- [ ] `vex.toml`/`vex.lock` deterministic + `--locked` fail-closed + capability checks `E0242`
+- [ ] `vex fmt` idempotent, คง comment/string, `--check` ทำงาน
+- [ ] `vex inspect --json`, `--unsafe --json`, `vex graph --json` schema ผ่าน JSON parse
+- [ ] `vex test -f ... --trace --format=json` มี trace metadata bounded และไม่มี payload `zero_on_free`
+- [ ] `std/text` Thai grapheme/NFC, `std/io`, `std/testing`, `std/collections`, `std/os`, `std/clock` ผ่าน tests
+- [ ] gdb/lldb pretty-printer scripts + self-test
+- [ ] tools/vexctl (Vex) + benchmark LOC/sec ที่วัดจริง
+- [ ] `make verify` + `make vac-check` PASS ทุก milestone

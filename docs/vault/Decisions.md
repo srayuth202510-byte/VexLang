@@ -1,4 +1,4 @@
-# VexLang — Architecture Decisions (`D-001`–`D-015`)
+# VexLang — Architecture Decisions (`D-001`–`D-024`)
 
 > ห้ามรื้อการตัดสินใจที่บันทึกไว้แล้ว หากเห็นว่าควรเปลี่ยน ให้เสนอเป็น decision ใหม่ต่อท้ายรายการ
 
@@ -106,3 +106,56 @@
 - **ตัดสินใจ:**
   1. พารามิเตอร์โหมด `let` เป็น immutable view ของผู้เรียก จึง **ห้าม** ส่งต่อไปยังตำแหน่ง `move` เมื่อชนิดของพารามิเตอร์นั้นเป็น non-Copy (`!ty.is_copy(structs)` เช่น `[]T`, `SlotMap[T]`, หรือ `struct` ที่มีฟิลด์ non-Copy) → คืน **`E0204`** (`cannot_move_let_param`) พร้อม `suggested_edits` แนะนำให้เปลี่ยนหัวฟังก์ชันเป็น `move <name> <Type>`
   2. พารามิเตอร์ `let` ที่เป็นชนิด **Copy** (เช่น `i32`, `Point`, `str`, `Handle[T]`) ยังคงอนุญาตให้ส่งเข้า `move` ได้เพราะเป็นการคัดลอกค่าโดยไม่ทำให้ค่าของผู้เรียกใช้ไม่ได้ (รักษาความเข้ากันได้กับโค้ดเดิม)
+
+## D-018 — Phase 3 Language Surface: Generics, Enums, Imports & Contracts
+- **สถานะ:** Accepted (Phase 3)
+- **ตัดสินใจ:**
+  1. **User Generics (`[T]`):** รองรับ generic `type Name[T] struct`, `type Name[T] enum` และ `func name[T](...)` โดยใช้ **monomorphization** ที่ระดับ `vex-sema` ก่อนส่ง AST ที่เป็น concrete ให้ Stage 2 Ownership และ `vex-ir`; ชื่อ specialization ภายในเป็น deterministic (`Name$u64`) ไม่เปิดเป็น symbol ที่ผู้ใช้ตั้งเอง; generic function ต้องอนุมาน type argument ได้จากอาร์กิวเมนต์อย่างชัดเจน มิฉะนั้น fail-closed (`E0212`)
+  2. **Tagged Unions (`enum`):** `type Name enum { Unit Variant(T1, T2) }` มี layout `{ tag: u8, payload: union สูงสุด }` ใน IR (`IrEnum`) สร้างด้วย `Name.Variant(args)` และอ่านแท็กด้วย `.tag` (`u32`); ทุก variant ต้องไม่ตั้งชื่อซ้ำและไม่มี type parameter ค้างหลัง monomorphization (`E0202`)
+  3. **Module System:** `import "path"` (relative `.vex` หรือ `std/<name>`) โหลดเฉพาะ `pub` symbols ออกนอกโมดูล และ **ปฏิเสธ circular dependency** ทุกกรณีด้วย `E0230` พร้อม `Span` ของ import ที่ทำให้เกิดวงจร; ไม่มี mutable global state (คง `KL-003`, ไม่เพิ่ม `var` ระดับบนสุด)
+  4. **Dev Function Contracts (`D-015`):** ฟังก์ชันระบุ `requires <expr>` และ `ensures <expr>` หลังชนิดคืนค่าได้หลายบรรทัด ตรวจเป็น runtime assertion ใน dev build ด้วย `E0214` และเก็บรายการสัญญาไว้ใน `vex inspect --json`; `--release` ไม่ตรวจ contract (ตาม `D-015` "dev build") แต่ยังคงตรวจ type ของ expression เสมอ
+  5. **Pointer Cast (`KL-005`):** รองรับ explicit cast `(*const T)(*mut_expr)` และ `(*mut T)(*const_expr)` ผ่าน syntax ชนิดในวงเล็บOnly นอกเหนือจาก cast ชนิดพื้นฐาน; ต้องอยู่ใน `unsafe { ... }` เพราะเป็นการแตะ raw pointer
+
+## D-019 — Project Manifest `vex.toml`, Deterministic `vex.lock` & Capabilities
+- **สถานะ:** Accepted (Phase 3)
+- **ตัดสินใจ:**
+  1. `vex.toml` เป็น TOML subset แบบ deterministic ที่ parser ภายใน (zero-dep) รองรับคีย์ `name`, `version`, `edition`, `capabilities = [...]`, `dependencies = [...]` และ sections `[capabilities]`/`[dependencies]` แบบรายการ; ข้อมูลผิดรูปแบบหรือคีย์ไม่รู้จักคืน `E0240` (fail-closed)
+  2. `vex.lock` เก็บ SHA-256 ของ **source tree ทั้งหมด** ของทุก dependency ในรูปแบบ canonical (เรียง path, hash ต่อ file + tree digest) และ hash ของ manifest; เขียน/ตรวจด้วย SHA-256 ที่ implement ภายใน workspace (zero-dep)
+  3. `--locked` บังคับให้ตรงกับ `vex.lock` เดิมทุกไบต์: ถ้า lock หาย, manifest เปลี่ยน หรือ digest ไม่ตรง → `E0241` และไม่แก้ไขไฟล์
+  4. **Capabilities (fail-closed, `P1`/`D-014`):** ค่าเริ่มต้น `allow = []`; การใช้ `unsafe`, `extern "C"`, `std/os`, `std/net`, `std/clock` ต้องมีสิทธิ์ใน `vex.toml` อย่างชัดเจน (`unsafe`, `ffi`, `os`, `net`, `clock`) มิฉะนั้น `E0242` พร้อม `suggested_edits`; `vex inspect --unsafe --json` รายงานทั้งที่ใช้และที่ได้รับอนุญาต
+
+## D-020 — Canonical `vex fmt`, `vex inspect` & `vex graph` Schemas
+- **สถานะ:** Accepted (Phase 3)
+- **ตัดสินใจ:**
+  1. `vex fmt [file...]` เป็น formatter เดียวแบบ zero-config: จัด indent 4 ช่อง, เว้นวรรค operator/`,`/`:` ตามแบบแผนเดียว, คงคอมเมนต์และ string literal ทุกตัว, รองรับ `--check` (exit 1 เมื่อต้องแก้, ไม่เขียนไฟล์) และ `-w/--write` (เขียนกลับ); ค่าเริ่มต้นพิมพ์ผลลัพธ์ไป stdout; ต้อง idempotent และ fail-closed เมื่อ lexer error
+  2. `vex inspect <file> --json` พ่น schema คงที่ `{ok,package,functions,structs,enums,contracts,capabilities,unsafe_blocks,spans}` โดยฟังก์ชันมี `{name,params,return,contracts,span}`, struct มี layout offset/size/align; `vex inspect --unsafe --json` เพิ่มรายการ unsafe/extern/`@arena(zero_on_free)` พร้อม `file:line:col` และ byte span
+  3. `vex graph <file|dir> --json` พ่น `{ok,nodes,edges,cycles}` จาก call graph ของ IR (`nodes` มี `name,kind,span`, `edges` มี `caller,callee,span`) และ module graph; ถ้าพบ module cycle ต้อง `ok:false` + `E0230` (ไม่ใช่ graph ที่ Declare ผ่าน)
+
+## D-021 — IR-Level Structured Trace (`--trace`) & Bounded Ring Buffer
+- **สถานะ:** Accepted (Phase 3)
+- **ตัดสินใจ:**
+  1. `vex test -f <name> --trace --format=json` (และ `vex run --trace`) instrument ที่ระดับ `vex-ir` ก่อน backend: ฟังก์ชัน `vex_ir::instrument_trace` เพิ่ม event `FuncEnter`/`FuncExit`/`Branch` (block id, function id, span) โดยไม่แตะค่าตัวแปรหรือ payload (`INH-002`)
+  2. runtime เก็บ event ใน fixed ring buffer ขนาด 256 รายการบน thread-local (zero hidden allocation ต่อ event; overflow รายงาน `dropped` แยก) และ **ห้ามบันทึกค่าภายใน `@arena(..., zero_on_free)`** เพราะ event มีเฉพาะ metadata
+  3. JSON test schema เดิมยังคงฟิลด์หลักทั้ง 8 (`ok,tests_discovered,tests_ran,passed,failed,skipped,cases,diagnostics`) และเพิ่ม `"trace"` ต่อ case เมื่อเปิด `--trace`: `{ "events": [...], "dropped": n }` โดยแต่ละ event มี `kind,function,block,file,line,col`
+  4. Pretty-printers อยู่ที่ `scripts/pretty/vex_gdb.py` และ `scripts/pretty/vex_lldb.py` (โหลดผ่าน `source`/`command script import`) แสดง `str` เป็น UTF-8, `[]T` เป็น `{ptr,len}`, `Result` เป็น tag+payload และ `SlotMap` เป็น metadata เท่านั้น
+
+## D-022 — Standard Library Surface (`std/text`, `std/io`, `std/os`, `std/collections`, `std/testing`) & Thai Text
+- **สถานะ:** Accepted (Phase 3)
+- **ตัดสินใจ:**
+  1. `std/text` ให้ฟังก์ชัน `utf8_byte_len`, `utf8_codepoint_count`, `utf8_grapheme_count`, `grapheme_next`, `nfc` และ `is_valid_utf8` โดย Thai Grapheme Cluster ใช้ขอบเขตอิง UAX #29 แบบตารางช่วงที่ครอบคลุม combining marks ไทย/ละติน และผลลัพธ์ `nfc` ต้อง normalize ภาษาไทย/ละตินและไม่แยก `ำ` (`U+0E33`)
+  2. `std/io` ให้ `print`, `println`, `eprint` (ผูกกับ libc ผ่าน runtime ที่ compiler รู้จัก) และ `read_line` แบบ fail-closed; `std/testing` คง `testing.T` (`Fail`, `Assert`) และเพิ่ม `t.eq`/`t.must` ตามตัวอย่าง Taste of Vex; `std/collections` มี `Vec[T]`/`Map[K,V]` แบบ `@arena`-friendly อย่างน้อย operation พื้นฐาน (`push`, `len`, `get`, `insert`); `std/os` เปิดเฉพาะเมื่อมี capability `os` (args/env/exit)
+  3. `std/net` และ `std/clock` มี modulus/capability declaration ชัดเจนและ fail-closed (`E0242` เมื่อไม่มีสิทธิ์); `std/clock` ให้ `now_ms` แบบ deterministic ใน test runner ผ่าน virtual clock
+  4. ข้อจำกัด Unicode: ตาราง NFC/grapheme ใน `std/text` ครอบคลุมช่วงไทย + ละตินพื้นฐานและ combining mark ที่ทดสอบ; ส่วนที่อยู่นอกตารางต้องคืนผลตาม Canonical Ordering ที่รู้จักโดยไม่ทำข้อมูลเสียหาย และบันทึกส่วนที่ยังไม่ครอบคลุมใน `KL-001` ให้ตรงความจริง
+
+## D-023 — Vex CLI, `vac-check --lang vex` Readiness & Compile-Throughput Baseline
+- **สถานะ:** Accepted (Phase 3)
+- **ตัดสินใจ:**
+  1. เพิ่มเครื่องมือ CLI ใช้งานจริงที่เขียนด้วยภาษา Vex ใน `tools/vexctl/` (manifest-aware build/test wrapper) พร้อม Makefile target `bench-compile` และ `vex-vac-check` readiness script; benchmark วัด LOC/sec จาก `vex check` จริงกับ fixture ขนาดคงที่และบันทึกผลที่วัดได้จริงใน `docs/benchmarks/phase3.md`
+  2. `scripts/vac-check-vex.sh` (มี `--self-test` ตาม `P5`) ตรวจว่า repo มีไฟล์ `*_test.vex`, `vex test --format=json` คืน Positive Evidence (`tests_ran > 0`, `ok: true`) และ golden fixture ผ่าน `vac-check --lang vex` เมื่อเครื่องมือมี; ไม่ผ่านต้อง exit non-zero fail-closed
+  3. คง schema/exit code เดิมของ CLI (`EXIT_COMPILE_ERROR=1`, `EXIT_USAGE=64`, `EXIT_SOFTWARE=70`) และอัปเดตเทสต์เดิมที่ล็อก `E0900` ของ `fmt` อย่างตั้งใจตาม Phase 3
+
+## D-024 — Pointer Cast Syntax & `slotmap_new(cap, zero_on_free)` (ปิด `KL-002`/`KL-005`)
+- **สถานะ:** Accepted (Phase 3)
+- **ตัดสินใจ:**
+  1. `slotmap_new(cap)` คงเดิม และรองรับ `slotmap_new(cap, zero_on_free)` (2 อาร์กิวเมนต์) โดยตั้ง flag `zero_on_free` ของ SlotMap โดยตรง; flag ต้องเป็น identifier `zero_on_free` เท่านั้น มิฉะนั้น `E0202`
+  2. pointer cast ใช้รูป `(*const T)(expr)` / `(*mut T)(expr)` (มีวงเล็บครอบชนิด pointer) แปลงได้เฉพาะ `*mut T -> *const T`, `*const T -> *mut T` (ต้องอยู่ใน `unsafe`) และ pointer ชนิดเดียวกัน; ห้ามตัวเลข→pointer หรือ pointer→ตัวเลขใน safe phase นี้ (`E0202`); ตรวจ ownership/region ตามกฎเดิม
