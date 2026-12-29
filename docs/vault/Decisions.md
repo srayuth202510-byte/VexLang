@@ -92,3 +92,11 @@
 - **สิ่งที่ปฏิเสธไม่นำมาใช้ (กัน scope creep):**
   - ไม่สร้าง Cubical Proof Assistant (`AnTT`) หรือ formal x86-64 machine-code verification (ขัดเป้าหมาย Go-level dev compile speed ตาม `D-001`)
   - ไม่เปลี่ยน `Result[T, E]` + `?` เป็น `fails { ... }` หรือเปลี่ยน syntax `let`/`inout`/`move` เป็น `view` (คง Go-style ตาม `D-002`, `D-004`, `D-013`)
+
+## D-016 — Local O(n) Type-Directed Region & Taint Propagation
+- **สถานะ:** Accepted (ปิด fail-open จากรีวิว Phase 2 โดยคงขอบเขต intra-function O(n) ตาม `D-004` และ `docs/spec/02-safety.md` §4.3)
+- **ตัดสินใจ:** ไม่ทำ interprocedural fixpoint / global borrow inference แต่ใช้กฎ Local O(n) Type-Directed ภายในฟังก์ชันเดียวดังนี้:
+  1. **Call Return Region Propagation (`E0209`):** การเรียกฟังก์ชันที่มีชนิดคืนค่าซึ่งเก็บการอ้างอิงได้ (`can_hold_region_ref`: `str`, `[]T`, `*const T`, `*mut T`, `SlotMap[T]`, `Result` ที่มีฝั่งใดฝั่งหนึ่งถือ ref ได้, หรือ `struct` ที่มีฟิลด์ดังกล่าว) จะสืบทอด `RegionTag` ที่ลึกที่สุดจากอาร์กิวเมนต์; ฟังก์ชันที่คืนค่า Copy scalar ล้วน (`i32`, `usize`, `bool`, `Handle[T]` ฯลฯ) ไม่สืบทอด `RegionTag` (คงกฎ §4.5)
+  2. **`inout` & `SlotMap.Insert` Region Escape (`E0209`):** หากเรียกฟังก์ชันโดยส่งอาร์กิวเมนต์ที่ติด `RegionTag` ร่วมกับพารามิเตอร์ `inout` ที่ชนิด `can_hold_region_ref` (หรือเรียก `m.Insert(...)` บน `SlotMap` ที่ประกาศนอก region) และตัวแปรรากของ `inout`/`SlotMap` ประกาศอยู่นอกขอบเขต `@arena` นั้น ให้คืน `E0209`; หากอยู่ในขอบเขตเดียวกันหรือลึกกว่า ให้สืบทอด `RegionTag` ไปยังตัวแปรรากนั้น
+  3. **`zero_on_free` Call Taint Propagation (`INH-002` / `E0221`):** การเรียกฟังก์ชันหรือเมธอดใดๆ ที่มีอาร์กิวเมนต์ (หรือ receiver) ติดแท็ก `zero_on_free` จะส่งต่อ taint ไปยังค่าคืนกลับและตัวแปรรากของพารามิเตอร์ `inout` ทุกตัว; ฟิลด์ metadata ล้วน (`.len`, `.is_ok`, `.is_err`, `.index`, `.generation`) ไม่ติด taint (ตรงกับตัวอย่าง `vex explain E0221`)
+  4. **Conservative Place Exclusivity (`E0204`):** `Index` (`s[i]`) และ `Deref` (`*p`) แมพกลับไปยังตัวแปรรากเพื่อตรวจ Exclusivity แบบ conservative; กรณี `inout` ที่ระบุ place รากไม่ได้ให้ fail-closed ด้วย `E0204` (`unverifiable_inout_place`) แทนการข้ามเงียบ

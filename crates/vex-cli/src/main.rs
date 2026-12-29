@@ -411,20 +411,6 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             };
-            if path.ends_with("_test.vex") {
-                let diag = *cli_err(
-                    "E0001",
-                    "test_file_not_buildable",
-                    format!("`vex build` skips test file `{path}`; run it with `vex test`"),
-                    format!("`vex build` ข้ามไฟล์เทสต์ `{path}` กรุณารันด้วย `vex test`"),
-                );
-                let to_stdout = parsed.format == OutputFormat::Json;
-                return (
-                    EXIT_USAGE,
-                    render_diagnostics(vec![diag], parsed.format, parsed.lang),
-                    to_stdout,
-                );
-            }
             let ir = match compile_to_ir(path, parsed.release) {
                 Ok(ir) => ir,
                 Err((code, diags)) => {

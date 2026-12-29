@@ -60,7 +60,7 @@ uint8_t __vex_panicked(void) {
     return 0;
 }
 
-#define VEX_MAX_ERR_TRACE 16
+#define VEX_MAX_PROP_TRACE 15
 
 typedef struct {
     const uint8_t *file_ptr;
@@ -70,12 +70,15 @@ typedef struct {
     uint8_t kind;
 } vex_err_trace_frame_t;
 
-static vex_err_trace_frame_t g_err_trace[VEX_MAX_ERR_TRACE];
+static uint8_t g_err_has_origin = 0;
+static vex_err_trace_frame_t g_err_origin;
+static vex_err_trace_frame_t g_err_prop[VEX_MAX_PROP_TRACE];
 static uint32_t g_err_head = 0;
 static uint32_t g_err_len = 0;
 static uint32_t g_err_dropped = 0;
 
 void __vex_err_trace_clear(void) {
+    g_err_has_origin = 0;
     g_err_head = 0;
     g_err_len = 0;
     g_err_dropped = 0;
@@ -91,23 +94,43 @@ void __vex_err_trace_push(
     f.line = line;
     f.col = col;
     f.kind = kind;
-    if (g_err_len < VEX_MAX_ERR_TRACE) {
-        g_err_trace[(g_err_head + g_err_len) % VEX_MAX_ERR_TRACE] = f;
+    if (kind == 0) {
+        g_err_origin = f;
+        g_err_has_origin = 1;
+        g_err_head = 0;
+        g_err_len = 0;
+        g_err_dropped = 0;
+    } else if (g_err_len < VEX_MAX_PROP_TRACE) {
+        g_err_prop[(g_err_head + g_err_len) % VEX_MAX_PROP_TRACE] = f;
         g_err_len += 1;
     } else {
-        g_err_trace[g_err_head] = f;
-        g_err_head = (g_err_head + 1) % VEX_MAX_ERR_TRACE;
+        g_err_prop[g_err_head] = f;
+        g_err_head = (g_err_head + 1) % VEX_MAX_PROP_TRACE;
         g_err_dropped += 1;
     }
 }
 
 void __vex_err_trace_report(void) {
-    fprintf(stderr, "error[E0910]: unhandled `Err` returned from `main`\n");
+    int th = vex_use_thai();
+    if (th) {
+        fprintf(stderr, "error[E0910]: ฟังก์ชัน `main` คืนค่า `Err` ที่ยังไม่ได้จัดการ\n");
+    } else {
+        fprintf(stderr, "error[E0910]: unhandled `Err` returned from `main`\n");
+    }
+    if (g_err_has_origin) {
+        fprintf(stderr, "  at %.*s:%u:%u (Err)\n",
+            (int)g_err_origin.file_len, (const char *)g_err_origin.file_ptr,
+            (unsigned)g_err_origin.line, (unsigned)g_err_origin.col);
+    }
     if (g_err_dropped > 0) {
-        fprintf(stderr, "  ... (%u older frames dropped)\n", (unsigned)g_err_dropped);
+        if (th) {
+            fprintf(stderr, "  ... (ละเว้นเฟรมเก่ากว่า %u เฟรม)\n", (unsigned)g_err_dropped);
+        } else {
+            fprintf(stderr, "  ... (%u older frames dropped)\n", (unsigned)g_err_dropped);
+        }
     }
     for (uint32_t i = 0; i < g_err_len; i++) {
-        vex_err_trace_frame_t f = g_err_trace[(g_err_head + i) % VEX_MAX_ERR_TRACE];
+        vex_err_trace_frame_t f = g_err_prop[(g_err_head + i) % VEX_MAX_PROP_TRACE];
         const char *label = (f.kind == 0) ? "Err" : "?";
         fprintf(stderr, "  at %.*s:%u:%u (%s)\n",
             (int)f.file_len, (const char *)f.file_ptr,

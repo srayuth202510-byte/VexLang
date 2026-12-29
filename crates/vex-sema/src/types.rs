@@ -123,12 +123,6 @@ impl Type {
         self.is_int() || self.is_float()
     }
 
-    /// ตรวจว่าเป็น raw pointer หรือไม่
-    #[must_use]
-    pub const fn is_pointer(&self) -> bool {
-        matches!(self, Self::ConstPtr(_) | Self::MutPtr(_))
-    }
-
     /// ตรวจว่าค่าจำนวนเต็มไม่ติดลบ `val` อยู่ในช่วงของชนิดเป้าหมายหรือไม่
     #[must_use]
     pub const fn fits_u64_literal(&self, val: u64) -> bool {
@@ -167,11 +161,41 @@ impl Type {
         if matches!(from, Self::Bool) && to.is_int() {
             return true;
         }
-        // แปลงระหว่าง pointer ด้วยกันได้ (ผู้เรียกยังต้องอยู่ใน unsafe หาก deref)
-        if from.is_pointer() && to.is_pointer() {
-            return true;
-        }
         false
+    }
+
+    /// ตรวจว่าชนิดนี้สามารถเก็บการอ้างอิงที่ผูกกับ `@arena` ได้หรือไม่ (Local O(n) Type-Directed Rule, `D-016`)
+    #[must_use]
+    pub fn can_hold_region_ref(&self, structs: &BTreeMap<String, StructInfo>) -> bool {
+        match self {
+            Self::Str | Self::Slice(_) | Self::ConstPtr(_) | Self::MutPtr(_) | Self::SlotMap(_) => {
+                true
+            }
+            Self::Result { ok, err } => {
+                ok.can_hold_region_ref(structs) || err.can_hold_region_ref(structs)
+            }
+            Self::Struct(name) => structs.get(name).is_some_and(|info| {
+                info.fields
+                    .iter()
+                    .any(|f| f.ty.can_hold_region_ref(structs))
+            }),
+            Self::I8
+            | Self::I16
+            | Self::I32
+            | Self::I64
+            | Self::Isize
+            | Self::U8
+            | Self::U16
+            | Self::U32
+            | Self::U64
+            | Self::Usize
+            | Self::F32
+            | Self::F64
+            | Self::Bool
+            | Self::Void
+            | Self::Handle(_)
+            | Self::TestingT => false,
+        }
     }
 
     /// ตรวจว่าเป็นชนิด Copy หรือไม่ตาม `docs/spec/02-safety.md` §4.2

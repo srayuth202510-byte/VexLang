@@ -1439,6 +1439,30 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 let elem_ptr = self.builder.ins().iadd(ptr, off);
                 self.emit_load_ty(elem_ptr, *elem_ty, &inst.span)?
             }
+            IrInstKind::SliceIndexAddr {
+                slice,
+                index,
+                elem_ty,
+            } => {
+                let (ptr, len) = self.str_pair(*slice, &inst.span)?;
+                let idx = self.scalar(*index, &inst.span)?;
+                let oob = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+                self.emit_check_or_continue(
+                    oob,
+                    "slice index out of bounds",
+                    "ดัชนีของ slice เกินขอบเขต",
+                    &inst.span,
+                )?;
+                let (elem_size, _) =
+                    elem_ty.size_and_align_with(self.ir.structs(), self.ir.results());
+                let elem_sz_val = self.builder.ins().iconst(self.ptr_ty, i64::from(elem_size));
+                let off = self.builder.ins().imul(idx, elem_sz_val);
+                let elem_ptr = self.builder.ins().iadd(ptr, off);
+                LoweredVal::Scalar(elem_ptr)
+            }
             IrInstKind::SliceIndexStore {
                 slice,
                 index,

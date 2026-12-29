@@ -1,0 +1,30 @@
+package main
+
+func f00() Result[void, str] {
+    return Err("VEX_ERR_PAYLOAD_SECRET_77")
+}
+
+func f01() Result[void, str] { f00()?; return Ok() }
+func f02() Result[void, str] { f01()?; return Ok() }
+func f03() Result[void, str] { f02()?; return Ok() }
+func f04() Result[void, str] { f03()?; return Ok() }
+func f05() Result[void, str] { f04()?; return Ok() }
+func f06() Result[void, str] { f05()?; return Ok() }
+func f07() Result[void, str] { f06()?; return Ok() }
+func f08() Result[void, str] { f07()?; return Ok() }
+func f09() Result[void, str] { f08()?; return Ok() }
+func f10() Result[void, str] { f09()?; return Ok() }
+func f11() Result[void, str] { f10()?; return Ok() }
+func f12() Result[void, str] { f11()?; return Ok() }
+func f13() Result[void, str] { f12()?; return Ok() }
+func f14() Result[void, str] { f13()?; return Ok() }
+func f15() Result[void, str] { f14()?; return Ok() }
+func f16() Result[void, str] { f15()?; return Ok() }
+func f17() Result[void, str] { f16()?; return Ok() }
+func f18() Result[void, str] { f17()?; return Ok() }
+func f19() Result[void, str] { f18()?; return Ok() }
+
+pub func main() Result[void, str] {
+    f19()?
+    return Ok()
+}

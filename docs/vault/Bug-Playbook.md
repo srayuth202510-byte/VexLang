@@ -42,3 +42,34 @@
   - แทนที่ `is_mutable_place` ด้วย `check_place(&mut self, expr) -> Option<(Type, bool)>` เป็นแหล่งความจริงเดียวสำหรับทั้ง `check_assign_target` และ `UnaryOp::AddrOf` (คืน `mutable = true` เฉพาะ `Type::MutPtr(_)`)
   - เพิ่มการตรวจ `redeclared_variable` (`E0201`) ใน `Stmt::VarDecl` ให้ตรงกับ `ShortVarDecl`
   - เพิ่ม regression unit tests (`const_ptr_cannot_mutate_field_or_launder_to_mut`, `duplicate_var_in_same_scope_fails_e0201`) ใน `crates/vex-sema/src/lib.rs`
+
+## BUG-003 — Region Escape & `zero_on_free` Taint หลุดผ่าน Call และ `inout` (`P1`, `INH-002`)
+- **อาการ:**
+  1. `return echo(s)` และ `return Ok(echo(s))` บนค่าจาก `@arena` ผ่าน `vex check` แล้วเกิด UAF ใน runtime
+  2. `dbg(echo(secret))` บนข้อมูลจาก `@arena(..., zero_on_free)` ผ่าน `vex check` แล้วพิมพ์ค่าลับออก `stderr` (`INH-002`)
+  3. `stash(inout escaped, s)` หรือ `outer_map.Insert(s)` ส่งค่าจาก `@arena` ออกไปยังตัวแปรนอกขอบเขตได้โดยไม่ติด `E0209`
+- **สาเหตุ:** `expr_escape_region` และ `expr_zero_on_free_tainted` ไม่ propagate ผ่านฟังก์ชัน/เมธอดทั่วไป และ `check_call` ไม่ตรวจ `inout` / `SlotMap.Insert` กับ `RegionTag` ของอาร์กิวเมนต์
+- **การแก้ไข (`D-016`):**
+  - เพิ่ม `Type::can_hold_region_ref` และใช้ Local O(n) Type-Directed propagation ใน `crates/vex-sema/src/ownership.rs`
+  - Propagate `zero_on_free_tainted` ผ่านทุก call/method และ `inout` root var โดยยกเว้นเฉพาะ metadata fields (`.len`, `.is_ok`, `.is_err`, `.index`, `.generation`)
+  - เพิ่ม unit tests และ fixtures `arena_escape_via_call.vex`, `arena_escape_via_inout.vex`, `dbg_zero_on_free_via_call.vex`
+
+## BUG-004 — Exclusivity ข้าม `Index`/`Deref` เงียบ และ `lower_place_addr` ขาด `SliceIndexAddr` (`P1`)
+- **อาการ:**
+  1. `f(inout s[i], inout s[i])` และ `f(inout *p, inout *p)` ผ่าน `vex check` โดยไม่ยิง `E0204`
+  2. `lower_place_addr` ใน `crates/vex-ir/src/lower.rs` ไม่มีแขน `ExprKind::Index` ทำให้ `bump(inout s[i])` คัดลอกลง `$addr_tmp` แทนการแก้สมาชิกจริงใน slice
+- **สาเหตุ:** `extract_place_path` คืน `None` ให้ `Index`/`Deref` แล้ว `check_call` ข้ามเงียบ และ IR ไม่มีคำสั่งคืนที่อยู่ของสมาชิก slice
+- **การแก้ไข:**
+  - ขยาย `extract_place_path` ให้แมพ `Index`/`Deref` กลับไปยังตัวแปรรากแบบ conservative, ปฏิเสธ partial `move` บน `Index`/`Deref`, และ fail-closed ด้วย `E0204` เมื่อ unresolved `inout` place
+  - เพิ่ม `IrInstKind::SliceIndexAddr` พร้อม verifier และ lowering ใน Cranelift backend
+  - เพิ่ม fixtures `exclusivity_slice_index_alias.vex`, `exclusivity_deref_alias.vex` และ `tests/spec/inout_slice_index_mut.vex`
+
+## BUG-005 — `vex run` ไม่เคารพ `--format=json`/`--lang=th` ตอน `main` คืน `Err` และ Trace เขี่ยเฟรม `Err` ทิ้งก่อน
+- **อาการ:**
+  1. `vex run` ที่ `main` คืน `Err(...)` พิมพ์ข้อความภาษาอังกฤษคงที่ลง `stderr` โดยตรง ทำให้ `--format=json` ได้ `stdout` ว่าง และ `--lang=th` ไม่ถูกใช้
+  2. เมื่อ chain การส่งต่อ `?` ยาวเกิน 16 เฟรม เฟรมต้นทาง `(Err)` ถูก evict ทิ้งก่อนใน ring buffer
+- **สาเหตุ:** `vex_err_trace_report_jit` เขียนลง `stderr` แทนการบันทึกเป็น `Diagnostic` ใน `LAST_PANIC`, และ ring buffer ใช้ buffer เดียวแทนการปักหมุดเฟรม `Err` แยกจากเฟรม `?`
+- **การแก้ไข:**
+  - ปักหมุด `origin` (`Err`) ไว้ที่ slot 0 และใช้ 15-slot ring buffer สำหรับเฟรม `?` (รวม 16 เฟรม) ทั้งใน `runtime.rs` และ C99 shim (`object.rs`)
+  - ให้ `vex_err_trace_report_jit` บันทึก `Diagnostic` (`E0910`, EN/TH, zero payload ตาม `INH-002`) ลง `LAST_PANIC` เพื่อให้ `vex-cli` เรนเดอร์ผ่าน `render_diagnostics`
+  - เพิ่ม `--lang=th` (`vex_use_thai()`) ใน `__vex_err_trace_report` ของ AOT C99 shim และเพิ่ม golden spec `tests/spec/err_trace_overflow_pin_origin.vex`

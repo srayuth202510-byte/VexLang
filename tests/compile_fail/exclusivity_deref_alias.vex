@@ -1,0 +1,16 @@
+package main
+
+func swap_i32(inout a i32, inout b i32) {
+    tmp := a
+    a = b
+    b = tmp
+}
+
+pub func main() i32 {
+    var x i32 = 1
+    p := &x
+    unsafe {
+        swap_i32(inout *p, inout *p)
+    }
+    return x
+}

@@ -146,6 +146,10 @@ Ast<Unchecked> ──vex_sema::typecheck() (private)──► TypeCheckedAst (pr
   - ทุกบล็อก `@arena(...)` สร้าง `RegionId(k)` และค่าทุกตัวที่จองในบล็อกนั้น (`[]T`, arena-backed `str`, struct ที่บรรจุ slice/pointer จาก arena `k`) ถูกติดป้าย region `k`
   - **ห้าม** `return` ค่าที่ติดป้าย `RegionId(k)` ออกนอกขอบเขต `@arena` `k` → **`E0209`** (`arena_escape`)
   - **ห้าม** assign ค่าที่ติดป้าย `RegionId(k)` ให้ตัวแปร `var` ที่ประกาศอยู่นอกบล็อก `@arena` `k` → **`E0209`**
+  - **Local O(n) Type-Directed Call Rules (`D-016`):**
+    - การเรียกฟังก์ชันที่คืนชนิด `can_hold_region_ref` (`str`, `[]T`, raw pointer, `SlotMap[T]`, `Result`/`struct` ที่บรรจุชนิดเหล่านี้) จะสืบทอด `RegionId` ที่ลึกที่สุดจากอาร์กิวเมนต์; ฟังก์ชันที่คืน Copy scalar ล้วน (`i32`, `usize`, `bool`, `Handle[T]`) ไม่สืบทอด
+    - การส่งอาร์กิวเมนต์ที่ติด `RegionId(k)` คู่กับพารามิเตอร์ `inout` ซึ่งชนิด `can_hold_region_ref` (หรือ `m.Insert(...)` บน `SlotMap` ที่อยู่นอก region `k`) หากตัวแปรรากประกาศอยู่นอกขอบเขต `@arena` `k` → **`E0209`**
+    - การตรวจ Exclusivity ของอาร์กิวเมนต์ `inout`/`move` แมพ `s[i]` และ `*p` กลับไปยังตัวแปรรากแบบ conservative; หากระบุ place รากของ `inout` ไม่ได้ให้ fail-closed ด้วย **`E0204`**
   - **อนุญาต** ให้คืนค่า **Copy scalar** ที่คำนวณจากข้อมูลใน arena ได้ (เช่น `return Ok(token.len == 64)` หรือ `return sum`)
 
 ### 4.6 Mandatory `suggested_edits` (`P4`)
@@ -176,6 +180,7 @@ Ast<Unchecked> ──vex_sema::typecheck() (private)──► TypeCheckedAst (pr
   - `region_id`, `file`, `line`, `col`, `capacity_bytes`, `used_bytes`, `peak_bytes`, `zero_on_free: bool`
 - **ห้ามเด็ดขาด:** ห้าม dump เนื้อหาไบต์, สตริง, หรือค่าของตัวแปรภายใน `@arena(..., zero_on_free)`
 - **ข้อห้ามระดับคอมไพเลอร์ (`E0221`):** ห้ามเรียก `dbg(expr)` บนนิพจน์ที่ติดป้าย region ของ `@arena(..., zero_on_free)` ใน `vex-sema` เพื่อกันเผลอพิมพ์ข้อมูลลับออก `stderr`
+  - **การส่งต่อ taint แบบ Local O(n) (`D-016`):** การเรียกฟังก์ชัน/เมธอดใดๆ ที่รับอาร์กิวเมนต์ (หรือ receiver) จาก `zero_on_free` จะส่งต่อ taint ไปยังค่าคืนกลับและตัวแปรรากของพารามิเตอร์ `inout`; ฟิลด์ metadata ล้วน (`.len`, `.is_ok`, `.is_err`, `.index`, `.generation`) ไม่ติด taint จึงใช้ `dbg(secret.len)` ได้
 
 ### 5.3 `SlotMap[T]` & `Handle[T]` (Generational Index)
 - **`Handle[T]`:** `{ index: u32, generation: u32 }` (8 bytes, Copy, ไม่ถือ raw pointer จึงเก็บใน struct และส่งข้าม scope ได้ปลอดภัย)

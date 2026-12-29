@@ -1,0 +1,17 @@
+package main
+
+func echo(s []i32) []i32 {
+    return s
+}
+
+func make_slice() []i32 {
+    @arena(1KB) {
+        var s []i32 = arena_alloc(4)
+        return echo(s)
+    }
+}
+
+pub func main() i32 {
+    _ = make_slice()
+    return 0
+}

@@ -709,6 +709,15 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, *elem_ty, span, "SliceIndex.result");
             }
+            IrInstKind::SliceIndexAddr { slice, index, .. } => {
+                if let Some(st) = self.check_value_use(ctx, *slice, b_idx, use_pos, span) {
+                    self.verify_type_eq(st, IrType::Slice, span, "SliceIndexAddr.slice");
+                }
+                if let Some(it) = self.check_value_use(ctx, *index, b_idx, use_pos, span) {
+                    self.verify_type_eq(it, IrType::Usize, span, "SliceIndexAddr.index");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Ptr, span, "SliceIndexAddr.result");
+            }
             IrInstKind::SliceIndexStore {
                 slice,
                 index,

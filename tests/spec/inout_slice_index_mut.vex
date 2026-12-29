@@ -1,0 +1,18 @@
+package main
+
+func bump(inout x i32) {
+    x = x + 10
+}
+
+pub func main() i32 {
+    var out i32 = 0
+    @arena(1KB) {
+        var s []i32 = arena_alloc(4)
+        s[0] = 5
+        s[1] = 32
+        s[2] = 7
+        bump(inout s[1])
+        out = s[1]
+    }
+    return out
+}

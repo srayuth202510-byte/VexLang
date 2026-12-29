@@ -2932,4 +2932,198 @@ func bad() Result[void, str] {
         let errs = check_src(dbg_sm, CheckOptions::dev()).unwrap_err();
         assert_eq!(errs[0].code, "E0221");
     }
+
+    #[test]
+    fn arena_escape_via_call_rejected_but_copy_scalar_allowed() {
+        let esc_call = r#"package main
+func echo(s []i32) []i32 {
+    return s
+}
+func bad() []i32 {
+    @arena(1KB) {
+        var s []i32 = arena_alloc(4)
+        return echo(s)
+    }
+}
+"#;
+        let errs = check_src(esc_call, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        let esc_ok_wrap = r#"package main
+func echo(s []i32) []i32 {
+    return s
+}
+func bad() Result[[]i32, str] {
+    @arena(1KB) {
+        var s []i32 = arena_alloc(4)
+        return Ok(echo(s))
+    }
+}
+"#;
+        let errs = check_src(esc_ok_wrap, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        // Copy scalar (usize / i64 / bool / Handle) คืนออกนอก @arena ได้ (`D-016` / §4.5)
+        let scalar_ok = r#"package main
+func measure(s []i32) usize {
+    return s.len
+}
+func good() usize {
+    @arena(1KB) {
+        var s []i32 = arena_alloc(4)
+        return measure(s)
+    }
+}
+"#;
+        assert!(check_src(scalar_ok, CheckOptions::dev()).is_ok());
+    }
+
+    #[test]
+    fn zero_on_free_taint_propagates_through_call_and_inout_but_len_allowed() {
+        let dbg_call = r#"package main
+func echo_str(s str) str {
+    return s
+}
+func bad() {
+    @arena(1KB, zero_on_free) {
+        secret := arena_str("tok")
+        _ = dbg(echo_str(secret))
+    }
+}
+"#;
+        let errs = check_src(dbg_call, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0221");
+
+        let dbg_inout = r#"package main
+func stash(inout out str, s str) {
+    out = s
+}
+func bad() {
+    @arena(1KB, zero_on_free) {
+        secret := arena_str("tok")
+        var out str = ""
+        stash(inout out, secret)
+        _ = dbg(out)
+    }
+}
+"#;
+        let errs = check_src(dbg_inout, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0221");
+
+        // metadata `.len` ไม่ติด taint (สอดคล้องกับ `vex explain E0221`)
+        let dbg_len_ok = r#"package main
+func good() {
+    @arena(1KB, zero_on_free) {
+        secret := arena_str("tok")
+        _ = dbg(secret.len)
+    }
+}
+"#;
+        assert!(check_src(dbg_len_ok, CheckOptions::dev()).is_ok());
+    }
+
+    #[test]
+    fn arena_escape_via_inout_and_slotmap_insert_rejected() {
+        let esc_inout = r#"package main
+func stash(inout out str, s str) {
+    out = s
+}
+func bad() {
+    var escaped str = ""
+    @arena(1KB) {
+        s := arena_str("temp")
+        stash(inout escaped, s)
+    }
+    _ = escaped
+}
+"#;
+        let errs = check_src(esc_inout, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        let esc_slotmap = r#"package main
+func bad() {
+    var m SlotMap[str] = slotmap_new(4)
+    @arena(1KB) {
+        s := arena_str("temp")
+        _ = m.Insert(s)
+    }
+}
+"#;
+        let errs = check_src(esc_slotmap, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+        assert!(!errs[0].suggested_edits.is_empty());
+    }
+
+    #[test]
+    fn exclusivity_rejects_slice_index_and_deref_aliasing() {
+        let slice_same = r#"package main
+func swap_i32(inout a i32, inout b i32) {
+    tmp := a
+    a = b
+    b = tmp
+}
+func bad() {
+    @arena(1KB) {
+        var s []i32 = arena_alloc(4)
+        swap_i32(inout s[0], inout s[0])
+    }
+}
+"#;
+        let errs = check_src(slice_same, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0204");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        let slice_diff_idx = r#"package main
+func swap_i32(inout a i32, inout b i32) {
+    tmp := a
+    a = b
+    b = tmp
+}
+func bad() {
+    @arena(1KB) {
+        var s []i32 = arena_alloc(4)
+        swap_i32(inout s[0], inout s[1])
+    }
+}
+"#;
+        let errs = check_src(slice_diff_idx, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0204");
+
+        let deref_same = r#"package main
+func swap_i32(inout a i32, inout b i32) {
+    tmp := a
+    a = b
+    b = tmp
+}
+func bad() {
+    var x i32 = 1
+    p := &x
+    unsafe {
+        swap_i32(inout *p, inout *p)
+    }
+}
+"#;
+        let errs = check_src(deref_same, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0204");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        let disjoint_ok = r#"package main
+func swap_i32(inout a i32, inout b i32) {
+    tmp := a
+    a = b
+    b = tmp
+}
+func good() {
+    var other i32 = 2
+    @arena(1KB) {
+        var s []i32 = arena_alloc(4)
+        swap_i32(inout s[0], inout other)
+    }
+}
+"#;
+        assert!(check_src(disjoint_ok, CheckOptions::dev()).is_ok());
+    }
 }

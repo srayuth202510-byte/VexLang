@@ -1084,6 +1084,29 @@ impl<'m> FnLowerer<'m> {
                 );
                 Some((addr, finfo.ty.clone(), f_ir))
             }
+            ExprKind::Index { base, index } => {
+                let (base_val, base_sema, _) = self.lower_expr(base, None)?;
+                let Type::Slice(elem) = base_sema else {
+                    self.module.emit(
+                        &expr.span,
+                        "cannot take address of non-slice index",
+                        "ไม่สามารถหาที่อยู่ของ index ที่ไม่ใช่ slice ได้",
+                    );
+                    return None;
+                };
+                let (idx_val, _, _) = self.lower_expr(index, Some(&Type::Usize))?;
+                let elem_ir = self.module.sema_to_ir(&elem, &expr.span)?;
+                let addr = self.emit_val(
+                    IrType::Ptr,
+                    IrInstKind::SliceIndexAddr {
+                        slice: base_val,
+                        index: idx_val,
+                        elem_ty: elem_ir,
+                    },
+                    expr.span.clone(),
+                );
+                Some((addr, *elem, elem_ir))
+            }
             ExprKind::Unary {
                 op: UnaryOp::Deref,
                 operand,

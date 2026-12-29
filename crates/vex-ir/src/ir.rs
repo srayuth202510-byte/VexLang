@@ -406,6 +406,12 @@ pub enum IrInstKind {
         index: ValueId,
         elem_ty: IrType,
     },
+    /// คืน address ของสมาชิก `slice[index]` พร้อม bounds check (`E0910`) สำหรับส่ง `inout s[i]`
+    SliceIndexAddr {
+        slice: ValueId,
+        index: ValueId,
+        elem_ty: IrType,
+    },
     /// เขียนค่าลงสมาชิก `slice[index]` พร้อม bounds check (`E0910`)
     SliceIndexStore {
         slice: ValueId,
