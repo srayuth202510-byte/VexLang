@@ -55,6 +55,7 @@ thread_local! {
     static ERR_TRACE: RefCell<ErrTraceBuffer> = const { RefCell::new(ErrTraceBuffer::new()) };
     static TRACE_ARENA: Cell<bool> = const { Cell::new(false) };
     static ACTIVE_ARENAS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_SLOTMAPS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 /// ล้าง Error Return Trace ring buffer ก่อนรันรอบใหม่
@@ -155,8 +156,8 @@ pub(crate) extern "C" fn vex_panicked() -> u8 {
 
 /// บันทึก runtime panic พร้อม `Span` จริงจากซอร์สโค้ดลง `LAST_PANIC`
 pub(crate) extern "C" fn vex_panic_jit(
-    _code_ptr: *const u8,
-    _code_len: u64,
+    code_ptr: *const u8,
+    code_len: u64,
     msg_en_ptr: *const u8,
     msg_en_len: u64,
     msg_th_ptr: *const u8,
@@ -169,16 +170,22 @@ pub(crate) extern "C" fn vex_panic_jit(
     byte_end: u64,
 ) {
     // SAFETY: ข้อความ error และชื่อไฟล์ทั้งหมดมาจาก static rodata ที่ Cranelift emit ในโมดูลเดียวกัน
-    let (msg_en, msg_th, file) = unsafe {
+    let (code_str, msg_en, msg_th, file) = unsafe {
         (
+            slice_str(code_ptr, code_len),
             slice_str(msg_en_ptr, msg_en_len),
             slice_str(msg_th_ptr, msg_th_len),
             slice_str(file_ptr, file_len),
         )
     };
+    let (code, kind) = if code_str == "E0911" {
+        ("E0911", "stale_slotmap_handle")
+    } else {
+        ("E0910", "runtime_panic")
+    };
     let diag = Diagnostic {
-        code: "E0910",
-        kind: "runtime_panic",
+        code,
+        kind,
         severity: Severity::Error,
         span: Some(Span {
             file: file.to_string(),
@@ -698,4 +705,330 @@ pub(crate) extern "C" fn vex_arena_exit_jit(
         peak: arena.peak,
         zero_on_free: zof,
     });
+}
+
+#[derive(Clone)]
+struct SlotOrigin {
+    file: String,
+    line: u32,
+    col: u32,
+}
+
+impl SlotOrigin {
+    const fn empty() -> Self {
+        Self {
+            file: String::new(),
+            line: 0,
+            col: 0,
+        }
+    }
+
+    fn display(&self) -> String {
+        if self.file.is_empty() {
+            "<unknown>".to_string()
+        } else {
+            format!("{}:{}:{}", self.file, self.line, self.col)
+        }
+    }
+}
+
+struct SlotMeta {
+    occupied: bool,
+    generation: u32,
+    created_at: SlotOrigin,
+    removed_at: SlotOrigin,
+}
+
+/// โครงสร้าง `SlotMap[T]` ฝั่ง JIT พร้อม generational index และ origin metadata (`E0911`)
+///
+/// ห้ามเก็บหรือพิมพ์ค่า payload `T` ลง diagnostic เมื่อเกิด stale handle (`INH-002`)
+struct JitSlotMap {
+    data: Vec<u8>,
+    slots: Vec<SlotMeta>,
+    free_list: Vec<u32>,
+    cap: u32,
+    len: u64,
+    stride: usize,
+    elem_size: usize,
+    zero_on_free: bool,
+}
+
+/// ล้างและคืน `SlotMap` ที่ยังค้างอยู่กรณี runtime panic ข้าม `SlotMapFree`
+pub(crate) fn cleanup_leaked_slotmaps() {
+    let pending: Vec<usize> = ACTIVE_SLOTMAPS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    for raw in pending {
+        // SAFETY: pointer มาจาก `Box::into_raw(Box::new(JitSlotMap { ... }))` และยังไม่ถูกคืน
+        let mut sm = unsafe { Box::from_raw(raw as *mut JitSlotMap) };
+        if sm.zero_on_free {
+            let len = sm.data.len();
+            volatile_zero_wipe(&mut sm.data, len);
+        }
+    }
+}
+
+fn next_generation(cur: u32) -> u32 {
+    let next = cur.wrapping_add(1);
+    if next == 0 { 1 } else { next }
+}
+
+/// สร้าง `SlotMap[T]` ใหม่ฝั่ง JIT
+pub(crate) extern "C" fn vex_slotmap_new_jit(
+    cap: u64,
+    elem_size: u64,
+    elem_align: u64,
+    zero_on_free: u8,
+) -> *mut u8 {
+    let Ok(cap_u32) = u32::try_from(cap.max(1)) else {
+        return std::ptr::null_mut();
+    };
+    let esz = usize::try_from(elem_size).unwrap_or(0);
+    let eal = usize::try_from(elem_align.max(1)).unwrap_or(1);
+    let rem = esz % eal;
+    let Some(stride) = (if rem == 0 {
+        Some(esz)
+    } else {
+        esz.checked_add(eal - rem)
+    }) else {
+        return std::ptr::null_mut();
+    };
+    let stride = stride.max(1);
+    let Some(total_bytes) = (cap_u32 as usize).checked_mul(stride) else {
+        return std::ptr::null_mut();
+    };
+
+    let mut data = Vec::new();
+    if data.try_reserve_exact(total_bytes).is_err() {
+        return std::ptr::null_mut();
+    }
+    data.resize(total_bytes, 0);
+
+    let mut slots = Vec::with_capacity(cap_u32 as usize);
+    let mut free_list = Vec::with_capacity(cap_u32 as usize);
+    for idx in (0..cap_u32).rev() {
+        free_list.push(idx);
+    }
+    for _ in 0..cap_u32 {
+        slots.push(SlotMeta {
+            occupied: false,
+            generation: 1,
+            created_at: SlotOrigin::empty(),
+            removed_at: SlotOrigin::empty(),
+        });
+    }
+
+    let sm = Box::new(JitSlotMap {
+        data,
+        slots,
+        free_list,
+        cap: cap_u32,
+        len: 0,
+        stride,
+        elem_size: esz,
+        zero_on_free: zero_on_free != 0,
+    });
+    let raw = Box::into_raw(sm);
+    ACTIVE_SLOTMAPS.with(|slot| slot.borrow_mut().push(raw as usize));
+    raw.cast::<u8>()
+}
+
+/// แทรกค่าลง `SlotMap[T]` และคืน generational handle (`0` เมื่อเต็ม)
+pub(crate) extern "C" fn vex_slotmap_insert_jit(
+    map: *mut u8,
+    val_ptr: *const u8,
+    file_ptr: *const u8,
+    file_len: u64,
+    line: u32,
+    col: u32,
+) -> u64 {
+    if map.is_null() {
+        return 0;
+    }
+    // SAFETY: `map` มาจาก `vex_slotmap_new_jit` ที่ยังไม่ถูก free
+    let sm = unsafe { &mut *map.cast::<JitSlotMap>() };
+    let Some(idx) = sm.free_list.pop() else {
+        return 0;
+    };
+    let offset = (idx as usize).saturating_mul(sm.stride);
+    if sm.elem_size > 0 && !val_ptr.is_null() {
+        // SAFETY: `offset + elem_size <= sm.data.len()` ตามการคำนวณใน `vex_slotmap_new_jit`
+        unsafe {
+            std::ptr::copy_nonoverlapping(val_ptr, sm.data.as_mut_ptr().add(offset), sm.elem_size);
+        }
+    }
+    // SAFETY: `file_ptr`/`file_len` มาจาก static rodata ที่โมดูล JIT ยังมีชีวิตอยู่
+    let file = unsafe { slice_str(file_ptr, file_len) };
+    let meta = &mut sm.slots[idx as usize];
+    meta.occupied = true;
+    meta.created_at = SlotOrigin {
+        file: file.to_string(),
+        line,
+        col,
+    };
+    meta.removed_at = SlotOrigin::empty();
+    let slot_gen = meta.generation;
+    sm.len = sm.len.saturating_add(1);
+    (u64::from(slot_gen) << 32) | u64::from(idx)
+}
+
+/// ลบสมาชิกจาก `SlotMap[T]` พร้อมเพิ่ม generation และ volatile wipe เมื่อ `zero_on_free`
+pub(crate) extern "C" fn vex_slotmap_remove_jit(
+    map: *mut u8,
+    handle: u64,
+    file_ptr: *const u8,
+    file_len: u64,
+    line: u32,
+    col: u32,
+) -> u8 {
+    if map.is_null() {
+        return 0;
+    }
+    // SAFETY: `map` มาจาก `vex_slotmap_new_jit` ที่ยังไม่ถูก free
+    let sm = unsafe { &mut *map.cast::<JitSlotMap>() };
+    let idx = (handle & 0xffff_ffff) as u32;
+    let handle_gen = (handle >> 32) as u32;
+    if idx >= sm.cap {
+        return 0;
+    }
+    let meta = &mut sm.slots[idx as usize];
+    if !meta.occupied || meta.generation != handle_gen {
+        return 0;
+    }
+    if sm.zero_on_free && sm.elem_size > 0 {
+        let offset = (idx as usize).saturating_mul(sm.stride);
+        let end = offset.saturating_add(sm.elem_size).min(sm.data.len());
+        volatile_zero_wipe(&mut sm.data[offset..end], end - offset);
+    }
+    // SAFETY: `file_ptr`/`file_len` มาจาก static rodata ที่โมดูล JIT ยังมีชีวิตอยู่
+    let file = unsafe { slice_str(file_ptr, file_len) };
+    meta.occupied = false;
+    meta.generation = next_generation(meta.generation);
+    meta.removed_at = SlotOrigin {
+        file: file.to_string(),
+        line,
+        col,
+    };
+    sm.free_list.push(idx);
+    sm.len = sm.len.saturating_sub(1);
+    1
+}
+
+/// อ่านสมาชิกจาก `SlotMap[T]`
+///
+/// คืน `1` เมื่อสำเร็จ, `2` เมื่อ stale ในโหมด dev (ตั้งค่า `E0911` ใน `LAST_PANIC` แล้ว), หรือ `0` เมื่อ stale ในโหมด release
+pub(crate) extern "C" fn vex_slotmap_get_jit(
+    map: *mut u8,
+    handle: u64,
+    out_ptr: *mut u8,
+    is_dev: u8,
+    file_ptr: *const u8,
+    file_len: u64,
+    line: u32,
+    col: u32,
+    byte_start: u64,
+    byte_end: u64,
+) -> u8 {
+    if map.is_null() {
+        return 0;
+    }
+    // SAFETY: `map` มาจาก `vex_slotmap_new_jit` ที่ยังไม่ถูก free
+    let sm = unsafe { &*map.cast::<JitSlotMap>() };
+    let idx = (handle & 0xffff_ffff) as u32;
+    let handle_gen = (handle >> 32) as u32;
+
+    if idx < sm.cap {
+        let meta = &sm.slots[idx as usize];
+        if meta.occupied && meta.generation == handle_gen {
+            if sm.elem_size > 0 && !out_ptr.is_null() {
+                let offset = (idx as usize).saturating_mul(sm.stride);
+                // SAFETY: `out_ptr` ชี้ไปยัง stack slot ที่ขนาดพอสำหรับ `elem_size` และไม่ซ้อนกับ `sm.data`
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        sm.data.as_ptr().add(offset),
+                        out_ptr,
+                        sm.elem_size,
+                    );
+                }
+            }
+            return 1;
+        }
+    }
+
+    if is_dev == 0 {
+        return 0;
+    }
+
+    // SAFETY: `file_ptr`/`file_len` มาจาก static rodata ที่โมดูล JIT ยังมีชีวิตอยู่
+    let file = unsafe { slice_str(file_ptr, file_len) };
+    let (msg_en, msg_th) = if idx < sm.cap {
+        let meta = &sm.slots[idx as usize];
+        let created = meta.created_at.display();
+        let removed = meta.removed_at.display();
+        (
+            format!(
+                "stale SlotMap handle (index={idx}, handle_gen={handle_gen}, current_gen={}, created_at {created}, removed_at {removed})",
+                meta.generation
+            ),
+            format!(
+                "เข้าถึง Handle ของ SlotMap ที่ถูกลบไปแล้ว (index={idx}, handle_gen={handle_gen}, current_gen={}, created_at {created}, removed_at {removed})",
+                meta.generation
+            ),
+        )
+    } else {
+        (
+            format!("out-of-bounds SlotMap handle (index={idx}, cap={})", sm.cap),
+            format!("Handle ของ SlotMap เกินขอบเขต (index={idx}, cap={})", sm.cap),
+        )
+    };
+    let diag = Diagnostic {
+        code: "E0911",
+        kind: "stale_slotmap_handle",
+        severity: Severity::Error,
+        span: Some(Span {
+            file: file.to_string(),
+            line,
+            col,
+            byte_start: usize::try_from(byte_start).unwrap_or(0),
+            byte_end: usize::try_from(byte_end).unwrap_or(0),
+        }),
+        message_en: msg_en,
+        message_th: msg_th,
+        suggested_edits: Vec::new(),
+    };
+    LAST_PANIC.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(diag);
+        }
+    });
+    2
+}
+
+/// คืนจำนวนสมาชิกที่ยังใช้งานอยู่ใน `SlotMap[T]`
+pub(crate) extern "C" fn vex_slotmap_len_jit(map: *mut u8) -> u64 {
+    if map.is_null() {
+        return 0;
+    }
+    // SAFETY: `map` มาจาก `vex_slotmap_new_jit` ที่ยังไม่ถูก free
+    let sm = unsafe { &*map.cast::<JitSlotMap>() };
+    sm.len
+}
+
+/// คืนหน่วยความจำของ `SlotMap[T]` พร้อม volatile zero-wipe เมื่อ `zero_on_free`
+pub(crate) extern "C" fn vex_slotmap_free_jit(map: *mut u8) {
+    if map.is_null() {
+        return;
+    }
+    let raw = map.cast::<JitSlotMap>();
+    ACTIVE_SLOTMAPS.with(|slot| {
+        let mut list = slot.borrow_mut();
+        if let Some(pos) = list.iter().position(|&p| p == raw as usize) {
+            let _ = list.swap_remove(pos);
+        }
+    });
+    // SAFETY: ลบออกจาก `ACTIVE_SLOTMAPS` แล้วและ `map` มาจาก `Box::into_raw`
+    let mut sm = unsafe { Box::from_raw(raw) };
+    if sm.zero_on_free {
+        let len = sm.data.len();
+        volatile_zero_wipe(&mut sm.data, len);
+    }
 }

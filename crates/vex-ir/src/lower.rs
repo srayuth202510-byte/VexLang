@@ -270,6 +270,7 @@ impl ModuleLowerer {
             scopes: Vec::new(),
             cleanup_scopes: Vec::new(),
             arena_handles: Vec::new(),
+            arena_zero_flags: Vec::new(),
             next_region_id: 0,
             loop_stack: Vec::new(),
             ret_sema: sig.ret.clone(),
@@ -379,6 +380,8 @@ struct ArenaScopeInfo {
 #[derive(Debug, Clone, Default)]
 struct ScopeCleanup {
     defers: Vec<DeferBody>,
+    /// ช่อง stack ของตัวแปร `SlotMap[T]` ที่ scope นี้เป็นเจ้าของ (คืนหลัง `defer` และก่อน `ArenaExit`)
+    slotmap_slots: Vec<(SlotId, Span)>,
     arena: Option<ArenaScopeInfo>,
 }
 
@@ -389,9 +392,10 @@ struct FnLowerer<'m> {
     blocks: Vec<IrBlock>,
     cur_bb: BlockId,
     scopes: Vec<BTreeMap<String, LocalVar>>,
-    /// stack ของ cleanup (`defer` LIFO → `@arena` exit) แยกตาม lexical scope (`D-013`)
+    /// stack ของ cleanup (`defer` LIFO → `SlotMapFree` → `@arena` exit) แยกตาม lexical scope (`D-013`)
     cleanup_scopes: Vec<ScopeCleanup>,
     arena_handles: Vec<ValueId>,
+    arena_zero_flags: Vec<bool>,
     next_region_id: u32,
     loop_stack: Vec<LoopTarget>,
     ret_sema: Type,
@@ -499,9 +503,29 @@ impl<'m> FnLowerer<'m> {
     }
 
     fn emit_scope_cleanup(&mut self, scope: &ScopeCleanup) {
-        // ขั้นที่ 1: รัน defer แบบ LIFO (ระหว่างนี้ @arena ของ scope ยังมีชีวิตอยู่)
+        // ขั้นที่ 1: รัน defer แบบ LIFO (ระหว่างนี้ SlotMap และ @arena ของ scope ยังมีชีวิตอยู่)
         self.emit_defer_list_lifo(&scope.defers);
-        // ขั้นที่ 2: คืน/zero-wipe @arena ของ scope นี้
+        // ขั้นที่ 2: คืน/zero-wipe SlotMap ที่ scope นี้เป็นเจ้าของแบบ LIFO
+        for (slot, span) in scope.slotmap_slots.iter().rev() {
+            if self.is_terminated() {
+                break;
+            }
+            let addr = self.emit_val(
+                IrType::Ptr,
+                IrInstKind::SlotAddr { slot: *slot },
+                span.clone(),
+            );
+            let map_ptr = self.emit_val(
+                IrType::Ptr,
+                IrInstKind::Load {
+                    ptr: addr,
+                    ty: IrType::Ptr,
+                },
+                span.clone(),
+            );
+            self.emit_void(IrInstKind::SlotMapFree { map: map_ptr }, span.clone());
+        }
+        // ขั้นที่ 3: คืน/zero-wipe @arena ของ scope นี้
         if let Some(ref arena) = scope.arena
             && !self.is_terminated()
         {
@@ -612,6 +636,11 @@ impl<'m> FnLowerer<'m> {
                         },
                         span.clone(),
                     );
+                    if matches!(sema_ty, Type::SlotMap(_))
+                        && let Some(top) = self.cleanup_scopes.last_mut()
+                    {
+                        top.slotmap_slots.push((slot, span.clone()));
+                    }
                     self.bind_var(name.clone(), slot, sema_ty, ir_ty, false);
                 }
             }
@@ -639,6 +668,11 @@ impl<'m> FnLowerer<'m> {
                         },
                         span.clone(),
                     );
+                    if matches!(sema_ty, Type::SlotMap(_))
+                        && let Some(top) = self.cleanup_scopes.last_mut()
+                    {
+                        top.slotmap_slots.push((slot, span.clone()));
+                    }
                     self.bind_var(name.clone(), slot, sema_ty, ir_ty, false);
                 }
             }
@@ -744,6 +778,7 @@ impl<'m> FnLowerer<'m> {
                 self.scopes.push(BTreeMap::new());
                 self.cleanup_scopes.push(ScopeCleanup {
                     defers: Vec::new(),
+                    slotmap_slots: Vec::new(),
                     arena: Some(ArenaScopeInfo {
                         handle,
                         region_id,
@@ -752,10 +787,12 @@ impl<'m> FnLowerer<'m> {
                     }),
                 });
                 self.arena_handles.push(handle);
+                self.arena_zero_flags.push(*zero_on_free);
                 self.lower_block(body, false);
                 if !self.is_terminated() {
                     self.emit_top_scope_defers();
                 }
+                let _ = self.arena_zero_flags.pop();
                 let _ = self.arena_handles.pop();
                 self.pop_scope();
             }
@@ -1218,6 +1255,51 @@ impl<'m> FnLowerer<'m> {
                         );
                         Some((len, Type::Usize, IrType::Usize))
                     }
+                    Type::Handle(_) if name == "index" => {
+                        let idx = self.emit_val(
+                            IrType::U32,
+                            IrInstKind::Cast {
+                                from: IrType::U64,
+                                to: IrType::U32,
+                                val: base_val,
+                                signed: false,
+                            },
+                            expr.span.clone(),
+                        );
+                        Some((idx, Type::U32, IrType::U32))
+                    }
+                    Type::Handle(_) if name == "generation" => {
+                        let shift = self.emit_val(
+                            IrType::U64,
+                            IrInstKind::ConstInt {
+                                ty: IrType::U64,
+                                bits: 32,
+                            },
+                            expr.span.clone(),
+                        );
+                        let high = self.emit_val(
+                            IrType::U64,
+                            IrInstKind::BinOp {
+                                op: BinOpKind::Shr,
+                                ty: IrType::U64,
+                                overflow: OverflowMode::Wrap,
+                                lhs: base_val,
+                                rhs: shift,
+                            },
+                            expr.span.clone(),
+                        );
+                        let gen_val = self.emit_val(
+                            IrType::U32,
+                            IrInstKind::Cast {
+                                from: IrType::U64,
+                                to: IrType::U32,
+                                val: high,
+                                signed: false,
+                            },
+                            expr.span.clone(),
+                        );
+                        Some((gen_val, Type::U32, IrType::U32))
+                    }
                     Type::Result { .. } if matches!(name.as_str(), "is_ok" | "is_err") => {
                         let IrType::Result(rid) = self.module.sema_to_ir(&base_sema, &expr.span)?
                         else {
@@ -1662,9 +1744,37 @@ impl<'m> FnLowerer<'m> {
         expected: Option<&Type>,
         span: &Span,
     ) -> Option<(ValueId, Type, IrType)> {
+        if let ExprKind::Field { base, name } = &callee.kind {
+            return self.lower_slotmap_method(base, name, args, span);
+        }
+
         let ExprKind::Ident(name) = &callee.kind else {
             return None;
         };
+
+        // built-in `slotmap_new(cap)` สำหรับ `SlotMap[T]`
+        if name == "slotmap_new" {
+            let Some(exp @ Type::SlotMap(elem)) = expected else {
+                return None;
+            };
+            let elem_ir = self.module.sema_to_ir(elem, span)?;
+            let (elem_size, elem_align) =
+                elem_ir.size_and_align_with(&self.module.structs, &self.module.results);
+            let cap_arg = &args.first()?.expr;
+            let (cap_val, _, _) = self.lower_expr(cap_arg, Some(&Type::Usize))?;
+            let zero_on_free = self.arena_zero_flags.iter().any(|&z| z);
+            let val = self.emit_val(
+                IrType::Ptr,
+                IrInstKind::SlotMapNew {
+                    cap: cap_val,
+                    elem_size,
+                    elem_align,
+                    zero_on_free,
+                },
+                span.clone(),
+            );
+            return Some((val, exp.clone(), IrType::Ptr));
+        }
 
         // built-in `arena_alloc(len)` / `arena_str(s)` สำหรับ `@arena`
         if name == "arena_alloc" {
@@ -1813,7 +1923,46 @@ impl<'m> FnLowerer<'m> {
                     if let Some((ptr, _, _)) = self.lower_place_addr(&arg.expr) {
                         arg_vals.push(ptr);
                     }
-                } else if let Some((v, _, _)) = self.lower_expr(&arg.expr, Some(expected_ty)) {
+                } else if let Some((v, arg_sema, _)) = self.lower_expr(&arg.expr, Some(expected_ty))
+                {
+                    // หลัง move `SlotMap` ให้ตั้งค่า slot ฝั่งผู้เรียกเป็น null กัน double-free ตอนออก scope
+                    if mode == ParamMode::Move
+                        && matches!(arg_sema, Type::SlotMap(_))
+                        && let ExprKind::Ident(var_name) = &arg.expr.kind
+                        && let Some(var) = self.lookup_var(var_name).cloned()
+                    {
+                        let zero_u = self.emit_val(
+                            IrType::Usize,
+                            IrInstKind::ConstInt {
+                                ty: IrType::Usize,
+                                bits: 0,
+                            },
+                            arg.span.clone(),
+                        );
+                        let null_p = self.emit_val(
+                            IrType::Ptr,
+                            IrInstKind::Cast {
+                                from: IrType::Usize,
+                                to: IrType::Ptr,
+                                val: zero_u,
+                                signed: false,
+                            },
+                            arg.span.clone(),
+                        );
+                        let slot_addr = self.emit_val(
+                            IrType::Ptr,
+                            IrInstKind::SlotAddr { slot: var.slot },
+                            arg.span.clone(),
+                        );
+                        self.emit_void(
+                            IrInstKind::Store {
+                                ptr: slot_addr,
+                                val: null_p,
+                                ty: IrType::Ptr,
+                            },
+                            arg.span.clone(),
+                        );
+                    }
                     arg_vals.push(v);
                 }
             }
@@ -1828,6 +1977,81 @@ impl<'m> FnLowerer<'m> {
                 let res = self.emit_val(ret_ir, kind, span.clone());
                 Some((res, sig.ret, ret_ir))
             }
+        }
+    }
+
+    fn lower_slotmap_method(
+        &mut self,
+        base: &Expr,
+        method: &str,
+        args: &[CallArg],
+        span: &Span,
+    ) -> Option<(ValueId, Type, IrType)> {
+        let (map_val, map_sema, _) = self.lower_expr(base, None)?;
+        let Type::SlotMap(elem_sema) = map_sema else {
+            return None;
+        };
+        let elem_ir = self.module.sema_to_ir(&elem_sema, span)?;
+        match method {
+            "Insert" => {
+                let (val, _, _) = self.lower_expr(&args.first()?.expr, Some(&elem_sema))?;
+                let h = self.emit_val(
+                    IrType::U64,
+                    IrInstKind::SlotMapInsert {
+                        map: map_val,
+                        val,
+                        elem_ty: elem_ir,
+                    },
+                    span.clone(),
+                );
+                Some((h, Type::Handle(elem_sema), IrType::U64))
+            }
+            "Remove" => {
+                let (h, _, _) =
+                    self.lower_expr(&args.first()?.expr, Some(&Type::Handle(elem_sema)))?;
+                let ok = self.emit_val(
+                    IrType::Bool,
+                    IrInstKind::SlotMapRemove {
+                        map: map_val,
+                        handle: h,
+                    },
+                    span.clone(),
+                );
+                Some((ok, Type::Bool, IrType::Bool))
+            }
+            "Get" => {
+                let (h, _, _) =
+                    self.lower_expr(&args.first()?.expr, Some(&Type::Handle(elem_sema.clone())))?;
+                let rid = self.module.intern_result(elem_ir, IrType::Str);
+                let res_ir = IrType::Result(rid);
+                let res = self.emit_val(
+                    res_ir,
+                    IrInstKind::SlotMapGet {
+                        map: map_val,
+                        handle: h,
+                        result_id: rid,
+                        elem_ty: elem_ir,
+                    },
+                    span.clone(),
+                );
+                Some((
+                    res,
+                    Type::Result {
+                        ok: elem_sema,
+                        err: Box::new(Type::Str),
+                    },
+                    res_ir,
+                ))
+            }
+            "Len" => {
+                let len = self.emit_val(
+                    IrType::Usize,
+                    IrInstKind::SlotMapLen { map: map_val },
+                    span.clone(),
+                );
+                Some((len, Type::Usize, IrType::Usize))
+            }
+            _ => None,
         }
     }
 }

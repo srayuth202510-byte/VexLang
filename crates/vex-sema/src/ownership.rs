@@ -822,6 +822,31 @@ impl OwnershipVerifier {
     }
 
     fn check_call(&mut self, callee: &Expr, args: &[CallArg]) {
+        if let ExprKind::Field { base, name } = &callee.kind {
+            self.check_expr(base);
+            for arg in args {
+                if arg.mode != ParamMode::Let {
+                    let mode_word = Self::mode_name(arg.mode);
+                    self.emit_with_edit(
+                        "E0204",
+                        "param_mode_mismatch",
+                        arg.span.clone(),
+                        format!(
+                            "method `{name}` does not accept `{mode_word}` arguments (expected `let`)"
+                        ),
+                        format!("เมธอด `{name}` ไม่รับอาร์กิวเมนต์แบบ `{mode_word}` (คาดว่า `let`)"),
+                        SuggestedEdit {
+                            span: arg.span.clone(),
+                            replacement: Self::expr_snippet(&arg.expr),
+                            description: format!("นำคำว่า `{mode_word}` ออกจากจุดเรียก `{name}(...)`"),
+                        },
+                    );
+                }
+                self.check_expr(&arg.expr);
+            }
+            return;
+        }
+
         let ExprKind::Ident(name) = &callee.kind else {
             self.check_expr(callee);
             for arg in args {
@@ -832,8 +857,10 @@ impl OwnershipVerifier {
 
         // built-in `Ok`/`Err`, primitive cast และ `extern "C"` รับเฉพาะ `let`
         let sig_opt = self.functions.get(name).cloned();
-        let is_let_only = matches!(name.as_str(), "Ok" | "Err" | "arena_alloc" | "arena_str")
-            || Type::from_primitive_name(name).is_some()
+        let is_let_only = matches!(
+            name.as_str(),
+            "Ok" | "Err" | "arena_alloc" | "arena_str" | "slotmap_new"
+        ) || Type::from_primitive_name(name).is_some()
             || sig_opt.as_ref().is_some_and(|s| s.is_extern);
 
         if is_let_only {
@@ -1181,7 +1208,7 @@ impl OwnershipVerifier {
         match &expr.kind {
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Ident(name) = &callee.kind {
-                    if matches!(name.as_str(), "arena_alloc" | "arena_str") {
+                    if matches!(name.as_str(), "arena_alloc" | "arena_str" | "slotmap_new") {
                         return self.region_stack.last().copied();
                     }
                     if matches!(name.as_str(), "Ok" | "Err") {
@@ -1229,8 +1256,13 @@ impl OwnershipVerifier {
     fn expr_zero_on_free_tainted(&self, expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Call { callee, args } => {
+                if let ExprKind::Field { base, name } = &callee.kind
+                    && name == "Get"
+                {
+                    return self.expr_zero_on_free_tainted(base);
+                }
                 if let ExprKind::Ident(name) = &callee.kind {
-                    if matches!(name.as_str(), "arena_alloc" | "arena_str") {
+                    if matches!(name.as_str(), "arena_alloc" | "arena_str" | "slotmap_new") {
                         return self.region_stack.last().is_some_and(|r| r.zero_on_free);
                     }
                     if matches!(name.as_str(), "Ok" | "Err") {

@@ -1772,4 +1772,32 @@ func main() {
             "invalid_arena_option"
         );
     }
+
+    #[test]
+    fn parses_slotmap_method_calls_and_handle_fields() {
+        let src = r#"package main
+func main() Result[i64, str] {
+    var m SlotMap[i64] = slotmap_new(8)
+    h := m.Insert(42)
+    idx := h.index
+    gen := h.generation
+    v := m.Get(h)?
+    _ = m.Remove(h)
+    _ = m.Len()
+    return Ok(v + i64(idx) + i64(gen))
+}
+"#;
+        let ast = parse_src(src).unwrap();
+        let TopDecl::Func(f) = &ast.decls()[0] else {
+            panic!("expected func");
+        };
+        let Stmt::ShortVarDecl { value, .. } = &f.body.stmts[1] else {
+            panic!("expected Insert call binding");
+        };
+        let ExprKind::Call { callee, args } = &value.kind else {
+            panic!("expected call expr");
+        };
+        assert!(matches!(callee.kind, ExprKind::Field { .. }));
+        assert_eq!(args.len(), 1);
+    }
 }

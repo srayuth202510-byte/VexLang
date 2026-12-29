@@ -756,6 +756,73 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, IrType::Void, span, "ArenaExit.result");
             }
+            IrInstKind::SlotMapNew { cap, .. } => {
+                if let Some(ct) = self.check_value_use(ctx, *cap, b_idx, use_pos, span) {
+                    self.verify_type_eq(ct, IrType::Usize, span, "SlotMapNew.cap");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Ptr, span, "SlotMapNew.result");
+            }
+            IrInstKind::SlotMapInsert { map, val, elem_ty } => {
+                if let Some(mt) = self.check_value_use(ctx, *map, b_idx, use_pos, span) {
+                    self.verify_type_eq(mt, IrType::Ptr, span, "SlotMapInsert.map");
+                }
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, *elem_ty, span, "SlotMapInsert.val");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::U64, span, "SlotMapInsert.result");
+            }
+            IrInstKind::SlotMapRemove { map, handle } => {
+                if let Some(mt) = self.check_value_use(ctx, *map, b_idx, use_pos, span) {
+                    self.verify_type_eq(mt, IrType::Ptr, span, "SlotMapRemove.map");
+                }
+                if let Some(ht) = self.check_value_use(ctx, *handle, b_idx, use_pos, span) {
+                    self.verify_type_eq(ht, IrType::U64, span, "SlotMapRemove.handle");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Bool, span, "SlotMapRemove.result");
+            }
+            IrInstKind::SlotMapGet {
+                map,
+                handle,
+                result_id,
+                elem_ty,
+            } => {
+                if let Some(mt) = self.check_value_use(ctx, *map, b_idx, use_pos, span) {
+                    self.verify_type_eq(mt, IrType::Ptr, span, "SlotMapGet.map");
+                }
+                if let Some(ht) = self.check_value_use(ctx, *handle, b_idx, use_pos, span) {
+                    self.verify_type_eq(ht, IrType::U64, span, "SlotMapGet.handle");
+                }
+                if let Some(res) = self.raw.results.get(result_id.0 as usize).cloned() {
+                    self.verify_type_eq(res.ok, *elem_ty, span, "SlotMapGet.ok");
+                    self.verify_type_eq(res.err, IrType::Str, span, "SlotMapGet.err");
+                } else {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_result_id",
+                        span,
+                        format!("result id {} out of bounds", result_id.0),
+                        format!("result id {} เกินขอบเขต", result_id.0),
+                    );
+                }
+                self.verify_type_eq(
+                    inst.result_ty,
+                    IrType::Result(*result_id),
+                    span,
+                    "SlotMapGet.result",
+                );
+            }
+            IrInstKind::SlotMapLen { map } => {
+                if let Some(mt) = self.check_value_use(ctx, *map, b_idx, use_pos, span) {
+                    self.verify_type_eq(mt, IrType::Ptr, span, "SlotMapLen.map");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Usize, span, "SlotMapLen.result");
+            }
+            IrInstKind::SlotMapFree { map } => {
+                if let Some(mt) = self.check_value_use(ctx, *map, b_idx, use_pos, span) {
+                    self.verify_type_eq(mt, IrType::Ptr, span, "SlotMapFree.map");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "SlotMapFree.result");
+            }
         }
     }
 

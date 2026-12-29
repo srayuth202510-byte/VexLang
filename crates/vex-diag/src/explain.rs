@@ -54,7 +54,7 @@ const KNOWN_CODES: &[&str] = &[
     "E0001", "E0002", "E0003", "E0101", "E0102", "E0103", "E0104", "E0105", "E0106", "E0150",
     "E0151", "E0200", "E0201", "E0202", "E0203", "E0204", "E0205", "E0206", "E0207", "E0208",
     "E0209", "E0210", "E0211", "E0212", "E0213", "E0220", "E0221", "E0300", "E0301", "E0401",
-    "E0402", "E0900", "E0910",
+    "E0402", "E0900", "E0910", "E0911",
 ];
 
 const EXPLANATIONS: &[ErrorExplanation] = &[
@@ -354,6 +354,15 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         summary_th: "เกิด integer overflow ใน dev build หรือหาร/หารเอาเศษด้วยศูนย์ (หรือ `MIN / -1`) หากตั้งใจให้ wrap-around ให้ใช้ `+%`, `-%`, `*%`",
         bad_example: "var x i64 = 9223372036854775807\n_ = x + 1",
         good_example: "var x i64 = 9223372036854775807\n_ = x +% 1",
+    },
+    ErrorExplanation {
+        code: "E0911",
+        title_en: "Stale `SlotMap[T]` handle accessed",
+        title_th: "เข้าถึง `Handle[T]` ของ `SlotMap[T]` ที่ถูกลบไปแล้ว (stale handle)",
+        summary_en: "Generational handle validation detected that the slot's generation no longer matches the handle. In dev builds, `E0911` reports the access site plus `created_at` and `removed_at` origin sites without printing element payloads (`INH-002`). In `--release`, `Get(h)` returns `Err(\"stale handle\")`.",
+        summary_th: "การตรวจ generation ของ `Handle[T]` พบว่า slot นั้นถูกลบหรือถูกนำกลับมาใช้ใหม่แล้ว ในโหมด dev จะแจ้ง `E0911` พร้อมตำแหน่งสร้าง (`created_at`) และตำแหน่งลบ (`removed_at`) โดยไม่พิมพ์ข้อมูลภายใน (`INH-002`) ส่วนโหมด `--release` จะคืน `Err(\"stale handle\")`",
+        bad_example: "h := m.Insert(42)\n_ = m.Remove(h)\n_ = m.Get(h)?",
+        good_example: "h := m.Insert(42)\nv := m.Get(h)?\n_ = m.Remove(h)",
     },
 ];
 

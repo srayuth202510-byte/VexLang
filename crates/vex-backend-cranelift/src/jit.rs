@@ -98,6 +98,30 @@ fn build_jit_module(ir: &IrModule<Verified>) -> Result<(JITModule, ClFuncId), Bo
         runtime::vex_arena_copy_str_jit as *const u8,
     );
     builder.symbol("__vex_arena_exit", runtime::vex_arena_exit_jit as *const u8);
+    builder.symbol(
+        "__vex_slotmap_new",
+        runtime::vex_slotmap_new_jit as *const u8,
+    );
+    builder.symbol(
+        "__vex_slotmap_insert",
+        runtime::vex_slotmap_insert_jit as *const u8,
+    );
+    builder.symbol(
+        "__vex_slotmap_remove",
+        runtime::vex_slotmap_remove_jit as *const u8,
+    );
+    builder.symbol(
+        "__vex_slotmap_get",
+        runtime::vex_slotmap_get_jit as *const u8,
+    );
+    builder.symbol(
+        "__vex_slotmap_len",
+        runtime::vex_slotmap_len_jit as *const u8,
+    );
+    builder.symbol(
+        "__vex_slotmap_free",
+        runtime::vex_slotmap_free_jit as *const u8,
+    );
 
     let mut module = JITModule::new(builder);
     let func_ids = lower_module(&mut module, ir, true, |_, _, _| {})?;
@@ -152,6 +176,7 @@ pub(crate) fn run_jit_with_options(
     // และ `module.finalize_definitions()` ผ่านสำเร็จแล้ว รวมถึง `module` ยังมีชีวิตตลอดการเรียก
     let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
     let exit_code = entry();
+    runtime::cleanup_leaked_slotmaps();
     runtime::cleanup_leaked_arenas();
     runtime::set_trace_arena(false);
 

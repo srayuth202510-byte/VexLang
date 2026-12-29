@@ -1573,6 +1573,11 @@ impl Checker {
         expected: Option<&Type>,
         span: &Span,
     ) -> Option<Type> {
+        // Method calls บนชนิด built-in `SlotMap[T]` (`Insert`, `Remove`, `Get`, `Len`)
+        if let ExprKind::Field { base, name } = &callee.kind {
+            return self.check_slotmap_method(base, name, args, span);
+        }
+
         let ExprKind::Ident(name) = &callee.kind else {
             self.emit(
                 "E0201",
@@ -1583,6 +1588,35 @@ impl Checker {
             );
             return None;
         };
+
+        // built-in constructor `slotmap_new(cap)` สำหรับ `SlotMap[T]` (ใช้ contextual typing)
+        if name == "slotmap_new" {
+            let Some(Type::SlotMap(_)) = expected else {
+                self.emit(
+                    "E0202",
+                    "missing_slotmap_context",
+                    span.clone(),
+                    "`slotmap_new(...)` requires a known `SlotMap[T]` type from context",
+                    "`slotmap_new(...)` ต้องมีชนิด `SlotMap[T]` ที่ชัดเจนจากบริบท",
+                );
+                return None;
+            };
+            if args.len() != 1 {
+                self.emit(
+                    "E0202",
+                    "wrong_arity",
+                    span.clone(),
+                    format!(
+                        "`slotmap_new(...)` expects 1 argument, found {}",
+                        args.len()
+                    ),
+                    format!("`slotmap_new(...)` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                );
+                return None;
+            }
+            let _ = self.check_expr(&args[0].expr, Some(&Type::Usize));
+            return expected.cloned();
+        }
 
         // built-in intrinsics ของ `@arena`: `arena_alloc(len)` และ `arena_str(s)`
         if matches!(name.as_str(), "arena_alloc" | "arena_str") {
@@ -1815,6 +1849,19 @@ impl Checker {
                     None
                 }
             },
+            Type::Handle(_) => match field_name {
+                "index" | "generation" => Some(Type::U32),
+                _ => {
+                    self.emit(
+                        "E0201",
+                        "unknown_field",
+                        span.clone(),
+                        format!("type `Handle` has no field `{field_name}`"),
+                        format!("ชนิด `Handle` ไม่มีฟิลด์ `{field_name}`"),
+                    );
+                    None
+                }
+            },
             Type::Struct(sname) => {
                 let field_ty = self
                     .structs
@@ -1842,6 +1889,107 @@ impl Checker {
                         other.display_name()
                     ),
                     format!("ชนิด `{}` ไม่มีฟิลด์ `{field_name}`", other.display_name()),
+                );
+                None
+            }
+        }
+    }
+
+    fn check_slotmap_method(
+        &mut self,
+        base: &Expr,
+        method: &str,
+        args: &[CallArg],
+        span: &Span,
+    ) -> Option<Type> {
+        let is_mut_method = matches!(method, "Insert" | "Remove");
+        let base_ty = if is_mut_method {
+            self.check_assign_target(base)?
+        } else {
+            self.check_expr(base, None)?
+        };
+        let Type::SlotMap(elem) = base_ty else {
+            self.emit(
+                "E0201",
+                "unsupported_callee",
+                base.span.clone(),
+                format!(
+                    "type `{}` has no callable method `{method}`",
+                    base_ty.display_name()
+                ),
+                format!("ชนิด `{}` ไม่มีเมธอด `{method}`", base_ty.display_name()),
+            );
+            return None;
+        };
+
+        match method {
+            "Insert" => {
+                if args.len() != 1 {
+                    self.emit(
+                        "E0202",
+                        "wrong_arity",
+                        span.clone(),
+                        format!("`SlotMap.Insert` expects 1 argument, found {}", args.len()),
+                        format!("`SlotMap.Insert` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                    );
+                    return None;
+                }
+                let _ = self.check_expr(&args[0].expr, Some(&elem));
+                Some(Type::Handle(elem))
+            }
+            "Remove" => {
+                if args.len() != 1 {
+                    self.emit(
+                        "E0202",
+                        "wrong_arity",
+                        span.clone(),
+                        format!("`SlotMap.Remove` expects 1 argument, found {}", args.len()),
+                        format!("`SlotMap.Remove` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                    );
+                    return None;
+                }
+                let expected_h = Type::Handle(elem);
+                let _ = self.check_expr(&args[0].expr, Some(&expected_h));
+                Some(Type::Bool)
+            }
+            "Get" => {
+                if args.len() != 1 {
+                    self.emit(
+                        "E0202",
+                        "wrong_arity",
+                        span.clone(),
+                        format!("`SlotMap.Get` expects 1 argument, found {}", args.len()),
+                        format!("`SlotMap.Get` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                    );
+                    return None;
+                }
+                let expected_h = Type::Handle(elem.clone());
+                let _ = self.check_expr(&args[0].expr, Some(&expected_h));
+                Some(Type::Result {
+                    ok: elem,
+                    err: Box::new(Type::Str),
+                })
+            }
+            "Len" => {
+                if !args.is_empty() {
+                    self.emit(
+                        "E0202",
+                        "wrong_arity",
+                        span.clone(),
+                        format!("`SlotMap.Len` expects 0 arguments, found {}", args.len()),
+                        format!("`SlotMap.Len` ไม่รับอาร์กิวเมนต์ แต่พบ {}", args.len()),
+                    );
+                    return None;
+                }
+                Some(Type::Usize)
+            }
+            _ => {
+                self.emit(
+                    "E0201",
+                    "unknown_method",
+                    span.clone(),
+                    format!("`SlotMap` has no method `{method}`"),
+                    format!("`SlotMap` ไม่มีเมธอด `{method}`"),
                 );
                 None
             }
@@ -2672,5 +2820,60 @@ func bad() {
         assert_eq!(errs.len(), 2);
         assert_eq!(errs[0].code, "E0221");
         assert_eq!(errs[1].code, "E0221");
+    }
+
+    #[test]
+    fn phase2_m4_slotmap_handle_arena_escape_and_inh002() {
+        let ok_src = r#"package main
+func main() Result[i64, str] {
+    var m SlotMap[i64] = slotmap_new(8)
+    h := m.Insert(42)
+    idx := h.index
+    gen := h.generation
+    v := m.Get(h)?
+    _ = m.Remove(h)
+    return Ok(v + i64(idx) + i64(gen) + i64(m.Len()))
+}
+"#;
+        assert!(check_src(ok_src, CheckOptions::dev()).is_ok());
+
+        // immutable SlotMap ห้าม Insert / Remove -> E0205
+        let immut_mut = r#"package main
+func f(m SlotMap[i64]) {
+    h := m.Insert(1)
+    _ = m.Remove(h)
+}
+"#;
+        let errs = check_src(immut_mut, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0205");
+        assert_eq!(errs[1].code, "E0205");
+
+        // SlotMap ที่สร้างใน @arena ห้ามหลุดออกนอก @arena -> E0209
+        let esc = r#"package main
+func bad() SlotMap[i64] {
+    @arena(4KB) {
+        var m SlotMap[i64] = slotmap_new(4)
+        return m
+    }
+}
+"#;
+        let errs = check_src(esc, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        // dbg(v) ของค่าที่ดึงจาก SlotMap ใน @arena(..., zero_on_free) -> E0221 (INH-002)
+        let dbg_sm = r#"package main
+func bad() Result[void, str] {
+    @arena(4KB, zero_on_free) {
+        var m SlotMap[str] = slotmap_new(4)
+        h := m.Insert("secret")
+        v := m.Get(h)?
+        _ = dbg(v)
+        return Ok()
+    }
+}
+"#;
+        let errs = check_src(dbg_sm, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0221");
     }
 }

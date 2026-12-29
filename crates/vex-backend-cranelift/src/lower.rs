@@ -218,6 +218,12 @@ struct RuntimeIds {
     arena_alloc: ClFuncId,
     arena_copy_str: ClFuncId,
     arena_exit: ClFuncId,
+    slotmap_new: ClFuncId,
+    slotmap_insert: ClFuncId,
+    slotmap_remove: ClFuncId,
+    slotmap_get: ClFuncId,
+    slotmap_len: ClFuncId,
+    slotmap_free: ClFuncId,
 }
 
 /// คอมไพล์ทุกฟังก์ชันใน `IrModule<Verified>` ลง `module` (ใช้ร่วมกันทั้ง JIT และ Object)
@@ -519,6 +525,51 @@ fn declare_runtime_helpers<M: Module>(
     arena_exit_sig.params.push(AbiParam::new(types::I32)); // line
     arena_exit_sig.params.push(AbiParam::new(types::I32)); // col
 
+    let mut sm_new_sig = module.make_signature();
+    sm_new_sig.params.push(AbiParam::new(types::I64)); // cap
+    sm_new_sig.params.push(AbiParam::new(types::I64)); // elem_size
+    sm_new_sig.params.push(AbiParam::new(types::I64)); // elem_align
+    sm_new_sig.params.push(AbiParam::new(types::I8)); // zero_on_free
+    sm_new_sig.returns.push(AbiParam::new(ptr_ty));
+
+    let mut sm_insert_sig = module.make_signature();
+    sm_insert_sig.params.push(AbiParam::new(ptr_ty)); // map
+    sm_insert_sig.params.push(AbiParam::new(ptr_ty)); // val_ptr
+    sm_insert_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
+    sm_insert_sig.params.push(AbiParam::new(types::I64)); // file_len
+    sm_insert_sig.params.push(AbiParam::new(types::I32)); // line
+    sm_insert_sig.params.push(AbiParam::new(types::I32)); // col
+    sm_insert_sig.returns.push(AbiParam::new(types::I64));
+
+    let mut sm_remove_sig = module.make_signature();
+    sm_remove_sig.params.push(AbiParam::new(ptr_ty)); // map
+    sm_remove_sig.params.push(AbiParam::new(types::I64)); // handle
+    sm_remove_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
+    sm_remove_sig.params.push(AbiParam::new(types::I64)); // file_len
+    sm_remove_sig.params.push(AbiParam::new(types::I32)); // line
+    sm_remove_sig.params.push(AbiParam::new(types::I32)); // col
+    sm_remove_sig.returns.push(AbiParam::new(types::I8));
+
+    let mut sm_get_sig = module.make_signature();
+    sm_get_sig.params.push(AbiParam::new(ptr_ty)); // map
+    sm_get_sig.params.push(AbiParam::new(types::I64)); // handle
+    sm_get_sig.params.push(AbiParam::new(ptr_ty)); // out_ptr
+    sm_get_sig.params.push(AbiParam::new(types::I8)); // is_dev
+    sm_get_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
+    sm_get_sig.params.push(AbiParam::new(types::I64)); // file_len
+    sm_get_sig.params.push(AbiParam::new(types::I32)); // line
+    sm_get_sig.params.push(AbiParam::new(types::I32)); // col
+    sm_get_sig.params.push(AbiParam::new(types::I64)); // byte_start
+    sm_get_sig.params.push(AbiParam::new(types::I64)); // byte_end
+    sm_get_sig.returns.push(AbiParam::new(types::I8));
+
+    let mut sm_len_sig = module.make_signature();
+    sm_len_sig.params.push(AbiParam::new(ptr_ty)); // map
+    sm_len_sig.returns.push(AbiParam::new(types::I64));
+
+    let mut sm_free_sig = module.make_signature();
+    sm_free_sig.params.push(AbiParam::new(ptr_ty)); // map
+
     Ok(RuntimeIds {
         panic: decl(module, "__vex_panic", &panic_sig)?,
         panicked: decl(module, "__vex_panicked", &panicked_sig)?,
@@ -560,6 +611,12 @@ fn declare_runtime_helpers<M: Module>(
         arena_alloc: decl(module, "__vex_arena_alloc", &arena_alloc_sig)?,
         arena_copy_str: decl(module, "__vex_arena_copy_str", &arena_copy_str_sig)?,
         arena_exit: decl(module, "__vex_arena_exit", &arena_exit_sig)?,
+        slotmap_new: decl(module, "__vex_slotmap_new", &sm_new_sig)?,
+        slotmap_insert: decl(module, "__vex_slotmap_insert", &sm_insert_sig)?,
+        slotmap_remove: decl(module, "__vex_slotmap_remove", &sm_remove_sig)?,
+        slotmap_get: decl(module, "__vex_slotmap_get", &sm_get_sig)?,
+        slotmap_len: decl(module, "__vex_slotmap_len", &sm_len_sig)?,
+        slotmap_free: decl(module, "__vex_slotmap_free", &sm_free_sig)?,
     })
 }
 
@@ -1462,6 +1519,257 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 self.builder
                     .ins()
                     .call(f, &[h, rid, zof, file_p, file_l, line, col]);
+                LoweredVal::Void
+            }
+            IrInstKind::SlotMapNew {
+                cap,
+                elem_size,
+                elem_align,
+                zero_on_free,
+            } => {
+                let c = self.scalar(*cap, &inst.span)?;
+                let c64 = if self.ptr_ty == types::I64 {
+                    c
+                } else {
+                    self.builder.ins().uextend(types::I64, c)
+                };
+                let esz = self.builder.ins().iconst(types::I64, i64::from(*elem_size));
+                let eal = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, i64::from(*elem_align));
+                let zof = self
+                    .builder
+                    .ins()
+                    .iconst(types::I8, i64::from(*zero_on_free));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.slotmap_new, self.builder.func);
+                let call = self.builder.ins().call(f, &[c64, esz, eal, zof]);
+                let ptr = self.builder.inst_results(call)[0];
+                let zero_ptr = self.builder.ins().iconst(self.ptr_ty, 0);
+                let is_null = self.builder.ins().icmp(IntCC::Equal, ptr, zero_ptr);
+                self.emit_check_or_continue(
+                    is_null,
+                    "failed to allocate SlotMap",
+                    "ไม่สามารถจองหน่วยความจำสำหรับ SlotMap ได้",
+                    &inst.span,
+                )?;
+                LoweredVal::Scalar(ptr)
+            }
+            IrInstKind::SlotMapInsert { map, val, elem_ty } => {
+                let m = self.scalar(*map, &inst.span)?;
+                let (esz, eal) = elem_ty.size_and_align_with(self.ir.structs(), self.ir.results());
+                let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    esz.max(1),
+                    align_shift(eal),
+                ));
+                let tmp_ptr = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                let lv = self.val(*val, &inst.span)?;
+                self.emit_store_ty(tmp_ptr, lv, *elem_ty, &inst.span)?;
+                let (file_p, file_l) =
+                    self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                let line = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.line));
+                let col = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.col));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.slotmap_insert, self.builder.func);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(f, &[m, tmp_ptr, file_p, file_l, line, col]);
+                let handle = self.builder.inst_results(call)[0];
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                let is_full = self.builder.ins().icmp(IntCC::Equal, handle, zero);
+                self.emit_check_or_continue(
+                    is_full,
+                    "SlotMap capacity exceeded",
+                    "ขนาดความจุของ SlotMap เต็ม",
+                    &inst.span,
+                )?;
+                LoweredVal::Scalar(handle)
+            }
+            IrInstKind::SlotMapRemove { map, handle } => {
+                let m = self.scalar(*map, &inst.span)?;
+                let h = self.scalar(*handle, &inst.span)?;
+                let (file_p, file_l) =
+                    self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                let line = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.line));
+                let col = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.col));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.slotmap_remove, self.builder.func);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(f, &[m, h, file_p, file_l, line, col]);
+                let ok = self.builder.inst_results(call)[0];
+                LoweredVal::Scalar(ok)
+            }
+            IrInstKind::SlotMapGet {
+                map,
+                handle,
+                result_id,
+                elem_ty,
+            } => {
+                let m = self.scalar(*map, &inst.span)?;
+                let h = self.scalar(*handle, &inst.span)?;
+                let (esz, eal) = elem_ty.size_and_align_with(self.ir.structs(), self.ir.results());
+                let out_ss = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    esz.max(1),
+                    align_shift(eal),
+                ));
+                let out_ptr = self.builder.ins().stack_addr(self.ptr_ty, out_ss, 0);
+
+                let res_meta = self.result_def(*result_id, &inst.span)?.clone();
+                let res_ss = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    res_meta.size.max(1),
+                    align_shift(res_meta.align),
+                ));
+                let res_ptr = self.builder.ins().stack_addr(self.ptr_ty, res_ss, 0);
+
+                let is_dev = self
+                    .builder
+                    .ins()
+                    .iconst(types::I8, i64::from(self.ir.profile() == BuildProfile::Dev));
+                let (file_p, file_l) =
+                    self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                let line = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.line));
+                let col = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.col));
+                let b_start = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, inst.span.byte_start as i64);
+                let b_end = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, inst.span.byte_end as i64);
+
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.slotmap_get, self.builder.func);
+                let call = self.builder.ins().call(
+                    f,
+                    &[
+                        m, h, out_ptr, is_dev, file_p, file_l, line, col, b_start, b_end,
+                    ],
+                );
+                let status = self.builder.inst_results(call)[0];
+
+                let ok_bb = self.builder.create_block();
+                let check_panic_bb = self.builder.create_block();
+                let panic_bb = self.builder.create_block();
+                let err_bb = self.builder.create_block();
+                let done_bb = self.builder.create_block();
+
+                let one = self.builder.ins().iconst(types::I8, 1);
+                let is_ok = self.builder.ins().icmp(IntCC::Equal, status, one);
+                self.builder
+                    .ins()
+                    .brif(is_ok, ok_bb, &[], check_panic_bb, &[]);
+
+                self.builder.switch_to_block(check_panic_bb);
+                let two = self.builder.ins().iconst(types::I8, 2);
+                let is_panic = self.builder.ins().icmp(IntCC::Equal, status, two);
+                self.builder
+                    .ins()
+                    .brif(is_panic, panic_bb, &[], err_bb, &[]);
+
+                self.builder.switch_to_block(panic_bb);
+                if self.is_jit {
+                    self.emit_zero_return();
+                } else {
+                    self.builder
+                        .ins()
+                        .trap(TrapCode::user(1).unwrap_or(TrapCode::INTEGER_OVERFLOW));
+                }
+
+                self.builder.switch_to_block(ok_bb);
+                let tag_ok = self.builder.ins().iconst(types::I8, 0);
+                self.builder
+                    .ins()
+                    .store(MemFlags::new(), tag_ok, res_ptr, 0);
+                let loaded = self.emit_load_ty(out_ptr, *elem_ty, &inst.span)?;
+                let payload_ptr = self
+                    .builder
+                    .ins()
+                    .iadd_imm(res_ptr, i64::from(res_meta.payload_offset));
+                self.emit_store_ty(payload_ptr, loaded, *elem_ty, &inst.span)?;
+                self.builder.ins().jump(done_bb, &[]);
+
+                self.builder.switch_to_block(err_bb);
+                let clear_fn = self
+                    .module
+                    .declare_func_in_func(self.rt.err_trace_clear, self.builder.func);
+                self.builder.ins().call(clear_fn, &[]);
+                let push_fn = self
+                    .module
+                    .declare_func_in_func(self.rt.err_trace_push, self.builder.func);
+                let kind_origin = self.builder.ins().iconst(types::I8, 0);
+                self.builder
+                    .ins()
+                    .call(push_fn, &[file_p, file_l, line, col, kind_origin]);
+                let tag_err = self.builder.ins().iconst(types::I8, 1);
+                self.builder
+                    .ins()
+                    .store(MemFlags::new(), tag_err, res_ptr, 0);
+                let (ep, el) = self.rodata_ptr_and_len(b"stale handle", &inst.span)?;
+                let err_payload_ptr = self
+                    .builder
+                    .ins()
+                    .iadd_imm(res_ptr, i64::from(res_meta.payload_offset));
+                self.emit_store_ty(
+                    err_payload_ptr,
+                    LoweredVal::Str(ep, el),
+                    IrType::Str,
+                    &inst.span,
+                )?;
+                self.builder.ins().jump(done_bb, &[]);
+
+                self.builder.seal_block(check_panic_bb);
+                self.builder.seal_block(panic_bb);
+                self.builder.seal_block(ok_bb);
+                self.builder.seal_block(err_bb);
+                self.builder.seal_block(done_bb);
+                self.builder.switch_to_block(done_bb);
+                LoweredVal::Scalar(res_ptr)
+            }
+            IrInstKind::SlotMapLen { map } => {
+                let m = self.scalar(*map, &inst.span)?;
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.slotmap_len, self.builder.func);
+                let call = self.builder.ins().call(f, &[m]);
+                let len = self.builder.inst_results(call)[0];
+                LoweredVal::Scalar(len)
+            }
+            IrInstKind::SlotMapFree { map } => {
+                let m = self.scalar(*map, &inst.span)?;
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.slotmap_free, self.builder.func);
+                self.builder.ins().call(f, &[m]);
                 LoweredVal::Void
             }
         };

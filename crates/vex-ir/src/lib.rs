@@ -400,4 +400,53 @@ func main() usize {
             }
         )));
     }
+
+    #[test]
+    fn lowers_slotmap_lifecycle_and_verifies() {
+        let src = r#"package main
+func main() Result[i64, str] {
+    var m SlotMap[i64] = slotmap_new(4)
+    h := m.Insert(42)
+    v := m.Get(h)?
+    _ = m.Remove(h)
+    return Ok(v + i64(m.Len()))
+}
+"#;
+        let ir = lower_src(src, CheckOptions::dev()).unwrap();
+        let all_insts: Vec<&IrInstKind> = ir.functions()[0]
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter().map(|i| &i.kind))
+            .collect();
+        assert!(
+            all_insts
+                .iter()
+                .any(|k| matches!(k, IrInstKind::SlotMapNew { .. }))
+        );
+        assert!(
+            all_insts
+                .iter()
+                .any(|k| matches!(k, IrInstKind::SlotMapInsert { .. }))
+        );
+        assert!(
+            all_insts
+                .iter()
+                .any(|k| matches!(k, IrInstKind::SlotMapGet { .. }))
+        );
+        assert!(
+            all_insts
+                .iter()
+                .any(|k| matches!(k, IrInstKind::SlotMapRemove { .. }))
+        );
+        assert!(
+            all_insts
+                .iter()
+                .any(|k| matches!(k, IrInstKind::SlotMapLen { .. }))
+        );
+        assert!(
+            all_insts
+                .iter()
+                .any(|k| matches!(k, IrInstKind::SlotMapFree { .. }))
+        );
+    }
 }

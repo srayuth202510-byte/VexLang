@@ -1,0 +1,17 @@
+package main
+
+type SecretBox struct {
+    secret str
+    tag i64
+}
+
+func main() Result[i32, str] {
+    @arena(4KB, zero_on_free) {
+        var m SlotMap[SecretBox] = slotmap_new(4)
+        h := m.Insert(SecretBox { secret: "VEX_SLOTMAP_SECRET_7731", tag: 7 })
+        _ = m.Remove(h)
+        item := m.Get(h)?
+        _ = item.tag
+        return Ok(0)
+    }
+}

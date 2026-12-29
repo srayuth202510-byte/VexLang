@@ -320,6 +320,207 @@ void __vex_arena_exit(
     free(a->buf);
     free(a);
 }
+
+typedef struct {
+    const uint8_t *file_ptr;
+    uint64_t file_len;
+    uint32_t line;
+    uint32_t col;
+} vex_slot_origin_t;
+
+typedef struct {
+    uint8_t occupied;
+    uint32_t generation;
+    vex_slot_origin_t created_at;
+    vex_slot_origin_t removed_at;
+} vex_slot_meta_t;
+
+typedef struct {
+    uint8_t *data;
+    vex_slot_meta_t *slots;
+    uint32_t *free_list;
+    uint32_t free_len;
+    uint32_t cap;
+    uint64_t len;
+    size_t stride;
+    size_t elem_size;
+    uint8_t zero_on_free;
+} vex_slotmap_t;
+
+static void vex_wipe_bytes(uint8_t *buf, size_t n) {
+    volatile uint8_t *vp = (volatile uint8_t *)buf;
+    for (size_t i = 0; i < n; i++) {
+        vp[i] = 0;
+    }
+}
+
+void *__vex_slotmap_new(uint64_t cap, uint64_t elem_size, uint64_t elem_align, uint8_t zero_on_free) {
+    if (cap == 0) cap = 1;
+    if (cap > (uint64_t)UINT32_MAX) return NULL;
+    uint32_t c = (uint32_t)cap;
+    size_t esz = (size_t)elem_size;
+    size_t eal = (elem_align == 0) ? 1 : (size_t)elem_align;
+    size_t rem = esz % eal;
+    size_t stride = (rem == 0) ? esz : (esz + (eal - rem));
+    if (stride == 0) stride = 1;
+    if ((size_t)c > SIZE_MAX / stride) return NULL;
+
+    vex_slotmap_t *sm = (vex_slotmap_t *)calloc(1, sizeof(vex_slotmap_t));
+    if (sm == NULL) return NULL;
+    sm->data = (uint8_t *)calloc((size_t)c, stride);
+    sm->slots = (vex_slot_meta_t *)calloc((size_t)c, sizeof(vex_slot_meta_t));
+    sm->free_list = (uint32_t *)calloc((size_t)c, sizeof(uint32_t));
+    if (sm->data == NULL || sm->slots == NULL || sm->free_list == NULL) {
+        free(sm->data);
+        free(sm->slots);
+        free(sm->free_list);
+        free(sm);
+        return NULL;
+    }
+    for (uint32_t i = 0; i < c; i++) {
+        sm->slots[i].generation = 1;
+        sm->free_list[i] = c - 1 - i;
+    }
+    sm->free_len = c;
+    sm->cap = c;
+    sm->len = 0;
+    sm->stride = stride;
+    sm->elem_size = esz;
+    sm->zero_on_free = zero_on_free;
+    return sm;
+}
+
+uint64_t __vex_slotmap_insert(
+    void *map, const uint8_t *val_ptr,
+    const uint8_t *file_ptr, uint64_t file_len, uint32_t line, uint32_t col
+) {
+    if (map == NULL) return 0;
+    vex_slotmap_t *sm = (vex_slotmap_t *)map;
+    if (sm->free_len == 0) return 0;
+    sm->free_len -= 1;
+    uint32_t idx = sm->free_list[sm->free_len];
+    if (sm->elem_size > 0 && val_ptr != NULL) {
+        memcpy(sm->data + (size_t)idx * sm->stride, val_ptr, sm->elem_size);
+    }
+    vex_slot_meta_t *m = &sm->slots[idx];
+    m->occupied = 1;
+    m->created_at.file_ptr = file_ptr;
+    m->created_at.file_len = file_len;
+    m->created_at.line = line;
+    m->created_at.col = col;
+    m->removed_at.file_ptr = NULL;
+    m->removed_at.file_len = 0;
+    m->removed_at.line = 0;
+    m->removed_at.col = 0;
+    sm->len += 1;
+    return ((uint64_t)m->generation << 32) | (uint64_t)idx;
+}
+
+uint8_t __vex_slotmap_remove(
+    void *map, uint64_t handle,
+    const uint8_t *file_ptr, uint64_t file_len, uint32_t line, uint32_t col
+) {
+    if (map == NULL) return 0;
+    vex_slotmap_t *sm = (vex_slotmap_t *)map;
+    uint32_t idx = (uint32_t)(handle & 0xffffffffULL);
+    uint32_t gen = (uint32_t)(handle >> 32);
+    if (idx >= sm->cap) return 0;
+    vex_slot_meta_t *m = &sm->slots[idx];
+    if (!m->occupied || m->generation != gen) return 0;
+    if (sm->zero_on_free && sm->elem_size > 0) {
+        vex_wipe_bytes(sm->data + (size_t)idx * sm->stride, sm->elem_size);
+    }
+    m->occupied = 0;
+    m->generation = (m->generation + 1U == 0U) ? 1U : (m->generation + 1U);
+    m->removed_at.file_ptr = file_ptr;
+    m->removed_at.file_len = file_len;
+    m->removed_at.line = line;
+    m->removed_at.col = col;
+    sm->free_list[sm->free_len] = idx;
+    sm->free_len += 1;
+    sm->len -= 1;
+    return 1;
+}
+
+uint8_t __vex_slotmap_get(
+    void *map, uint64_t handle, uint8_t *out_ptr, uint8_t is_dev,
+    const uint8_t *file_ptr, uint64_t file_len,
+    uint32_t line, uint32_t col, uint64_t byte_start, uint64_t byte_end
+) {
+    if (map == NULL) return 0;
+    vex_slotmap_t *sm = (vex_slotmap_t *)map;
+    uint32_t idx = (uint32_t)(handle & 0xffffffffULL);
+    uint32_t gen = (uint32_t)(handle >> 32);
+    if (idx < sm->cap) {
+        vex_slot_meta_t *m = &sm->slots[idx];
+        if (m->occupied && m->generation == gen) {
+            if (sm->elem_size > 0 && out_ptr != NULL) {
+                memcpy(out_ptr, sm->data + (size_t)idx * sm->stride, sm->elem_size);
+            }
+            return 1;
+        }
+    }
+    if (!is_dev) return 0;
+
+    if (idx < sm->cap) {
+        vex_slot_meta_t *m = &sm->slots[idx];
+        int th = vex_use_thai();
+        if (th) {
+            fprintf(stderr,
+                "error[E0911]: เข้าถึง Handle ของ SlotMap ที่ถูกลบไปแล้ว "
+                "(index=%u, handle_gen=%u, current_gen=%u, created_at %.*s:%u:%u, removed_at %.*s:%u:%u)\n"
+                "  --> %.*s:%u:%u (bytes %llu..%llu)\n",
+                (unsigned)idx, (unsigned)gen, (unsigned)m->generation,
+                (int)m->created_at.file_len, (const char *)(m->created_at.file_ptr ? m->created_at.file_ptr : (const uint8_t *)""),
+                (unsigned)m->created_at.line, (unsigned)m->created_at.col,
+                (int)m->removed_at.file_len, (const char *)(m->removed_at.file_ptr ? m->removed_at.file_ptr : (const uint8_t *)""),
+                (unsigned)m->removed_at.line, (unsigned)m->removed_at.col,
+                (int)file_len, (const char *)file_ptr,
+                (unsigned)line, (unsigned)col,
+                (unsigned long long)byte_start, (unsigned long long)byte_end);
+        } else {
+            fprintf(stderr,
+                "error[E0911]: stale SlotMap handle "
+                "(index=%u, handle_gen=%u, current_gen=%u, created_at %.*s:%u:%u, removed_at %.*s:%u:%u)\n"
+                "  --> %.*s:%u:%u (bytes %llu..%llu)\n",
+                (unsigned)idx, (unsigned)gen, (unsigned)m->generation,
+                (int)m->created_at.file_len, (const char *)(m->created_at.file_ptr ? m->created_at.file_ptr : (const uint8_t *)""),
+                (unsigned)m->created_at.line, (unsigned)m->created_at.col,
+                (int)m->removed_at.file_len, (const char *)(m->removed_at.file_ptr ? m->removed_at.file_ptr : (const uint8_t *)""),
+                (unsigned)m->removed_at.line, (unsigned)m->removed_at.col,
+                (int)file_len, (const char *)file_ptr,
+                (unsigned)line, (unsigned)col,
+                (unsigned long long)byte_start, (unsigned long long)byte_end);
+        }
+    } else {
+        fprintf(stderr,
+            "error[E0911]: out-of-bounds SlotMap handle (index=%u, cap=%u)\n"
+            "  --> %.*s:%u:%u (bytes %llu..%llu)\n",
+            (unsigned)idx, (unsigned)sm->cap,
+            (int)file_len, (const char *)file_ptr,
+            (unsigned)line, (unsigned)col,
+            (unsigned long long)byte_start, (unsigned long long)byte_end);
+    }
+    fflush(stderr);
+    exit(1);
+}
+
+uint64_t __vex_slotmap_len(void *map) {
+    if (map == NULL) return 0;
+    return ((vex_slotmap_t *)map)->len;
+}
+
+void __vex_slotmap_free(void *map) {
+    if (map == NULL) return;
+    vex_slotmap_t *sm = (vex_slotmap_t *)map;
+    if (sm->zero_on_free && sm->data != NULL) {
+        vex_wipe_bytes(sm->data, (size_t)sm->cap * sm->stride);
+    }
+    free(sm->data);
+    free(sm->slots);
+    free(sm->free_list);
+    free(sm);
+}
 "#;
 
 /// RAII guard สำหรับลบโฟลเดอร์ชั่วคราวหลัง link เสร็จ (หรือล้มเหลว)

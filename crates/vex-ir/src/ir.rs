@@ -436,6 +436,39 @@ pub enum IrInstKind {
         region_id: u32,
         zero_on_free: bool,
     },
+    /// สร้าง `SlotMap[T]` ใหม่ (pointer handle)
+    SlotMapNew {
+        cap: ValueId,
+        elem_size: u32,
+        elem_align: u32,
+        zero_on_free: bool,
+    },
+    /// แทรกค่าลง `SlotMap[T]` และคืน generational `Handle[T]` (`u64`)
+    SlotMapInsert {
+        map: ValueId,
+        val: ValueId,
+        elem_ty: IrType,
+    },
+    /// ลบสมาชิกจาก `SlotMap[T]` (เพิ่ม generation และ wipe หาก `zero_on_free`)
+    SlotMapRemove {
+        map: ValueId,
+        handle: ValueId,
+    },
+    /// อ่านสมาชิกจาก `SlotMap[T]` คืน `Result[T, str]` (dev build panic `E0911` พร้อม origin หาก stale)
+    SlotMapGet {
+        map: ValueId,
+        handle: ValueId,
+        result_id: ResultId,
+        elem_ty: IrType,
+    },
+    /// คืนจำนวนสมาชิกที่ยังใช้งานอยู่ใน `SlotMap[T]`
+    SlotMapLen {
+        map: ValueId,
+    },
+    /// คืนหน่วยความจำของ `SlotMap[T]` (volatile zero-wipe ก่อน free หาก `zero_on_free`)
+    SlotMapFree {
+        map: ValueId,
+    },
 }
 
 /// คำสั่งปิดท้าย basic block (ต้องมีพอดี 1 ตัวต่อ block)
