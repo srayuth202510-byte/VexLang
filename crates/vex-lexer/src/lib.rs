@@ -36,6 +36,7 @@ fn end_position(src: &str) -> (u32, u32) {
     (line, col)
 }
 
+/// สร้าง `Box<Diagnostic>` ระดับ Error สำหรับข้อผิดพลาดในขั้นตอนตัดคำ
 fn lex_error(
     code: &'static str,
     kind: &'static str,
@@ -87,14 +88,21 @@ pub fn tokenize(file: &str, src: &str) -> Result<Vec<Token>, Box<Diagnostic>> {
     Lexer::new(file, src).run()
 }
 
+/// สถานะภายในของตัวตัดคำที่เดินทีละ Unicode scalar (`char`) บนซอร์ส UTF-8
 struct Lexer<'a> {
     file: &'a str,
     src: &'a str,
+    /// ตำแหน่งไบต์ปัจจุบันใน `src`
     pos: usize,
+    /// หมายเลขบรรทัดแบบ 1-based
     line: u32,
+    /// หมายเลขคอลัมน์แบบ 1-based (นับเป็นจำนวน `char` ไม่ใช่ byte)
     col: u32,
+    /// ความลึกของวงเล็บ `(...)` — ตราบใดที่ > 0 จะไม่แทรก ASI `;`
     paren_depth: usize,
+    /// ความลึกของก้ามปู `[...]` — ตราบใดที่ > 0 จะไม่แทรก ASI `;`
     bracket_depth: usize,
+    /// token ล่าสุดที่ส่งออก เพื่อใช้ตัดสินใจเรื่อง ASI และกัน `Semi` ซ้ำ
     last_token: Option<TokenKind>,
     tokens: Vec<Token>,
 }
@@ -114,16 +122,19 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// ดูอักขระตัวปัจจุบันโดยไม่เลื่อนตำแหน่ง
     fn peek(&self) -> Option<char> {
         self.src[self.pos..].chars().next()
     }
 
+    /// ดูอักขระตัวถัดไปอีก 1 ตัวโดยไม่เลื่อนตำแหน่ง (ใช้แยก `:=`, `+%`, `//`, `/*` ฯลฯ)
     fn peek_second(&self) -> Option<char> {
         let mut iter = self.src[self.pos..].chars();
         let _ = iter.next()?;
         iter.next()
     }
 
+    /// อ่านอักขระตัวปัจจุบันและเลื่อนตำแหน่งไปข้างหน้า (รวม `\r\n` เป็น `\n` บรรทัดเดียว)
     fn bump(&mut self) -> Option<char> {
         let ch = self.peek()?;
         self.pos += ch.len_utf8();
@@ -144,6 +155,7 @@ impl<'a> Lexer<'a> {
         Some(ch)
     }
 
+    /// สร้าง `Span` จากจุดเริ่มต้นที่จำไว้จนถึงตำแหน่งไบต์ปัจจุบัน
     fn span_from(&self, line: u32, col: u32, byte_start: usize) -> Span {
         Span {
             file: self.file.to_string(),
@@ -154,11 +166,13 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// บันทึก token ลงรายการและอัปเดต `last_token` สำหรับกฎ ASI
     fn push_token(&mut self, kind: TokenKind, span: Span) {
         self.last_token = Some(kind.clone());
         self.tokens.push(Token { kind, span });
     }
 
+    /// แทรก `Semi` เสมือนตามกฎ Go-style ASI เมื่ออยู่นอก `()`/`[]` และ token ก่อนหน้าลงท้ายประโยคได้
     fn maybe_emit_asi(&mut self, line: u32, col: u32, byte_start: usize, byte_end: usize) {
         if self.paren_depth == 0
             && self.bracket_depth == 0
@@ -177,6 +191,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// วนตัด token ทั้งไฟล์จนถึง `EOF`
     fn run(mut self) -> Result<Vec<Token>, Box<Diagnostic>> {
         while let Some(ch) = self.peek() {
             match ch {
@@ -210,6 +225,7 @@ impl<'a> Lexer<'a> {
         Ok(self.tokens)
     }
 
+    /// ข้ามคอมเมนต์บรรทัด `//` โดยไม่กิน `\n` เพื่อให้ลูปหลักนำไปพิจารณา ASI ต่อได้
     fn skip_line_comment(&mut self) {
         while let Some(ch) = self.peek() {
             if ch == '\n' || ch == '\r' {
@@ -219,6 +235,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// ข้ามคอมเมนต์แบบบล็อก `/* ... */` ที่ซ้อนชั้นได้ (หากคร่อมบรรทัดใหม่จะพิจารณา ASI หลังปิดบล็อก)
     fn skip_block_comment(&mut self) -> Result<(), Box<Diagnostic>> {
         let start_line = self.line;
         let start_col = self.col;
@@ -266,6 +283,7 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    /// อ่าน identifier แล้ว normalize เป็น NFC ก่อนเทียบคำสงวน (โดยคง byte span ของซอร์สต้นฉบับไว้)
     fn lex_ident_or_keyword(&mut self) -> Result<(), Box<Diagnostic>> {
         let start_line = self.line;
         let start_col = self.col;
@@ -303,6 +321,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// อ่านตัวเลขฐาน 10 / ฐาน 16 (`0x`) / ฐาน 2 (`0b`), float และ unit literal (`B`/`KB`/`MB`/`GB`)
     fn lex_number(&mut self) -> Result<(), Box<Diagnostic>> {
         let start_line = self.line;
         let start_col = self.col;
@@ -423,6 +442,7 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    /// อ่านจำนวนเต็มที่มี prefix ฐาน 16 หรือฐาน 2 พร้อมเช็ก digit ว่าง, suffix ผิด และ u64 overflow
     fn lex_prefixed_int(
         &mut self,
         radix: u32,
@@ -491,11 +511,12 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    /// อ่านสตริง `"..."` พร้อม escape sequences และปฏิเสธการขึ้นบรรทัดใหม่ดิบในสตริง
     fn lex_string(&mut self) -> Result<(), Box<Diagnostic>> {
         let start_line = self.line;
         let start_col = self.col;
         let start_pos = self.pos;
-        let _ = self.bump(); // opening '"'
+        let _ = self.bump(); // เครื่องหมาย '"' เปิดสตริง
 
         let mut value = String::new();
         loop {
@@ -569,6 +590,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// อ่าน escape `\u{X..XXXXXX}` และตรวจให้เป็น Unicode scalar value ที่ถูกต้อง (ห้าม surrogate)
     fn lex_unicode_escape(
         &mut self,
         esc_line: u32,
@@ -642,6 +664,7 @@ impl<'a> Lexer<'a> {
         })
     }
 
+    /// อ่านตัวดำเนินการและเครื่องหมายวรรคตอน (ตรวจแบบยาวก่อน: 3 ตัว → 2 ตัว → 1 ตัว)
     fn lex_symbol(&mut self) -> Result<(), Box<Diagnostic>> {
         let start_line = self.line;
         let start_col = self.col;
@@ -652,7 +675,7 @@ impl<'a> Lexer<'a> {
         };
         let next = self.peek_second();
 
-        // 3-char punctuation: ...
+        // เครื่องหมายวรรคตอน 3 ตัวอักษร: ...
         if ch == '.' && self.src[self.pos..].starts_with("...") {
             let _ = self.bump();
             let _ = self.bump();
@@ -664,7 +687,7 @@ impl<'a> Lexer<'a> {
             return Ok(());
         }
 
-        // 2-char operators
+        // ตัวดำเนินการ 2 ตัวอักษร
         let two = match (ch, next) {
             (':', Some('=')) => Some(TokenKind::ColonEq),
             ('=', Some('=')) => Some(TokenKind::EqEq),
@@ -687,7 +710,7 @@ impl<'a> Lexer<'a> {
             return Ok(());
         }
 
-        // 1-char operators & punctuation
+        // ตัวดำเนินการและเครื่องหมายวรรคตอน 1 ตัวอักษร
         let one = match ch {
             '+' => Some(TokenKind::Plus),
             '-' => Some(TokenKind::Minus),
@@ -908,7 +931,7 @@ mod tests {
             ]
         );
 
-        // Overflow & invalid suffixes
+        // ตรวจเคส overflow และ suffix ตัวเลขที่ไม่ถูกต้อง
         assert_eq!(
             tokenize("n.vex", "99999999999999999999999")
                 .unwrap_err()

@@ -2,6 +2,7 @@
 
 use vex_diag::Span;
 
+/// หน่วยขนาดสำหรับ unit literal (ฐาน 2 แบบ IEC: `B`, `KB`, `MB`, `GB`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizeUnit {
     B,
@@ -11,6 +12,7 @@ pub enum SizeUnit {
 }
 
 impl SizeUnit {
+    /// คืนตัวคูณเป็นจำนวนไบต์สำหรับหน่วยขนาดนั้น
     #[must_use]
     pub const fn multiplier(self) -> u64 {
         match self {
@@ -21,6 +23,7 @@ impl SizeUnit {
         }
     }
 
+    /// คืนข้อความชื่อหน่วยสำหรับใช้สร้างข้อความ diagnostic
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -32,9 +35,10 @@ impl SizeUnit {
     }
 }
 
+/// ชนิดของ token ทั้งหมดที่ `vex-lexer` ส่งออกใน Phase 1
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
-    // Phase 1 active keywords (17 คำ)
+    // คำสงวนที่เปิดใช้งานใน Phase 1 (17 คำ)
     KwPackage,
     KwPub,
     KwFunc,
@@ -53,14 +57,14 @@ pub enum TokenKind {
     KwExtern,
     KwDbg,
 
-    // Identifiers & literals
+    // ชื่อตัวแปร/ฟังก์ชัน (identifier) และค่าคงที่ (literal)
     Ident(String),
     IntLit(u64),
     UnitLit { value: u64, unit: SizeUnit },
     FloatLit(String),
     StrLit(String),
 
-    // Single-character operators & punctuation
+    // ตัวดำเนินการและเครื่องหมายวรรคตอน 1 ตัวอักษร
     Plus,
     Minus,
     Star,
@@ -85,7 +89,7 @@ pub enum TokenKind {
     Semi,
     At,
 
-    // Two-character operators
+    // ตัวดำเนินการ 2 ตัวอักษร
     ColonEq,
     EqEq,
     BangEq,
@@ -99,28 +103,34 @@ pub enum TokenKind {
     Shl,
     Shr,
 
-    // Three-character punctuation
+    // เครื่องหมายวรรคตอน 3 ตัวอักษร (`...`)
     Ellipsis,
 
     Eof,
 }
 
+/// หนึ่ง token พร้อมตำแหน่งจริงในไฟล์ซอร์สต้นฉบับ (`Span`)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
 }
 
+/// ผลการแยกคำสงวนออกจาก identifier ทั่วไป
 pub enum KeywordLookup {
+    /// คำสงวนที่เปิดใช้งานแล้วใน Phase 1
     Active(TokenKind),
+    /// คำสงวนที่จองไว้สำหรับ Phase 2–3 (ห้ามใช้เป็น identifier ใน Phase 1)
     Reserved(&'static str),
+    /// ไม่ใช่คำสงวน — ให้ถือเป็น identifier ทั่วไป
     Ident,
 }
 
+/// ตรวจว่าชื่อที่ normalize NFC แล้วเป็นคำสงวนหรือ identifier ทั่วไป
 #[must_use]
 pub fn lookup_keyword(ident: &str) -> KeywordLookup {
     match ident {
-        // 17 active keywords (Phase 1)
+        // คำสงวนที่เปิดใช้ใน Phase 1 (17 คำ)
         "package" => KeywordLookup::Active(TokenKind::KwPackage),
         "pub" => KeywordLookup::Active(TokenKind::KwPub),
         "func" => KeywordLookup::Active(TokenKind::KwFunc),
@@ -139,7 +149,7 @@ pub fn lookup_keyword(ident: &str) -> KeywordLookup {
         "extern" => KeywordLookup::Active(TokenKind::KwExtern),
         "dbg" => KeywordLookup::Active(TokenKind::KwDbg),
 
-        // 10 reserved keywords (Phase 2–3)
+        // คำสงวนที่จองไว้สำหรับ Phase 2–3 (10 คำ)
         "import" => KeywordLookup::Reserved("import"),
         "enum" => KeywordLookup::Reserved("enum"),
         "interface" => KeywordLookup::Reserved("interface"),
