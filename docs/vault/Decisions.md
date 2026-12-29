@@ -1,4 +1,4 @@
-# VexLang — Architecture Decisions (`D-001`–`D-012`)
+# VexLang — Architecture Decisions (`D-001`–`D-013`)
 
 > ห้ามรื้อการตัดสินใจที่บันทึกไว้แล้ว หากเห็นว่าควรเปลี่ยน ให้เสนอเป็น decision ใหม่ต่อท้ายรายการ
 
@@ -59,3 +59,13 @@
   - ปักหมุด Cranelift (`cranelift-codegen`, `cranelift-frontend`, `cranelift-module`, `cranelift-jit`, `cranelift-object`, `cranelift-native`) ที่เวอร์ชัน `"0.118"` ใน `[workspace.dependencies]` (รองรับ MSRV `1.83 <= 1.85`, `resolver = "3"` และ `rust-toolchain.toml` `1.100.1`)
   - จำกัดให้เฉพาะ `vex-backend-cranelift` พึ่งพา Cranelift เท่านั้น ส่วน `vex-diag`, `vex-lexer`, `vex-parser`, `vex-sema`, `vex-ir` และ `vex-cli` คงเป็น 0 third-party crates
   - ย้าย `unsafe_code = "forbid"` จาก `[workspace.lints.rust]` ไปเป็น `#![forbid(unsafe_code)]` ราย crate (ทั้ง 6 safe crates: `vex-diag`, `vex-lexer`, `vex-parser`, `vex-sema`, `vex-ir`, `vex-cli`) และ `#[forbid(unsafe_code)]` บนโมดูลที่ปลอดภัย (`lower`, `object`, `dwarf`) ใน `vex-backend-cranelift` โดยคง `[workspace.lints.clippy] undocumented_unsafe_blocks = "deny"` เพื่อให้ทุก `unsafe` block ใน `vex-backend-cranelift/{jit,runtime}.rs` ต้องมีคอมเมนต์ `// SAFETY:` กำกับชัดเจน และ **ห้ามใช้ `#[allow(unsafe_code)]`** (เพื่อให้ `vac-check` `L1:suppression` ผ่านสะอาด)
+
+## D-013 — Phase 2 Safety Model Contracts (Built-in Parameterized Types, LIFO Cleanup, Telemetry/Test Schemas & P8 Ownership Type-State)
+- **สถานะ:** Accepted
+- **ตัดสินใจ:** ล็อกสัญญากลาง 4 ข้อก่อนเริ่มพัฒนา Phase 2 (`docs/spec/02-safety.md`) เพื่อกันทางตันด้านชนิดข้อมูล, ลำดับคืนทรัพยากร, รูปแบบรายงาน และความต่อเนื่องของ P8:
+  1. **Built-in Parameterized Types (ก่อน User-Facing Generics Phase 3):** คอมไพเลอร์ใน Phase 2 รู้จักชนิดพารามิเตอร์แบบ built-in โดยตรง ได้แก่ `Result[T, E]`, `SlotMap[T]`, `Handle[T]` และ `[]T` (slice view ที่จองจาก `@arena`); การประกาศ generic type/func โดยผู้ใช้ (`type Foo[T] struct`, `func f[T](...)`) ยังคงปฏิเสธแบบ fail-closed (`E0212`) จนกว่าจะเปิดใช้ใน Phase 3
+  2. **ลำดับ Cleanup `defer × @arena × ?` แบบ LIFO ตาม lexical scope:** เมื่อออกจาก scope (จบ block, `return`, `?`, `break`, `continue`) ให้รัน `defer` ทั้งหมดใน scope นั้นแบบ LIFO ก่อน (ระหว่าง `defer` รัน `@arena` ของ scope นั้นยังมีชีวิตอยู่จึงใช้งานข้อมูลได้ปลอดภัย) แล้วจึงคืนพื้นที่และล้างหน่วยความจำ (`zero_on_free` แบบ volatile wipe ที่ optimizer ลบทิ้งไม่ได้) ของ `@arena` ใน scope นั้น จากนั้นไล่ออกไปยัง scope ชั้นนอกจนจบฟังก์ชัน; ห้ามใช้ `return`, `?`, `break`, `continue` ข้ามออกจากบล็อก `defer { ... }` (`E0213`)
+  3. **Schema คงที่ของ `vex test --format=json` & Error Return Trace Ring Buffer:**
+     - `vex test --format=json` ล็อกโครงสร้าง `{ "ok", "tests_discovered", "tests_ran", "passed", "failed", "skipped", "cases": [...] }` พร้อม **Positive Evidence on Green (`D-003`/`INH-001`)**: หาก `tests_ran == 0` ต้องคืน `ok: false` และ exit non-zero เสมอ
+     - Error Return Trace (`?`, `D-010` #2) ใช้ fixed stack ring buffer ขนาดคงที่ **16 เฟรม** เก็บเฉพาะ `file:line:col` ของจุดสร้าง `Err` และทุกจุด `?` (zero heap allocation) และ **ห้ามเก็บค่า payload หรือข้อมูลใดๆ จาก `@arena(..., zero_on_free)`** (`INH-002`)
+  4. **P8 Type-State ภายใน `vex-sema` (`Ast<Unchecked>` → `TypeCheckedAst` → `OwnedAst` / `TypedAst` → `IrModule<Verified>`):** บังคับให้ทุก AST ที่ส่งเข้า `vex_ir::lower` ต้องผ่านทั้ง type-check และ ownership/exclusivity + arena-escape + defer verifier โดยให้ `TypeCheckedAst` เป็น private ภายใน `vex-sema` เพื่อกันการข้าม ownership pass และคงความเข้ากันได้ของ `vex_ir::lower` กับเทสต์เดิมใน `vac-check` `L2a`
