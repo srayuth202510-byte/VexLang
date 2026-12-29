@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 use vex_backend_cranelift::{build_executable, run_jit_test_fn, run_jit_with_options};
-use vex_diag::{Diagnostic, DiagnosticsReport, Lang, Severity, escape_json_str, explain_code};
+use vex_diag::{
+    Diagnostic, DiagnosticsReport, Lang, Severity, escape_json_str, explain_code,
+    known_guide_topics, lookup_guide_topic, render_guide_index_json, render_guide_index_text,
+};
 use vex_ir::{IrModule, IrType, Verified, lower};
 use vex_lexer::tokenize_bytes;
 use vex_parser::parse;
@@ -31,6 +34,7 @@ enum Command {
     Build,
     Run,
     Explain,
+    Guide,
     Test,
     Fmt,
     Inspect,
@@ -46,6 +50,7 @@ impl Command {
             Self::Build => "build",
             Self::Run => "run",
             Self::Explain => "explain",
+            Self::Guide => "guide",
             Self::Test => "test",
             Self::Fmt => "fmt",
             Self::Inspect => "inspect",
@@ -74,6 +79,7 @@ fn usage_text() -> &'static str {
        build <file>      Build a native binary (cranelift-object + cc; skips *_test.vex)\n\
        run <file>        Execute via cranelift-jit\n\
        test [path]       Run *_test.vex suites with Positive Evidence (E0920 on 0 ran)\n\
+       guide [topic]     Show built-in Vex language guide (en/th, text/json)\n\
        explain <code>    Explain a Vex error code with examples (en/th)\n\
        fmt               Format source files canonically (planned)\n\
        inspect           Inspect signatures, layouts, and unsafe blocks (planned)\n\
@@ -183,6 +189,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             "build" if command.is_none() => command = Some(Command::Build),
             "run" if command.is_none() => command = Some(Command::Run),
             "explain" if command.is_none() => command = Some(Command::Explain),
+            "guide" if command.is_none() => command = Some(Command::Guide),
             "test" if command.is_none() => command = Some(Command::Test),
             "fmt" if command.is_none() => command = Some(Command::Fmt),
             "inspect" if command.is_none() => command = Some(Command::Inspect),
@@ -547,6 +554,39 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                 }
             }
         }
+        Command::Guide => match parsed.input.as_deref() {
+            None => {
+                let out = match parsed.format {
+                    OutputFormat::Text => render_guide_index_text(parsed.lang),
+                    OutputFormat::Json => render_guide_index_json(parsed.lang),
+                };
+                (0, out, true)
+            }
+            Some(topic) => match lookup_guide_topic(topic) {
+                Some(entry) => {
+                    let out = match parsed.format {
+                        OutputFormat::Text => entry.to_text(parsed.lang),
+                        OutputFormat::Json => entry.to_json(parsed.lang),
+                    };
+                    (0, out, true)
+                }
+                None => {
+                    let available = known_guide_topics().join(", ");
+                    let diag = *cli_err(
+                        "E0001",
+                        "unknown_guide_topic",
+                        format!("unknown guide topic `{topic}` (available: {available})"),
+                        format!("ไม่รู้จักหัวข้อคู่มือ `{topic}` (หัวข้อที่มี: {available})"),
+                    );
+                    let to_stdout = parsed.format == OutputFormat::Json;
+                    (
+                        EXIT_USAGE,
+                        render_diagnostics(vec![diag], parsed.format, parsed.lang),
+                        to_stdout,
+                    )
+                }
+            },
+        },
         Command::Test => run_test_command(&parsed),
         cmd => {
             let diag = Diagnostic {
@@ -1014,5 +1054,28 @@ mod tests {
         assert!(to_stdout);
         assert!(out.contains("\"code\":\"E0001\""));
         assert!(out.contains("\"file\":null,\"span\":null"));
+    }
+
+    #[test]
+    fn guide_index_topic_and_unknown_topic_behave_correctly() {
+        let (code, out, to_stdout) = run_with_args(&s(&["guide"]));
+        assert_eq!(code, 0);
+        assert!(to_stdout);
+        assert!(out.contains("ownership"));
+        assert!(out.contains("arena"));
+
+        let (code, out, to_stdout) =
+            run_with_args(&s(&["guide", "ownership", "--format=json", "--lang=th"]));
+        assert_eq!(code, 0);
+        assert!(to_stdout);
+        assert!(out.starts_with("{\"ok\":true,\"command\":\"guide\",\"topic\":\"ownership\""));
+        assert!(out.contains("\"rules\":["));
+
+        let (code, out, to_stdout) =
+            run_with_args(&s(&["guide", "bogus", "--format=json", "--lang=th"]));
+        assert_eq!(code, EXIT_USAGE);
+        assert!(to_stdout);
+        assert!(out.contains("\"code\":\"E0001\""));
+        assert!(out.contains("unknown_guide_topic"));
     }
 }

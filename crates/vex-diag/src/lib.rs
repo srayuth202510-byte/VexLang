@@ -7,8 +7,13 @@
 use std::fmt::Write;
 
 mod explain;
+mod guide;
 
 pub use explain::{ErrorExplanation, explain_code, known_error_codes};
+pub use guide::{
+    GuideTopic, known_guide_topics, lookup_guide_topic, render_guide_index_json,
+    render_guide_index_text,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Span {
@@ -326,5 +331,32 @@ mod tests {
             assert!(json_th.contains("\"good_example\":\""));
         }
         assert_eq!(explain_code("E9999"), None);
+    }
+
+    #[test]
+    fn guide_covers_all_known_topics_in_en_and_th() {
+        let topics = known_guide_topics();
+        assert!(topics.len() >= 7);
+        for topic in topics {
+            let entry = lookup_guide_topic(topic).unwrap();
+            assert_eq!(entry.topic, *topic);
+            let upper = topic.to_ascii_uppercase();
+            assert_eq!(lookup_guide_topic(&upper), Some(entry));
+            assert!(
+                entry
+                    .to_text(Lang::En)
+                    .contains(&format!("[guide:{topic}]"))
+            );
+            assert!(entry.to_text(Lang::Th).contains("กติกาสำคัญ:"));
+            assert!(
+                entry
+                    .to_json(Lang::En)
+                    .starts_with("{\"ok\":true,\"command\":\"guide\",\"topic\":\"")
+            );
+            assert!(entry.to_json(Lang::Th).contains("\"example\":\""));
+        }
+        assert!(render_guide_index_text(Lang::En).contains("ownership"));
+        assert!(render_guide_index_json(Lang::Th).contains("\"topics\":["));
+        assert_eq!(lookup_guide_topic("nonexistent"), None);
     }
 }
