@@ -1,0 +1,37 @@
+package billing
+
+type LineItem struct {
+    price i64
+    qty i64
+}
+
+func swap(inout a i64, inout b i64) {
+    tmp := a
+    a = b
+    b = tmp
+}
+
+func Testคำนวณยอดสุทธิ(inout t testing.T) {
+    a := LineItem { price: 150, qty: 2 }
+    b := LineItem { price: 50, qty: 4 }
+    total := a.price * a.qty + b.price * b.qty
+    t.Assert(total == 500, "expected total 500")
+}
+
+func TestArenaAndSlotMap(inout t testing.T) Result[void, str] {
+    @arena(4KB) {
+        var m SlotMap[i64] = slotmap_new(4)
+        h := m.Insert(42)
+        v := m.Get(h)?
+        t.Assert(v == 42, "expected value 42 from SlotMap")
+        t.Assert(m.Remove(h), "expected Remove to succeed")
+        t.Assert(m.Len() == 0, "expected empty SlotMap")
+        return Ok()
+    }
+}
+
+func TestExclusivitySwap(inout t testing.T) {
+    var pair = LineItem { price: 10, qty: 99 }
+    swap(inout pair.price, inout pair.qty)
+    t.Assert(pair.price == 99 && pair.qty == 10, "expected swapped fields")
+}

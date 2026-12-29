@@ -5,9 +5,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use vex_backend_cranelift::{build_executable, run_jit_with_options};
+use std::time::Instant;
+use vex_backend_cranelift::{build_executable, run_jit_test_fn, run_jit_with_options};
 use vex_diag::{Diagnostic, DiagnosticsReport, Lang, Severity, escape_json_str, explain_code};
-use vex_ir::{IrModule, Verified, lower};
+use vex_ir::{IrModule, IrType, Verified, lower};
 use vex_lexer::tokenize_bytes;
 use vex_parser::parse;
 use vex_sema::{CheckOptions, check_with_options};
@@ -58,6 +59,7 @@ struct CliArgs {
     command: Command,
     input: Option<String>,
     output: Option<String>,
+    filter: Option<String>,
     release: bool,
     trace_arena: bool,
     format: OutputFormat,
@@ -66,18 +68,19 @@ struct CliArgs {
 
 fn usage_text() -> &'static str {
     "Vex compiler & toolchain (Phase 2)\n\n\
-     Usage: vex <command> [file.vex] [options]\n\n\
+     Usage: vex <command> [file.vex|dir] [options]\n\n\
      Commands:\n\
        check <file>      Type-check and verify IR\n\
-       build <file>      Build a native binary (cranelift-object + cc)\n\
+       build <file>      Build a native binary (cranelift-object + cc; skips *_test.vex)\n\
        run <file>        Execute via cranelift-jit\n\
+       test [path]       Run *_test.vex suites with Positive Evidence (E0920 on 0 ran)\n\
        explain <code>    Explain a Vex error code with examples (en/th)\n\
-       test              Run *_test.vex suites with Positive Evidence (planned)\n\
        fmt               Format source files canonically (planned)\n\
        inspect           Inspect signatures, layouts, and unsafe blocks (planned)\n\
        graph             Print module/call graph (planned)\n\n\
      Options:\n\
        -o, --output <path>  Output binary path for `vex build`\n\
+       -f, --filter <substr> Filter tests by substring for `vex test`\n\
        --release            Enable release rules (forbids `dbg(...)`)\n\
        --trace-arena        Emit @arena metadata JSON lines to stderr (never logs payloads)\n\
        --format=text|json   Output format (default: text)\n\
@@ -109,6 +112,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             command: Command::Help,
             input: None,
             output: None,
+            filter: None,
             release: false,
             trace_arena: false,
             format: OutputFormat::Text,
@@ -119,6 +123,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
     let mut command: Option<Command> = None;
     let mut input: Option<String> = None;
     let mut output: Option<String> = None;
+    let mut filter: Option<String> = None;
     let mut release = false;
     let mut trace_arena = false;
     let mut format = OutputFormat::Text;
@@ -138,6 +143,24 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             "--format=text" => format = OutputFormat::Text,
             "--lang=en" => lang = Lang::En,
             "--lang=th" => lang = Lang::Th,
+            "-f" | "--filter" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err(cli_err(
+                        "E0001",
+                        "invalid_cli_argument",
+                        format!("missing filter substring after `{arg}`"),
+                        format!("ไม่ได้ระบุข้อความกรองหลัง `{arg}`"),
+                    ));
+                };
+                filter = Some(val.clone());
+            }
+            other if other.starts_with("-f=") => {
+                filter = Some(other["-f=".len()..].to_string());
+            }
+            other if other.starts_with("--filter=") => {
+                filter = Some(other["--filter=".len()..].to_string());
+            }
             "-o" | "--output" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
@@ -227,6 +250,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
         command: resolved,
         input,
         output,
+        filter,
         release,
         trace_arena,
         format,
@@ -380,6 +404,20 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             };
+            if path.ends_with("_test.vex") {
+                let diag = *cli_err(
+                    "E0001",
+                    "test_file_not_buildable",
+                    format!("`vex build` skips test file `{path}`; run it with `vex test`"),
+                    format!("`vex build` ข้ามไฟล์เทสต์ `{path}` กรุณารันด้วย `vex test`"),
+                );
+                let to_stdout = parsed.format == OutputFormat::Json;
+                return (
+                    EXIT_USAGE,
+                    render_diagnostics(vec![diag], parsed.format, parsed.lang),
+                    to_stdout,
+                );
+            }
             let ir = match compile_to_ir(path, parsed.release) {
                 Ok(ir) => ir,
                 Err((code, diags)) => {
@@ -418,6 +456,20 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             };
+            if path.ends_with("_test.vex") {
+                let diag = *cli_err(
+                    "E0001",
+                    "test_file_not_buildable",
+                    format!("`vex build` skips test file `{path}`; run it with `vex test`"),
+                    format!("`vex build` ข้ามไฟล์เทสต์ `{path}` กรุณารันด้วย `vex test`"),
+                );
+                let to_stdout = parsed.format == OutputFormat::Json;
+                return (
+                    EXIT_USAGE,
+                    render_diagnostics(vec![diag], parsed.format, parsed.lang),
+                    to_stdout,
+                );
+            }
             let ir = match compile_to_ir(path, parsed.release) {
                 Ok(ir) => ir,
                 Err((code, diags)) => {
@@ -495,6 +547,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                 }
             }
         }
+        Command::Test => run_test_command(&parsed),
         cmd => {
             let diag = Diagnostic {
                 code: "E0900",
@@ -516,6 +569,295 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
             )
         }
     }
+}
+
+fn discover_test_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::io::Error> {
+    if root.is_file() {
+        if root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("_test.vex"))
+        {
+            out.push(root.to_path_buf());
+        }
+        return Ok(());
+    }
+    if !root.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if path.is_dir() {
+            if name_str == "target" || name_str.starts_with('.') {
+                continue;
+            }
+            discover_test_files(&path, out)?;
+        } else if name_str.ends_with("_test.vex") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+struct TestCaseReport {
+    file: String,
+    name: String,
+    passed: bool,
+    duration_ms: u64,
+    error_code: Option<String>,
+    message: Option<String>,
+    error_trace: Vec<String>,
+}
+
+struct TestSuiteSummary<'a> {
+    ok: bool,
+    tests_discovered: usize,
+    tests_ran: usize,
+    passed: usize,
+    failed: usize,
+    skipped: usize,
+    cases: &'a [TestCaseReport],
+    diags: &'a [Diagnostic],
+}
+
+fn render_test_json(summary: &TestSuiteSummary<'_>, lang: Lang) -> String {
+    let mut cases_json = Vec::with_capacity(summary.cases.len());
+    for c in summary.cases {
+        let status = if c.passed { "passed" } else { "failed" };
+        let err_code = match &c.error_code {
+            Some(s) => format!("\"{}\"", escape_json_str(s)),
+            None => "null".to_string(),
+        };
+        let msg = match &c.message {
+            Some(s) => format!("\"{}\"", escape_json_str(s)),
+            None => "null".to_string(),
+        };
+        let trace_items = c
+            .error_trace
+            .iter()
+            .map(|t| format!("\"{}\"", escape_json_str(t)))
+            .collect::<Vec<_>>()
+            .join(",");
+        cases_json.push(format!(
+            "{{\"file\":\"{}\",\"name\":\"{}\",\"status\":\"{status}\",\"duration_ms\":{},\"error_code\":{err_code},\"message\":{msg},\"error_trace\":[{trace_items}]}}",
+            escape_json_str(&c.file),
+            escape_json_str(&c.name),
+            c.duration_ms,
+        ));
+    }
+    let diag_report = DiagnosticsReport::from_diagnostics(summary.diags.to_vec()).to_json(lang);
+    let diag_array = diag_report
+        .split_once("\"diagnostics\":")
+        .map_or("[]", |(_, rest)| rest.trim_end_matches('}'));
+    format!(
+        "{{\"ok\":{},\"tests_discovered\":{},\"tests_ran\":{},\"passed\":{},\"failed\":{},\"skipped\":{},\"cases\":[{}],\"diagnostics\":{diag_array}}}",
+        summary.ok,
+        summary.tests_discovered,
+        summary.tests_ran,
+        summary.passed,
+        summary.failed,
+        summary.skipped,
+        cases_json.join(","),
+    )
+}
+
+fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
+    let target = parsed.input.as_deref().unwrap_or(".");
+    let mut files = Vec::new();
+    if let Err(err) = discover_test_files(Path::new(target), &mut files) {
+        let diag = Diagnostic {
+            code: "E0003",
+            kind: "file_io_error",
+            severity: Severity::Error,
+            span: None,
+            message_en: format!("failed to scan `{target}`: {err}"),
+            message_th: format!("ค้นหาไฟล์เทสต์ใน `{target}` ไม่สำเร็จ: {err}"),
+            suggested_edits: Vec::new(),
+        };
+        let to_stdout = parsed.format == OutputFormat::Json;
+        return (
+            EXIT_SOFTWARE,
+            render_diagnostics(vec![diag], parsed.format, parsed.lang),
+            to_stdout,
+        );
+    }
+    files.sort();
+
+    let mut tests_discovered = 0usize;
+    let mut tests_ran = 0usize;
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut cases = Vec::new();
+
+    for file_path in &files {
+        let Some(p_str) = file_path.to_str() else {
+            continue;
+        };
+        let ir = match compile_to_ir(p_str, parsed.release) {
+            Ok(ir) => ir,
+            Err((code, diags)) => {
+                let to_stdout = parsed.format == OutputFormat::Json;
+                return (
+                    code,
+                    render_diagnostics(diags, parsed.format, parsed.lang),
+                    to_stdout,
+                );
+            }
+        };
+
+        let mut test_names = Vec::new();
+        for func in ir.functions() {
+            if !func.name.starts_with("Test") {
+                continue;
+            }
+            let ret_ok = match func.ret {
+                IrType::Void => true,
+                IrType::Result(rid) => ir
+                    .results()
+                    .get(rid.0 as usize)
+                    .is_some_and(|r| r.ok == IrType::Void),
+                _ => false,
+            };
+            if func.params.len() != 1 || func.params[0].ty != IrType::Ptr || !ret_ok {
+                let diag = Diagnostic {
+                    code: "E0202",
+                    kind: "invalid_test_signature",
+                    severity: Severity::Error,
+                    span: Some(func.span.clone()),
+                    message_en: format!(
+                        "test function `{}` must have signature `func {}(inout t testing.T)` or return `Result[void, E]`",
+                        func.name, func.name
+                    ),
+                    message_th: format!(
+                        "ฟังก์ชันเทสต์ `{}` ต้องมีลายเซ็น `func {}(inout t testing.T)` หรือคืน `Result[void, E]`",
+                        func.name, func.name
+                    ),
+                    suggested_edits: Vec::new(),
+                };
+                let to_stdout = parsed.format == OutputFormat::Json;
+                return (
+                    EXIT_COMPILE_ERROR,
+                    render_diagnostics(vec![diag], parsed.format, parsed.lang),
+                    to_stdout,
+                );
+            }
+            test_names.push(func.name.clone());
+        }
+
+        let display_file = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(p_str)
+            .to_string();
+
+        for fn_name in test_names {
+            tests_discovered += 1;
+            if let Some(ref flt) = parsed.filter
+                && !fn_name.contains(flt.as_str())
+            {
+                skipped += 1;
+                continue;
+            }
+            tests_ran += 1;
+            let start = Instant::now();
+            match run_jit_test_fn(&ir, &fn_name, parsed.trace_arena) {
+                Ok(outcome) => {
+                    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+                    if outcome.passed {
+                        passed += 1;
+                    } else {
+                        failed += 1;
+                    }
+                    cases.push(TestCaseReport {
+                        file: display_file.clone(),
+                        name: fn_name,
+                        passed: outcome.passed,
+                        duration_ms,
+                        error_code: outcome.error_code,
+                        message: outcome.message,
+                        error_trace: outcome.error_trace,
+                    });
+                }
+                Err(diag) => {
+                    failed += 1;
+                    cases.push(TestCaseReport {
+                        file: display_file.clone(),
+                        name: fn_name,
+                        passed: false,
+                        duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+                        error_code: Some(diag.code.to_string()),
+                        message: Some(diag.message_en),
+                        error_trace: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Positive Evidence on Green (D-003 / INH-001): ห้ามรายงาน 0 tests ran เป็นผ่าน
+    let mut diags = Vec::new();
+    if tests_ran == 0 {
+        diags.push(Diagnostic {
+            code: "E0920",
+            kind: "zero_tests_ran",
+            severity: Severity::Error,
+            span: None,
+            message_en: format!(
+                "zero tests ran (discovered={tests_discovered}, skipped={skipped}); Positive Evidence forbids passing with 0 tests"
+            ),
+            message_th: format!(
+                "รันเทสต์ได้ 0 ตัว (พบ={tests_discovered}, ข้าม={skipped}) กฎ Positive Evidence ห้ามรายงานผ่านเมื่อรัน 0 เทสต์"
+            ),
+            suggested_edits: Vec::new(),
+        });
+    }
+
+    let ok = tests_ran > 0 && failed == 0;
+    let exit_code = if ok { 0 } else { EXIT_COMPILE_ERROR };
+    let out = match parsed.format {
+        OutputFormat::Json => render_test_json(
+            &TestSuiteSummary {
+                ok,
+                tests_discovered,
+                tests_ran,
+                passed,
+                failed,
+                skipped,
+                cases: &cases,
+                diags: &diags,
+            },
+            parsed.lang,
+        ),
+        OutputFormat::Text => {
+            let mut lines = Vec::new();
+            for c in &cases {
+                let tag = if c.passed { "PASS" } else { "FAIL" };
+                lines.push(format!(
+                    "{tag} {}::{} ({}ms)",
+                    c.file, c.name, c.duration_ms
+                ));
+                if let Some(ref msg) = c.message {
+                    lines.push(format!("  {msg}"));
+                }
+                for frame in &c.error_trace {
+                    lines.push(format!("  at {frame}"));
+                }
+            }
+            lines.push(format!(
+                "summary: ok={ok} discovered={tests_discovered} ran={tests_ran} passed={passed} failed={failed} skipped={skipped}"
+            ));
+            for d in &diags {
+                lines.push(d.to_text(parsed.lang));
+            }
+            lines.join("\n")
+        }
+    };
+    let to_stdout = parsed.format == OutputFormat::Json || ok;
+    (exit_code, out, to_stdout)
 }
 
 fn main() -> ExitCode {
@@ -571,14 +913,34 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_test_command_fails_closed_with_exit_70_and_null_span() {
-        let (code, out, to_stdout) = run_with_args(&s(&["test", "--format=json", "--lang=th"]));
+    fn unimplemented_fmt_command_fails_closed_with_exit_70_and_null_span() {
+        let (code, out, to_stdout) = run_with_args(&s(&["fmt", "--format=json", "--lang=th"]));
         assert_eq!(code, EXIT_SOFTWARE);
         assert!(to_stdout);
         assert!(out.starts_with("{\"ok\":false,\"diagnostics\":["));
         assert!(out.contains("\"code\":\"E0900\""));
         assert!(out.contains("\"file\":null,\"span\":null"));
-        assert!(out.contains("คำสั่ง `vex test` ยังไม่ได้พัฒนา"));
+        assert!(out.contains("คำสั่ง `vex fmt` ยังไม่ได้พัฒนา"));
+    }
+
+    #[test]
+    fn vex_test_on_empty_dir_fails_closed_with_e0920() {
+        let empty =
+            std::env::temp_dir().join(format!("vex_cli_empty_tests_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty);
+        std::fs::create_dir_all(&empty).unwrap();
+        let (code, out, to_stdout) = run_with_args(&s(&[
+            "test",
+            empty.to_str().unwrap(),
+            "--format=json",
+            "--lang=th",
+        ]));
+        let _ = std::fs::remove_dir_all(&empty);
+        assert_eq!(code, EXIT_COMPILE_ERROR);
+        assert!(to_stdout);
+        assert!(out.contains("\"ok\":false"));
+        assert!(out.contains("\"tests_ran\":0"));
+        assert!(out.contains("\"code\":\"E0920\""));
     }
 
     #[test]

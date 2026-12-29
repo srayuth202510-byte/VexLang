@@ -52,10 +52,74 @@ impl ErrTraceBuffer {
 
 thread_local! {
     static LAST_PANIC: RefCell<Option<Diagnostic>> = const { RefCell::new(None) };
+    static LAST_TEST_FAILURE: RefCell<Option<TestFailure>> = const { RefCell::new(None) };
     static ERR_TRACE: RefCell<ErrTraceBuffer> = const { RefCell::new(ErrTraceBuffer::new()) };
     static TRACE_ARENA: Cell<bool> = const { Cell::new(false) };
     static ACTIVE_ARENAS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     static ACTIVE_SLOTMAPS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// ข้อมูลความล้มเหลวของเทสต์จาก `t.Fail(msg)` หรือ `t.Assert(cond, msg)`
+pub(crate) struct TestFailure {
+    pub message: String,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// ล้างสถานะ test failure ก่อนรันเทสต์ใหม่
+pub(crate) fn clear_test_failure() {
+    LAST_TEST_FAILURE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+/// ดึง `TestFailure` ล่าสุด (ถ้ามี)
+pub(crate) fn take_test_failure() -> Option<TestFailure> {
+    LAST_TEST_FAILURE.with(|slot| slot.borrow_mut().take())
+}
+
+/// คืนภาพรวม Error Return Trace เป็นข้อความ metadata (ห้ามมี payload ตาม `INH-002`)
+pub(crate) fn snapshot_err_trace() -> Vec<String> {
+    ERR_TRACE.with(|slot| {
+        let buf = slot.borrow();
+        let mut out = Vec::with_capacity(buf.len + usize::from(buf.dropped > 0));
+        if buf.dropped > 0 {
+            out.push(format!("... ({} older frames dropped)", buf.dropped));
+        }
+        for i in 0..buf.len {
+            let frame = buf.frames[(buf.head + i) % MAX_ERR_TRACE_FRAMES];
+            // SAFETY: file_ptr/file_len มาจาก static rodata ที่ Cranelift emit ไว้ใน JITModule ที่ยังมีชีวิต
+            let file = unsafe { slice_str(frame.file_ptr as *const u8, frame.file_len) };
+            let label = if frame.kind == 0 { "Err" } else { "?" };
+            out.push(format!("{file}:{}:{} ({label})", frame.line, frame.col));
+        }
+        out
+    })
+}
+
+/// callback สำหรับ `t.Fail(msg)` และ `t.Assert(cond, msg)` ฝั่ง JIT
+pub(crate) extern "C" fn vex_test_fail_jit(
+    msg_ptr: *const u8,
+    msg_len: u64,
+    file_ptr: *const u8,
+    file_len: u64,
+    line: u32,
+    col: u32,
+) {
+    // SAFETY: msg/file มาจากสตริงที่ยัง live ระหว่างการเรียกและ static rodata ใน JITModule
+    let (msg, file) = unsafe { (slice_str(msg_ptr, msg_len), slice_str(file_ptr, file_len)) };
+    LAST_TEST_FAILURE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(TestFailure {
+                message: msg.to_string(),
+                file: file.to_string(),
+                line,
+                col,
+            });
+        }
+    });
 }
 
 /// ล้าง Error Return Trace ring buffer ก่อนรันรอบใหม่

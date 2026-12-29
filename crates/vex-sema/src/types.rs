@@ -59,6 +59,7 @@ pub enum Type {
     Result { ok: Box<Type>, err: Box<Type> },
     SlotMap(Box<Type>),
     Handle(Box<Type>),
+    TestingT,
     Struct(String),
 }
 
@@ -198,7 +199,7 @@ impl Type {
             | Self::ConstPtr(_)
             | Self::MutPtr(_)
             | Self::Handle(_) => true,
-            Self::Slice(_) | Self::SlotMap(_) => false,
+            Self::Slice(_) | Self::SlotMap(_) | Self::TestingT => false,
             Self::Result { ok, err } => ok.is_copy(structs) && err.is_copy(structs),
             Self::Struct(name) => structs.get(name).is_some_and(|info| {
                 // ป้องกัน recursion กรณี struct ผิดพลาดก่อนผ่านการตรวจวงจร
@@ -234,6 +235,7 @@ impl Type {
             }
             Self::SlotMap(elem) => format!("SlotMap[{}]", elem.display_name()),
             Self::Handle(elem) => format!("Handle[{}]", elem.display_name()),
+            Self::TestingT => "testing.T".to_string(),
             Self::Struct(name) => name.clone(),
         }
     }

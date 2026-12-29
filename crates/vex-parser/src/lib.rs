@@ -607,6 +607,23 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        if name == "testing" && self.check(&TokenKind::Dot) {
+            let _ = self.bump();
+            let (member, member_span) = self.expect_ident("type name after `testing.`")?;
+            if member == "T" {
+                return Ok(TypeExpr {
+                    kind: TypeKind::Named("testing.T".to_string()),
+                    span: merge_span(&name_span, &member_span),
+                });
+            }
+            return Err(parse_error(
+                "E0151",
+                "unknown_type",
+                member_span,
+                format!("unknown type `testing.{member}` (expected `testing.T`)"),
+                format!("ไม่รู้จักชนิด `testing.{member}` (คาดว่า `testing.T`)"),
+            ));
+        }
         Ok(TypeExpr {
             kind: TypeKind::Named(name),
             span: name_span,

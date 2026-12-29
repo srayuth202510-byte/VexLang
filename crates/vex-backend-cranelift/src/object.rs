@@ -521,6 +521,19 @@ void __vex_slotmap_free(void *map) {
     free(sm->free_list);
     free(sm);
 }
+
+void __vex_test_fail(
+    const uint8_t *msg_ptr, uint64_t msg_len,
+    const uint8_t *file_ptr, uint64_t file_len,
+    uint32_t line, uint32_t col
+) {
+    fprintf(stderr, "test failed at %.*s:%u:%u: %.*s\n",
+        (int)file_len, (const char *)file_ptr,
+        (unsigned)line, (unsigned)col,
+        (int)msg_len, (const char *)msg_ptr);
+    fflush(stderr);
+    exit(1);
+}
 "#;
 
 /// RAII guard สำหรับลบโฟลเดอร์ชั่วคราวหลัง link เสร็จ (หรือล้มเหลว)

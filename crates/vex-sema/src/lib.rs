@@ -452,7 +452,9 @@ impl Checker {
     fn resolve_type_expr(&mut self, ty_expr: &TypeExpr) -> Option<Type> {
         match &ty_expr.kind {
             TypeKind::Named(name) => {
-                if let Some(prim) = Type::from_primitive_name(name) {
+                if name == "testing.T" {
+                    Some(Type::TestingT)
+                } else if let Some(prim) = Type::from_primitive_name(name) {
                     Some(prim)
                 } else if self.structs.contains_key(name) {
                     Some(Type::Struct(name.clone()))
@@ -1307,13 +1309,21 @@ impl Checker {
                 let _ = self.check_expr(index, Some(&Type::Usize));
                 match base_ty {
                     Type::Slice(elem) => *elem,
+                    // อ่านไบต์จาก `str` แบบ read-only ได้ (`s[i]` -> `u8`) แต่แก้ค่าไม่ได้
+                    Type::Str => Type::U8,
                     other => {
                         self.emit(
                             "E0202",
                             "invalid_index",
                             base.span.clone(),
-                            format!("cannot index non-slice type `{}`", other.display_name()),
-                            format!("ไม่สามารถ index ชนิดที่ไม่ใช่ slice (`{}`)", other.display_name()),
+                            format!(
+                                "cannot index type `{}` (expected slice or `str`)",
+                                other.display_name()
+                            ),
+                            format!(
+                                "ไม่สามารถ index ชนิด `{}` (รองรับเฉพาะ slice และ `str`)",
+                                other.display_name()
+                            ),
                         );
                         return None;
                     }
@@ -1902,12 +1912,58 @@ impl Checker {
         args: &[CallArg],
         span: &Span,
     ) -> Option<Type> {
-        let is_mut_method = matches!(method, "Insert" | "Remove");
+        let is_mut_method = matches!(method, "Insert" | "Remove" | "Fail" | "Assert");
         let base_ty = if is_mut_method {
             self.check_assign_target(base)?
         } else {
             self.check_expr(base, None)?
         };
+        if base_ty == Type::TestingT {
+            return match method {
+                "Fail" => {
+                    if args.len() != 1 {
+                        self.emit(
+                            "E0202",
+                            "wrong_arity",
+                            span.clone(),
+                            format!("`testing.T.Fail` expects 1 argument, found {}", args.len()),
+                            format!("`testing.T.Fail` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
+                    Some(Type::Void)
+                }
+                "Assert" => {
+                    if args.len() != 2 {
+                        self.emit(
+                            "E0202",
+                            "wrong_arity",
+                            span.clone(),
+                            format!(
+                                "`testing.T.Assert` expects 2 arguments, found {}",
+                                args.len()
+                            ),
+                            format!("`testing.T.Assert` ต้องการ 2 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let _ = self.check_expr(&args[0].expr, Some(&Type::Bool));
+                    let _ = self.check_expr(&args[1].expr, Some(&Type::Str));
+                    Some(Type::Void)
+                }
+                _ => {
+                    self.emit(
+                        "E0201",
+                        "unknown_method",
+                        span.clone(),
+                        format!("`testing.T` has no method `{method}`"),
+                        format!("`testing.T` ไม่มีเมธอด `{method}`"),
+                    );
+                    None
+                }
+            };
+        }
         let Type::SlotMap(elem) = base_ty else {
             self.emit(
                 "E0201",

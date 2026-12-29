@@ -43,6 +43,8 @@ pub fn run_jit(ir: &IrModule<Verified>) -> Result<i32, Box<Diagnostic>> {
     jit::run_jit(ir)
 }
 
+pub use jit::TestRunOutcome;
+
 /// คอมไพล์ `IrModule<Verified>` ในหน่วยความจำด้วย `cranelift-jit` พร้อมตัวเลือก `--trace-arena`
 ///
 /// เมื่อ `trace_arena` เป็น `true` จะพิมพ์เฉพาะ metadata JSON ของ `@arena` ออก `stderr` (ห้าม log payload ตาม `INH-002`)
@@ -51,6 +53,15 @@ pub fn run_jit_with_options(
     trace_arena: bool,
 ) -> Result<i32, Box<Diagnostic>> {
     jit::run_jit_with_options(ir, trace_arena)
+}
+
+/// คอมไพล์และรันฟังก์ชันเทสต์ `func Test*(inout t testing.T)` 1 ครั้งผ่าน `cranelift-jit` (`retries = 0`)
+pub fn run_jit_test_fn(
+    ir: &IrModule<Verified>,
+    fn_name: &str,
+    trace_arena: bool,
+) -> Result<TestRunOutcome, Box<Diagnostic>> {
+    jit::run_jit_test_fn(ir, fn_name, trace_arena)
 }
 
 /// คอมไพล์ `IrModule<Verified>` เป็นไฟล์วัตถุ ELF (`.o`) พร้อม section `.debug_line` (DWARF v4)

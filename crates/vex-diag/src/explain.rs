@@ -54,7 +54,7 @@ const KNOWN_CODES: &[&str] = &[
     "E0001", "E0002", "E0003", "E0101", "E0102", "E0103", "E0104", "E0105", "E0106", "E0150",
     "E0151", "E0200", "E0201", "E0202", "E0203", "E0204", "E0205", "E0206", "E0207", "E0208",
     "E0209", "E0210", "E0211", "E0212", "E0213", "E0220", "E0221", "E0300", "E0301", "E0401",
-    "E0402", "E0900", "E0910", "E0911",
+    "E0402", "E0900", "E0910", "E0911", "E0920",
 ];
 
 const EXPLANATIONS: &[ErrorExplanation] = &[
@@ -363,6 +363,15 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         summary_th: "การตรวจ generation ของ `Handle[T]` พบว่า slot นั้นถูกลบหรือถูกนำกลับมาใช้ใหม่แล้ว ในโหมด dev จะแจ้ง `E0911` พร้อมตำแหน่งสร้าง (`created_at`) และตำแหน่งลบ (`removed_at`) โดยไม่พิมพ์ข้อมูลภายใน (`INH-002`) ส่วนโหมด `--release` จะคืน `Err(\"stale handle\")`",
         bad_example: "h := m.Insert(42)\n_ = m.Remove(h)\n_ = m.Get(h)?",
         good_example: "h := m.Insert(42)\nv := m.Get(h)?\n_ = m.Remove(h)",
+    },
+    ErrorExplanation {
+        code: "E0920",
+        title_en: "Zero tests ran (Positive Evidence required)",
+        title_th: "รันเทสต์ได้ 0 ตัว (บังคับ Positive Evidence on Green)",
+        summary_en: "Under `D-003` and `INH-001`, `vex test` never reports `0 tests ran` as passed. Add at least one `func Test<Name>(inout t testing.T)` in a `*_test.vex` file or adjust the `-f` filter.",
+        summary_th: "ตาม `D-003` และ `INH-001` คำสั่ง `vex test` ห้ามรายงาน `0 tests ran` เป็นผ่าน ต้องมีฟังก์ชัน `func Test<Name>(inout t testing.T)` ในไฟล์ `*_test.vex` อย่างน้อย 1 ตัว หรือปรับเงื่อนไข `-f` ให้ตรงเทสต์ที่มีจริง",
+        bad_example: "vex test ./empty_dir",
+        good_example: "vex test tests/vex_tests -f Test",
     },
 ];
 

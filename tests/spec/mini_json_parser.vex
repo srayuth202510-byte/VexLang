@@ -1,0 +1,146 @@
+package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+func skip_ws(src str, inout pos usize) {
+    for pos < src.len {
+        b := src[pos]
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            pos = pos + 1
+        } else {
+            break
+        }
+    }
+}
+
+func expect_byte(src str, inout pos usize, expected u8) Result[void, str] {
+    skip_ws(src, inout pos)
+    if pos >= src.len || src[pos] != expected {
+        return Err("unexpected byte")
+    }
+    pos = pos + 1
+    return Ok()
+}
+
+func parse_string_skip(src str, inout pos usize) Result[usize, str] {
+    expect_byte(src, inout pos, 34)?
+    start := pos
+    for pos < src.len {
+        if src[pos] == 34 {
+            key_len := pos - start
+            pos = pos + 1
+            return Ok(key_len)
+        }
+        pos = pos + 1
+    }
+    return Err("unterminated string")
+}
+
+func parse_bool_true(src str, inout pos usize) Result[bool, str] {
+    skip_ws(src, inout pos)
+    if pos + 4 > src.len {
+        return Err("expected true")
+    }
+    if src[pos] == 116 && src[pos + 1] == 114 && src[pos + 2] == 117 && src[pos + 3] == 101 {
+        pos = pos + 4
+        return Ok(true)
+    }
+    return Err("invalid bool literal")
+}
+
+func parse_uint(src str, inout pos usize) Result[i64, str] {
+    skip_ws(src, inout pos)
+    var val i64 = 0
+    var digits usize = 0
+    for pos < src.len {
+        b := src[pos]
+        if b >= 48 && b <= 57 {
+            val = val * 10 + i64(b - 48)
+            pos = pos + 1
+            digits = digits + 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 {
+        return Err("expected integer")
+    }
+    return Ok(val)
+}
+
+func parse_payload(src str) Result[i64, str] {
+    @arena(4KB) {
+        defer { _ = 0 }
+        var pos usize = 0
+        expect_byte(src, inout pos, 123)?
+
+        // "ok": true
+        k1 := parse_string_skip(src, inout pos)?
+        if k1 != 2 {
+            return Err("expected key ok")
+        }
+        expect_byte(src, inout pos, 58)?
+        ok_val := parse_bool_true(src, inout pos)?
+        if !ok_val {
+            return Err("ok must be true")
+        }
+        expect_byte(src, inout pos, 44)?
+
+        // "count": 42
+        k2 := parse_string_skip(src, inout pos)?
+        if k2 != 5 {
+            return Err("expected key count")
+        }
+        expect_byte(src, inout pos, 58)?
+        count := parse_uint(src, inout pos)?
+        expect_byte(src, inout pos, 44)?
+
+        // "items": [10, 20, 12]
+        k3 := parse_string_skip(src, inout pos)?
+        if k3 != 5 {
+            return Err("expected key items")
+        }
+        expect_byte(src, inout pos, 58)?
+        expect_byte(src, inout pos, 91)?
+
+        var items []i64 = arena_alloc(8)
+        var n usize = 0
+        for {
+            if n >= items.len {
+                return Err("too many items")
+            }
+            items[n] = parse_uint(src, inout pos)?
+            n = n + 1
+            skip_ws(src, inout pos)
+            if pos < src.len && src[pos] == 44 {
+                pos = pos + 1
+                continue
+            }
+            break
+        }
+        expect_byte(src, inout pos, 93)?
+        expect_byte(src, inout pos, 125)?
+
+        var sum i64 = 0
+        for var i usize = 0; i < n; i = i + 1 {
+            sum = sum + items[i]
+        }
+        if sum != count {
+            return Err("sum mismatch")
+        }
+        return Ok(sum)
+    }
+}
+
+func main() Result[i32, str] {
+    total := parse_payload("{\"ok\":true,\"count\":42,\"items\":[10,20,12]}")?
+    if total != 42 {
+        return Err("unexpected total")
+    }
+    unsafe {
+        puts("mini_json_parser ok")
+    }
+    return Ok(0)
+}

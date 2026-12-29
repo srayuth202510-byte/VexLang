@@ -823,6 +823,30 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, IrType::Void, span, "SlotMapFree.result");
             }
+            IrInstKind::StrByteAt { val, index } => {
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Str, span, "StrByteAt.val");
+                }
+                if let Some(it) = self.check_value_use(ctx, *index, b_idx, use_pos, span) {
+                    self.verify_type_eq(it, IrType::Usize, span, "StrByteAt.index");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::U8, span, "StrByteAt.result");
+            }
+            IrInstKind::TestFail { msg } => {
+                if let Some(mt) = self.check_value_use(ctx, *msg, b_idx, use_pos, span) {
+                    self.verify_type_eq(mt, IrType::Str, span, "TestFail.msg");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "TestFail.result");
+            }
+            IrInstKind::TestAssert { cond, msg } => {
+                if let Some(ct) = self.check_value_use(ctx, *cond, b_idx, use_pos, span) {
+                    self.verify_type_eq(ct, IrType::Bool, span, "TestAssert.cond");
+                }
+                if let Some(mt) = self.check_value_use(ctx, *msg, b_idx, use_pos, span) {
+                    self.verify_type_eq(mt, IrType::Str, span, "TestAssert.msg");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "TestAssert.result");
+            }
         }
     }
 

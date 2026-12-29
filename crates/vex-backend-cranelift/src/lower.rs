@@ -190,6 +190,96 @@ pub(crate) fn define_entry_wrapper<M: Module>(
     Ok(wrapper_id)
 }
 
+/// สร้าง entry wrapper `symbol_name() -> i32` สำหรับรันฟังก์ชันเทสต์ `func Test*(inout t testing.T)`
+///
+/// รองรับทั้งคืน `void` และ `Result[void, E]` โดยคืน `0` เมื่อผ่าน และ `1` เมื่อคืน `Err`
+pub(crate) fn define_test_entry_wrapper<M: Module>(
+    module: &mut M,
+    symbol_name: &str,
+    test_cl_id: ClFuncId,
+    test_ret: IrType,
+    ir: &IrModule<Verified>,
+) -> Result<ClFuncId, Box<Diagnostic>> {
+    let ptr_ty = module.target_config().pointer_type();
+    let mut sig = module.make_signature();
+    sig.returns.push(AbiParam::new(types::I32));
+    let wrapper_id = module
+        .declare_function(symbol_name, Linkage::Local, &sig)
+        .map_err(|e| {
+            backend_err(
+                ir.span(),
+                format!("failed to declare test wrapper `{symbol_name}`: {e}"),
+                format!("ประกาศ test wrapper `{symbol_name}` ไม่สำเร็จ: {e}"),
+            )
+        })?;
+
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    let mut fb_ctx = FunctionBuilderContext::new();
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let entry = builder.create_block();
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+
+        // เตรียม `testing.T` 8 ไบต์สำหรับส่งเข้าพารามิเตอร์ `inout t testing.T`
+        let t_slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            8,
+            align_shift(8),
+        ));
+        let t_ptr = builder.ins().stack_addr(ptr_ty, t_slot, 0);
+        let zero64 = builder.ins().iconst(types::I64, 0);
+        builder.ins().store(MemFlags::new(), zero64, t_ptr, 0);
+
+        let callee = module.declare_func_in_func(test_cl_id, builder.func);
+        match test_ret {
+            IrType::Void => {
+                let _ = builder.ins().call(callee, &[t_ptr]);
+                let zero = builder.ins().iconst(types::I32, 0);
+                builder.ins().return_(&[zero]);
+            }
+            IrType::Result(rid) => {
+                let Some(res) = ir.results().get(rid.0 as usize) else {
+                    return Err(backend_err(
+                        ir.span(),
+                        format!("invalid test result id {}", rid.0),
+                        format!("ไม่พบ result id {} ของฟังก์ชันเทสต์", rid.0),
+                    ));
+                };
+                let ss = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    res.size.max(1),
+                    align_shift(res.align),
+                ));
+                let sret = builder.ins().stack_addr(ptr_ty, ss, 0);
+                let _ = builder.ins().call(callee, &[sret, t_ptr]);
+                let tag = builder.ins().load(types::I8, MemFlags::new(), sret, 0);
+                let code = builder.ins().uextend(types::I32, tag);
+                builder.ins().return_(&[code]);
+            }
+            other => {
+                return Err(backend_err(
+                    ir.span(),
+                    format!("unsupported test return type: `{other:?}`"),
+                    format!("ไม่รองรับชนิดคืนค่าของฟังก์ชันเทสต์: `{other:?}`"),
+                ));
+            }
+        }
+        builder.finalize();
+    }
+
+    module.define_function(wrapper_id, &mut ctx).map_err(|e| {
+        backend_err(
+            ir.span(),
+            format!("failed to define test wrapper `{symbol_name}`: {e}"),
+            format!("สร้าง test wrapper `{symbol_name}` ไม่สำเร็จ: {e}"),
+        )
+    })?;
+    module.clear_context(&mut ctx);
+    Ok(wrapper_id)
+}
+
 /// ค่าที่ผ่านการแปลงเป็น Cranelift IR แล้ว
 #[derive(Debug, Clone, Copy)]
 enum LoweredVal {
@@ -224,6 +314,7 @@ struct RuntimeIds {
     slotmap_get: ClFuncId,
     slotmap_len: ClFuncId,
     slotmap_free: ClFuncId,
+    test_fail: ClFuncId,
 }
 
 /// คอมไพล์ทุกฟังก์ชันใน `IrModule<Verified>` ลง `module` (ใช้ร่วมกันทั้ง JIT และ Object)
@@ -570,6 +661,14 @@ fn declare_runtime_helpers<M: Module>(
     let mut sm_free_sig = module.make_signature();
     sm_free_sig.params.push(AbiParam::new(ptr_ty)); // map
 
+    let mut test_fail_sig = module.make_signature();
+    test_fail_sig.params.push(AbiParam::new(ptr_ty)); // msg_ptr
+    test_fail_sig.params.push(AbiParam::new(types::I64)); // msg_len
+    test_fail_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
+    test_fail_sig.params.push(AbiParam::new(types::I64)); // file_len
+    test_fail_sig.params.push(AbiParam::new(types::I32)); // line
+    test_fail_sig.params.push(AbiParam::new(types::I32)); // col
+
     Ok(RuntimeIds {
         panic: decl(module, "__vex_panic", &panic_sig)?,
         panicked: decl(module, "__vex_panicked", &panicked_sig)?,
@@ -617,6 +716,7 @@ fn declare_runtime_helpers<M: Module>(
         slotmap_get: decl(module, "__vex_slotmap_get", &sm_get_sig)?,
         slotmap_len: decl(module, "__vex_slotmap_len", &sm_len_sig)?,
         slotmap_free: decl(module, "__vex_slotmap_free", &sm_free_sig)?,
+        test_fail: decl(module, "__vex_test_fail", &test_fail_sig)?,
     })
 }
 
@@ -1770,6 +1870,99 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     .module
                     .declare_func_in_func(self.rt.slotmap_free, self.builder.func);
                 self.builder.ins().call(f, &[m]);
+                LoweredVal::Void
+            }
+            IrInstKind::StrByteAt { val, index } => {
+                let (ptr, len) = self.str_pair(*val, &inst.span)?;
+                let idx = self.scalar(*index, &inst.span)?;
+                let oob = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+                self.emit_check_or_continue(
+                    oob,
+                    "string index out of bounds",
+                    "ดัชนีของสตริงเกินขอบเขต",
+                    &inst.span,
+                )?;
+                let byte_ptr = self.builder.ins().iadd(ptr, idx);
+                let byte = self
+                    .builder
+                    .ins()
+                    .load(types::I8, MemFlags::new(), byte_ptr, 0);
+                LoweredVal::Scalar(byte)
+            }
+            IrInstKind::TestFail { msg } => {
+                let (msg_p, msg_l) = self.str_pair(*msg, &inst.span)?;
+                let msg_l64 = if self.ptr_ty == types::I64 {
+                    msg_l
+                } else {
+                    self.builder.ins().uextend(types::I64, msg_l)
+                };
+                let (file_p, file_l) =
+                    self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                let line = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.line));
+                let col = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.col));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.test_fail, self.builder.func);
+                self.builder
+                    .ins()
+                    .call(f, &[msg_p, msg_l64, file_p, file_l, line, col]);
+                if self.is_jit {
+                    self.emit_zero_return();
+                    let dead_bb = self.builder.create_block();
+                    self.builder.switch_to_block(dead_bb);
+                    self.builder.seal_block(dead_bb);
+                }
+                LoweredVal::Void
+            }
+            IrInstKind::TestAssert { cond, msg } => {
+                let c = self.scalar(*cond, &inst.span)?;
+                let ok_bb = self.builder.create_block();
+                let fail_bb = self.builder.create_block();
+                self.builder.ins().brif(c, ok_bb, &[], fail_bb, &[]);
+
+                self.builder.switch_to_block(fail_bb);
+                let (msg_p, msg_l) = self.str_pair(*msg, &inst.span)?;
+                let msg_l64 = if self.ptr_ty == types::I64 {
+                    msg_l
+                } else {
+                    self.builder.ins().uextend(types::I64, msg_l)
+                };
+                let (file_p, file_l) =
+                    self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                let line = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.line));
+                let col = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.col));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.test_fail, self.builder.func);
+                self.builder
+                    .ins()
+                    .call(f, &[msg_p, msg_l64, file_p, file_l, line, col]);
+                if self.is_jit {
+                    self.emit_zero_return();
+                } else {
+                    self.builder
+                        .ins()
+                        .trap(TrapCode::user(1).unwrap_or(TrapCode::INTEGER_OVERFLOW));
+                }
+
+                self.builder.seal_block(fail_bb);
+                self.builder.seal_block(ok_bb);
+                self.builder.switch_to_block(ok_bb);
                 LoweredVal::Void
             }
         };

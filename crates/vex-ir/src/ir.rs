@@ -155,6 +155,7 @@ impl IrType {
             // `SlotMap[T]`/`Handle[T]` และ `Result[T, E]` resolve ผ่าน ModuleLowerer
             Type::Handle(_) => Some(Self::U64),
             Type::SlotMap(_) => Some(Self::Ptr),
+            Type::TestingT => Some(Self::U64),
             Type::Result { .. } => None,
             Type::Struct(name) => struct_ids.get(name).copied().map(Self::Struct),
         }
@@ -468,6 +469,20 @@ pub enum IrInstKind {
     /// คืนหน่วยความจำของ `SlotMap[T]` (volatile zero-wipe ก่อน free หาก `zero_on_free`)
     SlotMapFree {
         map: ValueId,
+    },
+    /// อ่านไบต์ที่ตำแหน่ง `index` จาก `str` พร้อม bounds check (`E0910`)
+    StrByteAt {
+        val: ValueId,
+        index: ValueId,
+    },
+    /// บันทึกความล้มเหลวของเทสต์จาก `t.Fail(msg)`
+    TestFail {
+        msg: ValueId,
+    },
+    /// ตรวจเงื่อนไขจาก `t.Assert(cond, msg)` (หาก `cond == false` ให้เรียก `__vex_test_fail`)
+    TestAssert {
+        cond: ValueId,
+        msg: ValueId,
     },
 }
 

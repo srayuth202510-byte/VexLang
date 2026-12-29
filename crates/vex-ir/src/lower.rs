@@ -991,7 +991,9 @@ impl<'m> FnLowerer<'m> {
     fn resolve_ast_type(&self, ty_expr: &vex_parser::TypeExpr) -> Option<Type> {
         match &ty_expr.kind {
             vex_parser::TypeKind::Named(name) => {
-                if let Some(prim) = Type::from_primitive_name(name) {
+                if name == "testing.T" {
+                    Some(Type::TestingT)
+                } else if let Some(prim) = Type::from_primitive_name(name) {
                     Some(prim)
                 } else if self.module.ast_structs.contains_key(name) {
                     Some(Type::Struct(name.clone()))
@@ -1461,22 +1463,35 @@ impl<'m> FnLowerer<'m> {
                 }
             }
             ExprKind::Index { base, index } => {
-                let (slice_val, slice_sema, _) = self.lower_expr(base, None)?;
-                let Type::Slice(elem_sema) = slice_sema else {
-                    return None;
-                };
+                let (base_val, base_sema, _) = self.lower_expr(base, None)?;
                 let (idx_val, _, _) = self.lower_expr(index, Some(&Type::Usize))?;
-                let elem_ir = self.module.sema_to_ir(&elem_sema, &expr.span)?;
-                let val = self.emit_val(
-                    elem_ir,
-                    IrInstKind::SliceIndex {
-                        slice: slice_val,
-                        index: idx_val,
-                        elem_ty: elem_ir,
-                    },
-                    expr.span.clone(),
-                );
-                Some((val, *elem_sema, elem_ir))
+                match base_sema {
+                    Type::Str => {
+                        let val = self.emit_val(
+                            IrType::U8,
+                            IrInstKind::StrByteAt {
+                                val: base_val,
+                                index: idx_val,
+                            },
+                            expr.span.clone(),
+                        );
+                        Some((val, Type::U8, IrType::U8))
+                    }
+                    Type::Slice(elem_sema) => {
+                        let elem_ir = self.module.sema_to_ir(&elem_sema, &expr.span)?;
+                        let val = self.emit_val(
+                            elem_ir,
+                            IrInstKind::SliceIndex {
+                                slice: base_val,
+                                index: idx_val,
+                                elem_ty: elem_ir,
+                            },
+                            expr.span.clone(),
+                        );
+                        Some((val, *elem_sema, elem_ir))
+                    }
+                    _ => None,
+                }
             }
             ExprKind::StructLit { name, fields } => {
                 let struct_id = *self.module.struct_ids.get(name)?;
@@ -1988,6 +2003,22 @@ impl<'m> FnLowerer<'m> {
         span: &Span,
     ) -> Option<(ValueId, Type, IrType)> {
         let (map_val, map_sema, _) = self.lower_expr(base, None)?;
+        if map_sema == Type::TestingT {
+            match method {
+                "Fail" => {
+                    let (msg, _, _) = self.lower_expr(&args.first()?.expr, Some(&Type::Str))?;
+                    self.emit_void(IrInstKind::TestFail { msg }, span.clone());
+                    return None;
+                }
+                "Assert" => {
+                    let (cond, _, _) = self.lower_expr(&args.first()?.expr, Some(&Type::Bool))?;
+                    let (msg, _, _) = self.lower_expr(&args.get(1)?.expr, Some(&Type::Str))?;
+                    self.emit_void(IrInstKind::TestAssert { cond, msg }, span.clone());
+                    return None;
+                }
+                _ => return None,
+            }
+        }
         let Type::SlotMap(elem_sema) = map_sema else {
             return None;
         };
