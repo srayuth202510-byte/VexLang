@@ -1,0 +1,17 @@
+package main
+
+func stash_ptr(inout out *const i32, p *const i32) {
+    out = p
+}
+
+func leak(inout out *const i32) {
+    x := i32(1)
+    stash_ptr(inout out, &x)
+}
+
+pub func main() i32 {
+    y := i32(0)
+    var p *const i32 = &y
+    leak(inout p)
+    return 0
+}

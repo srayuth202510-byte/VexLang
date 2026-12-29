@@ -105,6 +105,21 @@ fn review_fixes_compile_fail_fixtures() {
         "E0204",
         true,
     );
+    assert_compile_fail(
+        "tests/compile_fail/arena_escape_via_index_str.vex",
+        "E0209",
+        true,
+    );
+    assert_compile_fail(
+        "tests/compile_fail/local_ref_escape_via_call.vex",
+        "E0209",
+        true,
+    );
+    assert_compile_fail(
+        "tests/compile_fail/local_ref_escape_via_inout_param.vex",
+        "E0209",
+        true,
+    );
 }
 
 #[test]

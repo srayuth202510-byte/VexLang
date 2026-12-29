@@ -1,0 +1,14 @@
+package main
+
+func bad() str {
+    @arena(1KB) {
+        var s []str = arena_alloc(4)
+        s[0] = arena_str("temp")
+        return s[0]
+    }
+}
+
+pub func main() i32 {
+    _ = bad()
+    return 0
+}

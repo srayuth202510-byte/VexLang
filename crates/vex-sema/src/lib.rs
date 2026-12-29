@@ -3126,4 +3126,103 @@ func good() {
 "#;
         assert!(check_src(disjoint_ok, CheckOptions::dev()).is_ok());
     }
+
+    #[test]
+    fn arena_escape_via_slice_index_str_and_deref_rejected_but_scalar_index_allowed() {
+        let index_str = r#"package main
+func bad() str {
+    @arena(1KB) {
+        var s []str = arena_alloc(4)
+        s[0] = arena_str("a")
+        return s[0]
+    }
+}
+"#;
+        let errs = check_src(index_str, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+
+        let deref_str = r#"package main
+func bad() str {
+    @arena(1KB) {
+        s := arena_str("a")
+        p := &s
+        return unsafe { *p }
+    }
+}
+"#;
+        let errs = check_src(deref_str, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+
+        // Copy scalar index จาก []i32 และ SlotMap[i64].Get คืนออกนอก @arena ได้
+        let scalar_slice_ok = r#"package main
+func good() i32 {
+    @arena(1KB) {
+        var s []i32 = arena_alloc(4)
+        s[0] = 7
+        return s[0]
+    }
+}
+"#;
+        assert!(check_src(scalar_slice_ok, CheckOptions::dev()).is_ok());
+
+        let scalar_slotmap_ok = r#"package main
+func good() Result[i64, str] {
+    @arena(4KB) {
+        var m SlotMap[i64] = slotmap_new(4)
+        h := m.Insert(7)
+        return m.Get(h)
+    }
+}
+"#;
+        assert!(check_src(scalar_slotmap_ok, CheckOptions::dev()).is_ok());
+    }
+
+    #[test]
+    fn local_ref_escape_via_call_field_and_inout_param_rejected() {
+        let via_call = r#"package main
+func id(p *const i32) *const i32 {
+    return p
+}
+func bad() *const i32 {
+    x := i32(1)
+    return id(&x)
+}
+"#;
+        let errs = check_src(via_call, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+
+        let via_field = r#"package main
+type Wrap struct {
+    p *const i32
+}
+func bad() *const i32 {
+    x := i32(1)
+    w := Wrap { p: &x }
+    return w.p
+}
+"#;
+        let errs = check_src(via_field, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+
+        let via_inout_assign = r#"package main
+func leak(inout out *const i32) {
+    x := i32(1)
+    out = &x
+}
+"#;
+        let errs = check_src(via_inout_assign, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+
+        let via_inout_call = r#"package main
+func stash_ptr(inout out *const i32, p *const i32) {
+    out = p
+}
+func leak(inout out *const i32) {
+    x := i32(1)
+    stash_ptr(inout out, &x)
+}
+"#;
+        let errs = check_src(via_inout_call, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+    }
 }

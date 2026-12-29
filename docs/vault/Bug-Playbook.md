@@ -53,6 +53,7 @@
   - เพิ่ม `Type::can_hold_region_ref` และใช้ Local O(n) Type-Directed propagation ใน `crates/vex-sema/src/ownership.rs`
   - Propagate `zero_on_free_tainted` ผ่านทุก call/method และ `inout` root var โดยยกเว้นเฉพาะ metadata fields (`.len`, `.is_ok`, `.is_err`, `.index`, `.generation`)
   - เพิ่ม unit tests และ fixtures `arena_escape_via_call.vex`, `arena_escape_via_inout.vex`, `dbg_zero_on_free_via_call.vex`
+  - **เก็บตกรอยรั่วพี่น้องของ `D-016`:** ปิด region escape ผ่าน `s[i]` บน `[]str` และ `*p` (คงอนุญาต Copy scalar เช่น `[]i32[0]`, `SlotMap[i64].Get(h)`), และขยาย `expr_local_ref_origin` ให้จับ `return id(&local)`, `return w.p`, `out = &local`, `stash(inout out, &local)` ด้วย `LocalStack(scope_depth)` + fixtures `arena_escape_via_index_str.vex`, `local_ref_escape_via_call.vex`, `local_ref_escape_via_inout_param.vex`
 
 ## BUG-004 — Exclusivity ข้าม `Index`/`Deref` เงียบ และ `lower_place_addr` ขาด `SliceIndexAddr` (`P1`)
 - **อาการ:**

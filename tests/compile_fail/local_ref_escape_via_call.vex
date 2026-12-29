@@ -1,0 +1,15 @@
+package main
+
+func id(p *const i32) *const i32 {
+    return p
+}
+
+func bad() *const i32 {
+    x := i32(1)
+    return id(&x)
+}
+
+pub func main() i32 {
+    _ = bad()
+    return 0
+}
