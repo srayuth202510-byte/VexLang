@@ -85,6 +85,19 @@ fn build_jit_module(ir: &IrModule<Verified>) -> Result<(JITModule, ClFuncId), Bo
     builder.symbol("__vex_dbg_str", runtime::vex_dbg_str as *const u8);
     builder.symbol("__vex_dbg_ptr", runtime::vex_dbg_ptr as *const u8);
     builder.symbol("__vex_dbg_struct", runtime::vex_dbg_struct as *const u8);
+    builder.symbol(
+        "__vex_arena_enter",
+        runtime::vex_arena_enter_jit as *const u8,
+    );
+    builder.symbol(
+        "__vex_arena_alloc",
+        runtime::vex_arena_alloc_jit as *const u8,
+    );
+    builder.symbol(
+        "__vex_arena_copy_str",
+        runtime::vex_arena_copy_str_jit as *const u8,
+    );
+    builder.symbol("__vex_arena_exit", runtime::vex_arena_exit_jit as *const u8);
 
     let mut module = JITModule::new(builder);
     let func_ids = lower_module(&mut module, ir, true, |_, _, _| {})?;
@@ -124,20 +137,31 @@ pub(crate) fn compile_jit_verify(ir: &IrModule<Verified>) -> Result<(), Box<Diag
     Ok(())
 }
 
-/// คอมไพล์และเรียก `main` ด้วย `cranelift-jit` พร้อมคืน exit code หรือ diagnostic ของ panic
-pub(crate) fn run_jit(ir: &IrModule<Verified>) -> Result<i32, Box<Diagnostic>> {
+/// คอมไพล์และเรียก `main` ด้วย `cranelift-jit` พร้อมตัวเลือก `--trace-arena`
+pub(crate) fn run_jit_with_options(
+    ir: &IrModule<Verified>,
+    trace_arena: bool,
+) -> Result<i32, Box<Diagnostic>> {
     let (module, entry_cl_id) = build_jit_module(ir)?;
     let code_ptr = module.get_finalized_function(entry_cl_id);
 
     runtime::clear_panic();
     runtime::clear_err_trace();
+    runtime::set_trace_arena(trace_arena);
     // SAFETY: `entry_cl_id` สร้างจาก `define_entry_wrapper` ที่มีลายเซ็น `() -> i32`
     // และ `module.finalize_definitions()` ผ่านสำเร็จแล้ว รวมถึง `module` ยังมีชีวิตตลอดการเรียก
     let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
     let exit_code = entry();
+    runtime::cleanup_leaked_arenas();
+    runtime::set_trace_arena(false);
 
     if let Some(panic_diag) = runtime::take_panic() {
         return Err(Box::new(panic_diag));
     }
     Ok(exit_code)
+}
+
+/// คอมไพล์และเรียก `main` ด้วย `cranelift-jit` (ปิด `--trace-arena` โดยค่าเริ่มต้น)
+pub(crate) fn run_jit(ir: &IrModule<Verified>) -> Result<i32, Box<Diagnostic>> {
+    run_jit_with_options(ir, false)
 }

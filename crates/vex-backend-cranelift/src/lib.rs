@@ -43,6 +43,16 @@ pub fn run_jit(ir: &IrModule<Verified>) -> Result<i32, Box<Diagnostic>> {
     jit::run_jit(ir)
 }
 
+/// คอมไพล์ `IrModule<Verified>` ในหน่วยความจำด้วย `cranelift-jit` พร้อมตัวเลือก `--trace-arena`
+///
+/// เมื่อ `trace_arena` เป็น `true` จะพิมพ์เฉพาะ metadata JSON ของ `@arena` ออก `stderr` (ห้าม log payload ตาม `INH-002`)
+pub fn run_jit_with_options(
+    ir: &IrModule<Verified>,
+    trace_arena: bool,
+) -> Result<i32, Box<Diagnostic>> {
+    jit::run_jit_with_options(ir, trace_arena)
+}
+
 /// คอมไพล์ `IrModule<Verified>` เป็นไฟล์วัตถุ ELF (`.o`) พร้อม section `.debug_line` (DWARF v4)
 pub fn compile_object(ir: &IrModule<Verified>) -> Result<Vec<u8>, Box<Diagnostic>> {
     object::compile_object(ir)

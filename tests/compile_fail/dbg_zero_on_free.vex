@@ -1,0 +1,8 @@
+package main
+
+func bad() {
+    @arena(1KB, zero_on_free) {
+        secret := arena_str("top-secret")
+        _ = dbg(secret)
+    }
+}

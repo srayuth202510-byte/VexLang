@@ -139,6 +139,7 @@ struct Checker {
     loop_depth: usize,
     defer_depth: usize,
     unsafe_depth: usize,
+    arena_depth: usize,
     current_ret: Type,
     diagnostics: Vec<Diagnostic>,
 }
@@ -153,6 +154,7 @@ impl Checker {
             loop_depth: 0,
             defer_depth: 0,
             unsafe_depth: 0,
+            arena_depth: 0,
             current_ret: Type::Void,
             diagnostics: Vec::new(),
         }
@@ -574,6 +576,7 @@ impl Checker {
         self.loop_depth = 0;
         self.defer_depth = 0;
         self.unsafe_depth = 0;
+        self.arena_depth = 0;
         self.current_ret = sig.ret.clone();
 
         for (param_ast, param_ty) in func.params.iter().zip(sig.params.iter()) {
@@ -850,6 +853,13 @@ impl Checker {
                 self.unsafe_depth -= 1;
                 returns
             }
+            Stmt::Arena { size, body, .. } => {
+                let _ = self.check_expr(size, Some(&Type::Usize));
+                self.arena_depth += 1;
+                let returns = self.check_block(body, true);
+                self.arena_depth -= 1;
+                returns
+            }
             Stmt::Defer { body, .. } => {
                 let prev_loop_depth = self.loop_depth;
                 self.loop_depth = 0;
@@ -972,6 +982,23 @@ impl Checker {
                     }
                 }
             }
+            ExprKind::Index { base, index } => {
+                let (base_ty, _) = self.check_place(base)?;
+                let _ = self.check_expr(index, Some(&Type::Usize));
+                match base_ty {
+                    Type::Slice(elem) => Some((*elem, true)),
+                    other => {
+                        self.emit(
+                            "E0202",
+                            "invalid_index",
+                            base.span.clone(),
+                            format!("cannot index non-slice type `{}`", other.display_name()),
+                            format!("ไม่สามารถ index ชนิดที่ไม่ใช่ slice (`{}`)", other.display_name()),
+                        );
+                        None
+                    }
+                }
+            }
             _ => {
                 let ty = self.check_expr(expr, None)?;
                 Some((ty, false))
@@ -984,6 +1011,7 @@ impl Checker {
             target.kind,
             ExprKind::Ident(_)
                 | ExprKind::Field { .. }
+                | ExprKind::Index { .. }
                 | ExprKind::Unary {
                     op: UnaryOp::Deref,
                     ..
@@ -1555,6 +1583,48 @@ impl Checker {
             );
             return None;
         };
+
+        // built-in intrinsics ของ `@arena`: `arena_alloc(len)` และ `arena_str(s)`
+        if matches!(name.as_str(), "arena_alloc" | "arena_str") {
+            if self.arena_depth == 0 {
+                self.emit(
+                    "E0202",
+                    "arena_required",
+                    span.clone(),
+                    format!(
+                        "`{name}(...)` can only be called inside an `@arena(...) {{ ... }}` block"
+                    ),
+                    format!("เรียก `{name}(...)` ได้เฉพาะภายในบล็อก `@arena(...) {{ ... }}` เท่านั้น"),
+                );
+                return None;
+            }
+            if args.len() != 1 {
+                self.emit(
+                    "E0202",
+                    "wrong_arity",
+                    span.clone(),
+                    format!("`{name}(...)` expects 1 argument, found {}", args.len()),
+                    format!("`{name}(...)` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                );
+                return None;
+            }
+            if name == "arena_alloc" {
+                let Some(Type::Slice(_)) = expected else {
+                    self.emit(
+                        "E0202",
+                        "missing_slice_context",
+                        span.clone(),
+                        "`arena_alloc(...)` requires a known `[]T` slice type from context",
+                        "`arena_alloc(...)` ต้องมีชนิด slice `[]T` ที่ชัดเจนจากบริบท",
+                    );
+                    return None;
+                };
+                let _ = self.check_expr(&args[0].expr, Some(&Type::Usize));
+                return expected.cloned();
+            }
+            let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
+            return Some(Type::Str);
+        }
 
         // built-in constructor `Ok(...)` / `Err(...)` ของ `Result[T, E]` (ใช้ contextual typing)
         if matches!(name.as_str(), "Ok" | "Err") {
@@ -2514,5 +2584,93 @@ func bad(inout x i64) {
         let errs = check_src(store_inout, CheckOptions::dev()).unwrap_err();
         assert_eq!(errs[0].code, "E0209");
         assert!(!errs[0].suggested_edits.is_empty());
+    }
+
+    #[test]
+    fn phase2_m3_arena_escape_and_zero_on_free_dbg_ban() {
+        // ใช้งานใน @arena และคืนค่า Copy scalar (len / element) ได้
+        let ok_src = r#"package main
+func measure() usize {
+    @arena(4KB) {
+        var buf []i64 = arena_alloc(4)
+        buf[0] = 99
+        s := arena_str("hello")
+        _ = dbg(s)
+        return s.len + usize(buf[0])
+    }
+}
+"#;
+        assert!(check_src(ok_src, CheckOptions::dev()).is_ok());
+
+        // เรียก arena_alloc / arena_str นอก @arena -> E0202
+        let no_arena = r#"package main
+func bad() {
+    var buf []i64 = arena_alloc(2)
+    s := arena_str("x")
+    _ = buf
+}
+"#;
+        assert_eq!(
+            error_codes(no_arena, CheckOptions::dev()),
+            vec!["E0202", "E0202"]
+        );
+
+        // return slice / str จาก @arena -> E0209 + suggested_edits
+        let esc_ret = r#"package main
+func bad() []u8 {
+    @arena(1KB) {
+        var buf []u8 = arena_alloc(8)
+        return buf
+    }
+}
+"#;
+        let errs = check_src(esc_ret, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        // return struct ที่บรรจุ arena slice -> E0209
+        let esc_struct = r#"package main
+type Wrap struct { data []u8 }
+func bad() Wrap {
+    @arena(1KB) {
+        var buf []u8 = arena_alloc(4)
+        return Wrap { data: buf }
+    }
+}
+"#;
+        let errs = check_src(esc_struct, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        // assign arena slice ให้ตัวแปร var นอก @arena -> E0209 + suggested_edits
+        let esc_assign = r#"package main
+func bad() {
+    var outer = "init"
+    @arena(1KB) {
+        s := arena_str("temp")
+        outer = s
+    }
+    _ = outer
+}
+"#;
+        let errs = check_src(esc_assign, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        // dbg(...) บนข้อมูลใน @arena(..., zero_on_free) -> E0221 (INH-002)
+        let dbg_secret = r#"package main
+func bad() {
+    @arena(1KB, zero_on_free) {
+        secret := arena_str("tok")
+        var buf []u8 = arena_alloc(4)
+        _ = dbg(secret)
+        _ = dbg(buf[0])
+    }
+}
+"#;
+        let errs = check_src(dbg_secret, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs.len(), 2);
+        assert_eq!(errs[0].code, "E0221");
+        assert_eq!(errs[1].code, "E0221");
     }
 }

@@ -168,6 +168,13 @@ pub enum Stmt {
     Continue { span: Span },
     /// ขอบเขต `unsafe { ... }` ในรูปคำสั่ง
     Unsafe { body: Block, span: Span },
+    /// บล็อกจัดสรรหน่วยความจำแบบ lexical (`@arena(size[, zero_on_free]) { ... }`)
+    Arena {
+        size: Expr,
+        zero_on_free: bool,
+        body: Block,
+        span: Span,
+    },
     /// คำสั่ง `defer` สำหรับรัน cleanup แบบ LIFO ตอนออกจาก scope (`D-013`)
     Defer { body: DeferBody, span: Span },
     /// นิพจน์ที่ใช้เป็นคำสั่ง

@@ -214,6 +214,10 @@ struct RuntimeIds {
     dbg_str: ClFuncId,
     dbg_ptr: ClFuncId,
     dbg_struct: ClFuncId,
+    arena_enter: ClFuncId,
+    arena_alloc: ClFuncId,
+    arena_copy_str: ClFuncId,
+    arena_exit: ClFuncId,
 }
 
 /// คอมไพล์ทุกฟังก์ชันใน `IrModule<Verified>` ลง `module` (ใช้ร่วมกันทั้ง JIT และ Object)
@@ -475,6 +479,46 @@ fn declare_runtime_helpers<M: Module>(
     err_trace_push_sig.params.push(AbiParam::new(types::I32)); // col
     err_trace_push_sig.params.push(AbiParam::new(types::I8)); // kind (0 = Err, 1 = ?)
 
+    let mut arena_enter_sig = module.make_signature();
+    arena_enter_sig.params.push(AbiParam::new(types::I32)); // region_id
+    arena_enter_sig.params.push(AbiParam::new(types::I64)); // cap
+    arena_enter_sig.params.push(AbiParam::new(types::I8)); // zero_on_free
+    arena_enter_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
+    arena_enter_sig.params.push(AbiParam::new(types::I64)); // file_len
+    arena_enter_sig.params.push(AbiParam::new(types::I32)); // line
+    arena_enter_sig.params.push(AbiParam::new(types::I32)); // col
+    arena_enter_sig.returns.push(AbiParam::new(ptr_ty));
+
+    let mut arena_alloc_sig = module.make_signature();
+    arena_alloc_sig.params.push(AbiParam::new(ptr_ty)); // handle
+    arena_alloc_sig.params.push(AbiParam::new(types::I64)); // count
+    arena_alloc_sig.params.push(AbiParam::new(types::I64)); // elem_size
+    arena_alloc_sig.params.push(AbiParam::new(types::I64)); // elem_align
+    arena_alloc_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
+    arena_alloc_sig.params.push(AbiParam::new(types::I64)); // file_len
+    arena_alloc_sig.params.push(AbiParam::new(types::I32)); // line
+    arena_alloc_sig.params.push(AbiParam::new(types::I32)); // col
+    arena_alloc_sig.returns.push(AbiParam::new(ptr_ty));
+
+    let mut arena_copy_str_sig = module.make_signature();
+    arena_copy_str_sig.params.push(AbiParam::new(ptr_ty)); // handle
+    arena_copy_str_sig.params.push(AbiParam::new(ptr_ty)); // src_ptr
+    arena_copy_str_sig.params.push(AbiParam::new(types::I64)); // src_len
+    arena_copy_str_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
+    arena_copy_str_sig.params.push(AbiParam::new(types::I64)); // file_len
+    arena_copy_str_sig.params.push(AbiParam::new(types::I32)); // line
+    arena_copy_str_sig.params.push(AbiParam::new(types::I32)); // col
+    arena_copy_str_sig.returns.push(AbiParam::new(ptr_ty));
+
+    let mut arena_exit_sig = module.make_signature();
+    arena_exit_sig.params.push(AbiParam::new(ptr_ty)); // handle
+    arena_exit_sig.params.push(AbiParam::new(types::I32)); // region_id
+    arena_exit_sig.params.push(AbiParam::new(types::I8)); // zero_on_free
+    arena_exit_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
+    arena_exit_sig.params.push(AbiParam::new(types::I64)); // file_len
+    arena_exit_sig.params.push(AbiParam::new(types::I32)); // line
+    arena_exit_sig.params.push(AbiParam::new(types::I32)); // col
+
     Ok(RuntimeIds {
         panic: decl(module, "__vex_panic", &panic_sig)?,
         panicked: decl(module, "__vex_panicked", &panicked_sig)?,
@@ -512,6 +556,10 @@ fn declare_runtime_helpers<M: Module>(
             &make_dbg_sig(module, &[types::I64]),
         )?,
         dbg_struct: decl(module, "__vex_dbg_struct", &make_dbg_sig(module, &[]))?,
+        arena_enter: decl(module, "__vex_arena_enter", &arena_enter_sig)?,
+        arena_alloc: decl(module, "__vex_arena_alloc", &arena_alloc_sig)?,
+        arena_copy_str: decl(module, "__vex_arena_copy_str", &arena_copy_str_sig)?,
+        arena_exit: decl(module, "__vex_arena_exit", &arena_exit_sig)?,
     })
 }
 
@@ -1233,6 +1281,188 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 let off = self.builder.ins().imul(idx, elem_sz_val);
                 let elem_ptr = self.builder.ins().iadd(ptr, off);
                 self.emit_load_ty(elem_ptr, *elem_ty, &inst.span)?
+            }
+            IrInstKind::SliceIndexStore {
+                slice,
+                index,
+                val,
+                elem_ty,
+            } => {
+                let (ptr, len) = self.str_pair(*slice, &inst.span)?;
+                let idx = self.scalar(*index, &inst.span)?;
+                let oob = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+                self.emit_check_or_continue(
+                    oob,
+                    "slice index out of bounds",
+                    "ดัชนีของ slice เกินขอบเขต",
+                    &inst.span,
+                )?;
+                let (elem_size, _) =
+                    elem_ty.size_and_align_with(self.ir.structs(), self.ir.results());
+                let elem_sz_val = self.builder.ins().iconst(self.ptr_ty, i64::from(elem_size));
+                let off = self.builder.ins().imul(idx, elem_sz_val);
+                let elem_ptr = self.builder.ins().iadd(ptr, off);
+                let lowered_val = self.val(*val, &inst.span)?;
+                self.emit_store_ty(elem_ptr, lowered_val, *elem_ty, &inst.span)?;
+                LoweredVal::Void
+            }
+            IrInstKind::ArenaEnter {
+                region_id,
+                size,
+                zero_on_free,
+            } => {
+                let cap = self.scalar(*size, &inst.span)?;
+                let cap64 = if self.ptr_ty == types::I64 {
+                    cap
+                } else {
+                    self.builder.ins().uextend(types::I64, cap)
+                };
+                let rid = self.builder.ins().iconst(types::I32, i64::from(*region_id));
+                let zof = self
+                    .builder
+                    .ins()
+                    .iconst(types::I8, i64::from(*zero_on_free));
+                let (file_p, file_l) =
+                    self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                let line = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.line));
+                let col = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.col));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.arena_enter, self.builder.func);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(f, &[rid, cap64, zof, file_p, file_l, line, col]);
+                let handle = self.builder.inst_results(call)[0];
+                let zero_ptr = self.builder.ins().iconst(self.ptr_ty, 0);
+                let is_null = self.builder.ins().icmp(IntCC::Equal, handle, zero_ptr);
+                self.emit_check_or_continue(
+                    is_null,
+                    "failed to initialize @arena buffer",
+                    "ไม่สามารถจองหน่วยความจำสำหรับ @arena ได้",
+                    &inst.span,
+                )?;
+                LoweredVal::Scalar(handle)
+            }
+            IrInstKind::ArenaAlloc {
+                handle,
+                len,
+                elem_size,
+                elem_align,
+            } => {
+                let h = self.scalar(*handle, &inst.span)?;
+                let count = self.scalar(*len, &inst.span)?;
+                let count64 = if self.ptr_ty == types::I64 {
+                    count
+                } else {
+                    self.builder.ins().uextend(types::I64, count)
+                };
+                let esz = self.builder.ins().iconst(types::I64, i64::from(*elem_size));
+                let eal = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, i64::from(*elem_align));
+                let (file_p, file_l) =
+                    self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                let line = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.line));
+                let col = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.col));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.arena_alloc, self.builder.func);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(f, &[h, count64, esz, eal, file_p, file_l, line, col]);
+                let ptr = self.builder.inst_results(call)[0];
+                let zero_ptr = self.builder.ins().iconst(self.ptr_ty, 0);
+                let is_null = self.builder.ins().icmp(IntCC::Equal, ptr, zero_ptr);
+                self.emit_check_or_continue(
+                    is_null,
+                    "arena capacity exceeded",
+                    "ขนาดหน่วยความจำใน @arena ไม่เพียงพอ",
+                    &inst.span,
+                )?;
+                LoweredVal::Str(ptr, count)
+            }
+            IrInstKind::ArenaCopyStr { handle, src } => {
+                let h = self.scalar(*handle, &inst.span)?;
+                let (src_p, src_l) = self.str_pair(*src, &inst.span)?;
+                let src_l64 = if self.ptr_ty == types::I64 {
+                    src_l
+                } else {
+                    self.builder.ins().uextend(types::I64, src_l)
+                };
+                let (file_p, file_l) =
+                    self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                let line = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.line));
+                let col = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.col));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.arena_copy_str, self.builder.func);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(f, &[h, src_p, src_l64, file_p, file_l, line, col]);
+                let ptr = self.builder.inst_results(call)[0];
+                let zero_ptr = self.builder.ins().iconst(self.ptr_ty, 0);
+                let is_null = self.builder.ins().icmp(IntCC::Equal, ptr, zero_ptr);
+                self.emit_check_or_continue(
+                    is_null,
+                    "arena capacity exceeded",
+                    "ขนาดหน่วยความจำใน @arena ไม่เพียงพอ",
+                    &inst.span,
+                )?;
+                LoweredVal::Str(ptr, src_l)
+            }
+            IrInstKind::ArenaExit {
+                handle,
+                region_id,
+                zero_on_free,
+            } => {
+                let h = self.scalar(*handle, &inst.span)?;
+                let rid = self.builder.ins().iconst(types::I32, i64::from(*region_id));
+                let zof = self
+                    .builder
+                    .ins()
+                    .iconst(types::I8, i64::from(*zero_on_free));
+                let (file_p, file_l) =
+                    self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                let line = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.line));
+                let col = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.col));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.arena_exit, self.builder.func);
+                self.builder
+                    .ins()
+                    .call(f, &[h, rid, zof, file_p, file_l, line, col]);
+                LoweredVal::Void
             }
         };
 

@@ -1,0 +1,8 @@
+package main
+
+func bad() []u8 {
+    @arena(1KB) {
+        var buf []u8 = arena_alloc(8)
+        return buf
+    }
+}

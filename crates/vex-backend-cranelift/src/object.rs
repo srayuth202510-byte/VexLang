@@ -202,6 +202,124 @@ void __vex_dbg_struct(
     fprintf(stderr, "<struct>");
     vex_dbg_footer(tp, tl);
 }
+
+typedef struct {
+    uint8_t *buf;
+    uint64_t cap;
+    uint64_t used;
+    uint64_t peak;
+    uint32_t region_id;
+    uint8_t zero_on_free;
+} vex_arena_t;
+
+static int vex_trace_arena_enabled(void) {
+    const char *env = getenv("VEX_TRACE_ARENA");
+    return (env != NULL && strcmp(env, "1") == 0);
+}
+
+static void vex_trace_arena_event(
+    const char *event,
+    uint32_t region_id,
+    const uint8_t *file_ptr, uint64_t file_len,
+    uint32_t line, uint32_t col,
+    uint64_t cap, uint64_t used, uint64_t peak,
+    uint8_t zero_on_free
+) {
+    if (!vex_trace_arena_enabled()) return;
+    fprintf(stderr,
+        "{\"event\":\"%s\",\"region_id\":%u,\"file\":\"%.*s\",\"line\":%u,\"col\":%u,"
+        "\"capacity_bytes\":%llu,\"used_bytes\":%llu,\"peak_bytes\":%llu,\"zero_on_free\":%s}\n",
+        event,
+        (unsigned)region_id,
+        (int)file_len, (const char *)file_ptr,
+        (unsigned)line, (unsigned)col,
+        (unsigned long long)cap,
+        (unsigned long long)used,
+        (unsigned long long)peak,
+        zero_on_free ? "true" : "false"
+    );
+    fflush(stderr);
+}
+
+static uint64_t vex_align_up_u64(uint64_t off, uint64_t align) {
+    uint64_t a = align == 0 ? 1 : align;
+    uint64_t rem = off % a;
+    if (rem == 0) return off;
+    uint64_t add = a - rem;
+    if (off > UINT64_MAX - add) return UINT64_MAX;
+    return off + add;
+}
+
+void *__vex_arena_enter(
+    uint32_t region_id, uint64_t cap, uint8_t zero_on_free,
+    const uint8_t *file_ptr, uint64_t file_len, uint32_t line, uint32_t col
+) {
+    vex_arena_t *a = (vex_arena_t *)calloc(1, sizeof(vex_arena_t));
+    if (a == NULL) return NULL;
+    size_t alloc_cap = (cap == 0) ? 1 : (size_t)cap;
+    a->buf = (uint8_t *)calloc(1, alloc_cap);
+    if (a->buf == NULL) {
+        free(a);
+        return NULL;
+    }
+    a->cap = cap;
+    a->used = 0;
+    a->peak = 0;
+    a->region_id = region_id;
+    a->zero_on_free = zero_on_free;
+    vex_trace_arena_event("arena_enter", region_id, file_ptr, file_len, line, col, cap, 0, 0, zero_on_free);
+    return a;
+}
+
+uint8_t *__vex_arena_alloc(
+    void *handle, uint64_t count, uint64_t elem_size, uint64_t elem_align,
+    const uint8_t *file_ptr, uint64_t file_len, uint32_t line, uint32_t col
+) {
+    if (handle == NULL) return NULL;
+    vex_arena_t *a = (vex_arena_t *)handle;
+    if (elem_size != 0 && count > UINT64_MAX / elem_size) return NULL;
+    uint64_t total = count * elem_size;
+    uint64_t start = vex_align_up_u64(a->used, elem_align);
+    if (start == UINT64_MAX || start > a->cap || total > a->cap - start) return NULL;
+    a->used = start + total;
+    if (a->used > a->peak) a->peak = a->used;
+    vex_trace_arena_event("arena_alloc", a->region_id, file_ptr, file_len, line, col, a->cap, a->used, a->peak, a->zero_on_free);
+    return a->buf + start;
+}
+
+uint8_t *__vex_arena_copy_str(
+    void *handle, const uint8_t *src_ptr, uint64_t src_len,
+    const uint8_t *file_ptr, uint64_t file_len, uint32_t line, uint32_t col
+) {
+    if (handle == NULL) return NULL;
+    if (src_len == UINT64_MAX) return NULL;
+    uint64_t needed = src_len + 1;
+    uint8_t *dst = __vex_arena_alloc(handle, needed, 1, 1, file_ptr, file_len, line, col);
+    if (dst == NULL) return NULL;
+    if (src_ptr != NULL && src_len > 0) {
+        memcpy(dst, src_ptr, (size_t)src_len);
+    }
+    dst[src_len] = 0;
+    return dst;
+}
+
+void __vex_arena_exit(
+    void *handle, uint32_t region_id, uint8_t zero_on_free,
+    const uint8_t *file_ptr, uint64_t file_len, uint32_t line, uint32_t col
+) {
+    if (handle == NULL) return;
+    vex_arena_t *a = (vex_arena_t *)handle;
+    if (zero_on_free && a->buf != NULL) {
+        volatile uint8_t *vp = (volatile uint8_t *)a->buf;
+        for (uint64_t i = 0; i < a->peak; i++) {
+            vp[i] = 0;
+        }
+        vex_trace_arena_event("arena_zero_wipe", region_id, file_ptr, file_len, line, col, a->cap, a->used, a->peak, 1);
+    }
+    vex_trace_arena_event("arena_free", region_id, file_ptr, file_len, line, col, a->cap, a->used, a->peak, zero_on_free);
+    free(a->buf);
+    free(a);
+}
 "#;
 
 /// RAII guard สำหรับลบโฟลเดอร์ชั่วคราวหลัง link เสร็จ (หรือล้มเหลว)

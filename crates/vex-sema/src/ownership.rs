@@ -44,6 +44,14 @@ impl MoveState {
     }
 }
 
+/// แท็กขอบเขต `@arena` สำหรับตรวจ Region Escape (`E0209`) และ `INH-002` (`E0221`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RegionTag {
+    id: u32,
+    scope_depth: usize,
+    zero_on_free: bool,
+}
+
 /// แหล่งกำเนิดของการอ้างอิงแบบ Second-Class (ห้ามหลุดออกนอกขอบเขต)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LocalRefOrigin {
@@ -60,6 +68,9 @@ struct OwnVar {
     state: MoveState,
     local_ref_origin: Option<LocalRefOrigin>,
     declared_loop_depth: usize,
+    declared_scope_depth: usize,
+    escape_region: Option<RegionTag>,
+    zero_on_free_tainted: bool,
 }
 
 /// เส้นทางการเข้าถึงตำแหน่งหน่วยความจำสำหรับตรวจ Law of Exclusivity (`p`, `p.x`, `p.a.b`)
@@ -116,6 +127,8 @@ pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<
         defer_reads: Vec::new(),
         loop_depth: 0,
         loop_frames: Vec::new(),
+        next_region_id: 0,
+        region_stack: Vec::new(),
         diagnostics: Vec::new(),
     };
 
@@ -142,6 +155,8 @@ struct OwnershipVerifier {
     defer_reads: Vec<Vec<(String, Span)>>,
     loop_depth: usize,
     loop_frames: Vec<LoopFrame>,
+    next_region_id: u32,
+    region_stack: Vec<RegionTag>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -176,10 +191,18 @@ impl OwnershipVerifier {
         let _ = self.defer_reads.pop();
     }
 
-    fn bind_var(&mut self, name: String, is_inout_param: bool, origin: Option<LocalRefOrigin>) {
+    fn bind_var(
+        &mut self,
+        name: String,
+        is_inout_param: bool,
+        origin: Option<LocalRefOrigin>,
+        escape_region: Option<RegionTag>,
+        zero_on_free_tainted: bool,
+    ) {
         if name == "_" {
             return;
         }
+        let scope_depth = self.scopes.len().saturating_sub(1);
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(
                 name,
@@ -188,6 +211,9 @@ impl OwnershipVerifier {
                     state: MoveState::Live,
                     local_ref_origin: origin,
                     declared_loop_depth: self.loop_depth,
+                    declared_scope_depth: scope_depth,
+                    escape_region,
+                    zero_on_free_tainted,
                 },
             );
         }
@@ -216,11 +242,12 @@ impl OwnershipVerifier {
         self.defer_reads.clear();
         self.loop_depth = 0;
         self.loop_frames.clear();
+        self.region_stack.clear();
         self.push_scope();
 
         for p in &func.params {
             let is_inout = p.mode == ParamMode::Inout;
-            self.bind_var(p.name.clone(), is_inout, None);
+            self.bind_var(p.name.clone(), is_inout, None, None, false);
         }
 
         let _ = self.check_block(&func.body, false);
@@ -257,17 +284,23 @@ impl OwnershipVerifier {
             Stmt::ShortVarDecl { name, value, .. } => {
                 self.check_expr(value);
                 let origin = self.expr_local_ref_origin(value);
-                self.bind_var(name.clone(), false, origin);
+                let region = self.expr_escape_region(value);
+                let tainted = self.expr_zero_on_free_tainted(value);
+                self.bind_var(name.clone(), false, origin, region, tainted);
                 false
             }
             Stmt::VarDecl { name, value, .. } => {
-                let origin = if let Some(val) = value {
+                let (origin, region, tainted) = if let Some(val) = value {
                     self.check_expr(val);
-                    self.expr_local_ref_origin(val)
+                    (
+                        self.expr_local_ref_origin(val),
+                        self.expr_escape_region(val),
+                        self.expr_zero_on_free_tainted(val),
+                    )
                 } else {
-                    None
+                    (None, None, false)
                 };
-                self.bind_var(name.clone(), false, origin);
+                self.bind_var(name.clone(), false, origin, region, tainted);
                 false
             }
             Stmt::Assign {
@@ -283,15 +316,68 @@ impl OwnershipVerifier {
                     // ตรวจ RHS ก่อนเสมอเพื่อให้ `x = use(x)` หลัง `move` ยังถูกจับ E0208
                     self.check_expr(value);
                     let origin = self.expr_local_ref_origin(value);
+                    let region = self.expr_escape_region(value);
+                    let tainted = self.expr_zero_on_free_tainted(value);
+                    let target_depth = self.lookup_var(name).map(|v| v.declared_scope_depth);
+                    if let (Some(reg), Some(td)) = (region, target_depth)
+                        && td < reg.scope_depth
+                    {
+                        self.emit_with_edit(
+                            "E0209",
+                            "arena_escape",
+                            span.clone(),
+                            format!(
+                                "value allocated in `@arena` (region #{}) cannot be assigned to outer variable `{name}`",
+                                reg.id
+                            ),
+                            format!(
+                                "ห้ามกำหนดค่าที่จองใน `@arena` (region #{}) ให้กับตัวแปร `{name}` ที่อยู่ขอบเขตชั้นนอก",
+                                reg.id
+                            ),
+                            SuggestedEdit {
+                                span: span.clone(),
+                                replacement: format!("/* move @arena outside `{name}` */"),
+                                description:
+                                    "ย้าย `@arena` ออกไปยังขอบเขตชั้นนอก หรือคัดลอกเป็นค่า Copy scalar แทน"
+                                        .to_string(),
+                            },
+                        );
+                    }
                     if let Some(var) = self.lookup_var_mut(name) {
                         var.state = MoveState::Live;
                         var.local_ref_origin = origin;
+                        var.escape_region = region;
+                        var.zero_on_free_tainted = tainted;
                     }
                     return false;
                 }
                 // การกำหนดค่าให้ฟิลด์หรือผ่าน pointer ต้องมี place ต้นทางที่ยัง Live
                 self.check_place_read(target);
                 self.check_expr(value);
+                if let Some(reg) = self.expr_escape_region(value)
+                    && let Some(root) = Self::extract_place_path(target).map(|p| p.root)
+                    && let Some(td) = self.lookup_var(&root).map(|v| v.declared_scope_depth)
+                    && td < reg.scope_depth
+                {
+                    self.emit_with_edit(
+                        "E0209",
+                        "arena_escape",
+                        span.clone(),
+                        format!(
+                            "value allocated in `@arena` cannot escape through outer target `{root}`"
+                        ),
+                        format!(
+                            "ห้ามส่งค่าที่จองใน `@arena` ออกไปยังขอบเขตชั้นนอกผ่าน `{root}`"
+                        ),
+                        SuggestedEdit {
+                            span: span.clone(),
+                            replacement: format!("/* move @arena outside `{root}` */"),
+                            description:
+                                "ย้าย `@arena` ออกไปยังขอบเขตชั้นนอก หรือคัดลอกเป็นค่า Copy scalar แทน"
+                                    .to_string(),
+                        },
+                    );
+                }
                 if matches!(target.kind, ExprKind::Field { .. })
                     && self.expr_local_ref_origin(value) == Some(LocalRefOrigin::InoutParam)
                 {
@@ -344,6 +430,21 @@ impl OwnershipVerifier {
                                 description: desc.to_string(),
                             },
                         );
+                    } else if self.expr_escape_region(expr).is_some() {
+                        self.emit_with_edit(
+                            "E0209",
+                            "arena_escape",
+                            expr.span.clone(),
+                            "cannot return a value allocated inside `@arena` (region escape)",
+                            "ห้าม `return` ค่าที่จองหน่วยความจำภายใน `@arena` ออกนอกบล็อก (region escape)",
+                            SuggestedEdit {
+                                span: expr.span.clone(),
+                                replacement: "/* return copy scalar or lift @arena */".to_string(),
+                                description:
+                                    "ย้าย `@arena` ออกไปยัง scope ชั้นนอก หรือคัดลอกเป็นค่า Copy scalar ก่อน `return`"
+                                        .to_string(),
+                            },
+                        );
                     }
                 }
                 self.check_defer_reads_down_to(0);
@@ -364,6 +465,25 @@ impl OwnershipVerifier {
                 true
             }
             Stmt::Unsafe { body, .. } => self.check_block(body, true),
+            Stmt::Arena {
+                size,
+                zero_on_free,
+                body,
+                ..
+            } => {
+                self.check_expr(size);
+                let id = self.next_region_id;
+                self.next_region_id += 1;
+                let tag = RegionTag {
+                    id,
+                    scope_depth: self.scopes.len(),
+                    zero_on_free: *zero_on_free,
+                };
+                self.region_stack.push(tag);
+                let term = self.check_block(body, true);
+                let _ = self.region_stack.pop();
+                term
+            }
             Stmt::Defer { body, .. } => {
                 let mut reads = Vec::new();
                 match body {
@@ -565,6 +685,9 @@ impl OwnershipVerifier {
                         if out_var.local_ref_origin.is_none() {
                             out_var.local_ref_origin = in_var.local_ref_origin;
                         }
+                        out_var.escape_region =
+                            Self::deeper_region(out_var.escape_region, in_var.escape_region);
+                        out_var.zero_on_free_tainted |= in_var.zero_on_free_tainted;
                     }
                 }
             }
@@ -640,7 +763,20 @@ impl OwnershipVerifier {
                 self.check_expr(rhs);
             }
             ExprKind::Call { callee, args } => self.check_call(callee, args),
-            ExprKind::Dbg { expr: inner } => self.check_expr(inner),
+            ExprKind::Dbg { expr: inner } => {
+                self.check_expr(inner);
+                if self.expr_zero_on_free_tainted(inner) {
+                    self.diagnostics.push(Diagnostic {
+                        code: "E0221",
+                        kind: "dbg_on_zero_on_free",
+                        severity: Severity::Error,
+                        span: Some(expr.span.clone()),
+                        message_en: "`dbg(...)` is forbidden on data from `@arena(..., zero_on_free)` (INH-002)".to_string(),
+                        message_th: "ห้ามใช้ `dbg(...)` กับข้อมูลจาก `@arena(..., zero_on_free)` เพื่อป้องกันข้อมูลลับรั่วไหล (INH-002)".to_string(),
+                        suggested_edits: Vec::new(),
+                    });
+                }
+            }
             ExprKind::Field { base, .. } => self.check_expr(base),
             ExprKind::Try { expr: inner } => {
                 self.check_expr(inner);
@@ -696,7 +832,7 @@ impl OwnershipVerifier {
 
         // built-in `Ok`/`Err`, primitive cast และ `extern "C"` รับเฉพาะ `let`
         let sig_opt = self.functions.get(name).cloned();
-        let is_let_only = matches!(name.as_str(), "Ok" | "Err")
+        let is_let_only = matches!(name.as_str(), "Ok" | "Err" | "arena_alloc" | "arena_str")
             || Type::from_primitive_name(name).is_some()
             || sig_opt.as_ref().is_some_and(|s| s.is_extern);
 
@@ -980,6 +1116,10 @@ impl OwnershipVerifier {
                     }
                 },
                 Stmt::Unsafe { body, .. } => Self::collect_block_reads(body, out),
+                Stmt::Arena { size, body, .. } => {
+                    Self::collect_expr_reads(size, out);
+                    Self::collect_block_reads(body, out);
+                }
                 Stmt::Expr { expr, .. } => Self::collect_expr_reads(expr, out),
                 _ => {}
             }
@@ -1018,6 +1158,114 @@ impl OwnershipVerifier {
             | ExprKind::FloatLit(_)
             | ExprKind::StrLit(_)
             | ExprKind::BoolLit(_) => {}
+        }
+    }
+
+    fn deeper_region(a: Option<RegionTag>, b: Option<RegionTag>) -> Option<RegionTag> {
+        match (a, b) {
+            (Some(ra), Some(rb)) => {
+                if rb.scope_depth >= ra.scope_depth {
+                    Some(rb)
+                } else {
+                    Some(ra)
+                }
+            }
+            (Some(ra), None) => Some(ra),
+            (None, Some(rb)) => Some(rb),
+            (None, None) => None,
+        }
+    }
+
+    /// ตรวจว่านิพจน์ผูกอยู่กับ `@arena` ใด (ใช้จับ Region Escape `E0209`)
+    fn expr_escape_region(&self, expr: &Expr) -> Option<RegionTag> {
+        match &expr.kind {
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(name) = &callee.kind {
+                    if matches!(name.as_str(), "arena_alloc" | "arena_str") {
+                        return self.region_stack.last().copied();
+                    }
+                    if matches!(name.as_str(), "Ok" | "Err") {
+                        return args.first().and_then(|a| self.expr_escape_region(&a.expr));
+                    }
+                }
+                None
+            }
+            ExprKind::Ident(name) => self.lookup_var(name).and_then(|v| v.escape_region),
+            ExprKind::Unary {
+                op: UnaryOp::AddrOf,
+                operand,
+            } => self.expr_escape_region(operand),
+            ExprKind::Field { base, name } => {
+                // metadata แบบ Copy scalar คืนออกนอก @arena ได้ตาม 02-safety.md §4.5
+                if matches!(name.as_str(), "len" | "is_ok" | "is_err") {
+                    None
+                } else {
+                    self.expr_escape_region(base)
+                }
+            }
+            ExprKind::Index { .. } => None,
+            ExprKind::StructLit { fields, .. } => {
+                let mut deepest = None;
+                for f in fields {
+                    deepest = Self::deeper_region(deepest, self.expr_escape_region(&f.value));
+                }
+                deepest
+            }
+            ExprKind::Dbg { expr: inner } | ExprKind::Try { expr: inner } => {
+                self.expr_escape_region(inner)
+            }
+            ExprKind::UnsafeBlock(block) => {
+                if let Some(Stmt::Expr { expr: tail, .. }) = block.stmts.last() {
+                    self.expr_escape_region(tail)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// ตรวจว่านิพจน์แตะต้องข้อมูลจาก `@arena(..., zero_on_free)` หรือไม่ (`INH-002` / `E0221`)
+    fn expr_zero_on_free_tainted(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(name) = &callee.kind {
+                    if matches!(name.as_str(), "arena_alloc" | "arena_str") {
+                        return self.region_stack.last().is_some_and(|r| r.zero_on_free);
+                    }
+                    if matches!(name.as_str(), "Ok" | "Err") {
+                        return args
+                            .first()
+                            .is_some_and(|a| self.expr_zero_on_free_tainted(&a.expr));
+                    }
+                }
+                false
+            }
+            ExprKind::Ident(name) => self
+                .lookup_var(name)
+                .is_some_and(|v| v.zero_on_free_tainted),
+            ExprKind::Field { base, .. } => self.expr_zero_on_free_tainted(base),
+            ExprKind::Index { base, index } => {
+                self.expr_zero_on_free_tainted(base) || self.expr_zero_on_free_tainted(index)
+            }
+            ExprKind::Unary { operand, .. } => self.expr_zero_on_free_tainted(operand),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.expr_zero_on_free_tainted(lhs) || self.expr_zero_on_free_tainted(rhs)
+            }
+            ExprKind::StructLit { fields, .. } => fields
+                .iter()
+                .any(|f| self.expr_zero_on_free_tainted(&f.value)),
+            ExprKind::Dbg { expr: inner } | ExprKind::Try { expr: inner } => {
+                self.expr_zero_on_free_tainted(inner)
+            }
+            ExprKind::UnsafeBlock(block) => {
+                if let Some(Stmt::Expr { expr: tail, .. }) = block.stmts.last() {
+                    self.expr_zero_on_free_tainted(tail)
+                } else {
+                    false
+                }
+            }
+            _ => false,
         }
     }
 

@@ -53,8 +53,8 @@ impl ErrorExplanation {
 const KNOWN_CODES: &[&str] = &[
     "E0001", "E0002", "E0003", "E0101", "E0102", "E0103", "E0104", "E0105", "E0106", "E0150",
     "E0151", "E0200", "E0201", "E0202", "E0203", "E0204", "E0205", "E0206", "E0207", "E0208",
-    "E0209", "E0210", "E0211", "E0212", "E0213", "E0220", "E0300", "E0301", "E0401", "E0402",
-    "E0900", "E0910",
+    "E0209", "E0210", "E0211", "E0212", "E0213", "E0220", "E0221", "E0300", "E0301", "E0401",
+    "E0402", "E0900", "E0910",
 ];
 
 const EXPLANATIONS: &[ErrorExplanation] = &[
@@ -291,6 +291,15 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         summary_th: "`dbg(expr)` มีไว้สำหรับดีบักใน dev build เท่านั้น (`D-010`) ต้องนำออกก่อนคอมไพล์ด้วย `--release`",
         bad_example: "x := dbg(a + b) // compiled with --release",
         good_example: "x := a + b",
+    },
+    ErrorExplanation {
+        code: "E0221",
+        title_en: "`dbg(...)` forbidden on `@arena(..., zero_on_free)` data",
+        title_th: "ห้ามใช้ `dbg(...)` กับข้อมูลใน `@arena(..., zero_on_free)`",
+        summary_en: "To prevent secret leakage (`INH-002`), `dbg(...)` may not inspect any value or element derived from an `@arena(size, zero_on_free)` region.",
+        summary_th: "เพื่อป้องกันข้อมูลลับรั่วไหล (`INH-002`) ห้ามเรียก `dbg(...)` กับค่า สตริง หรือสมาชิก slice ที่มาจากบล็อก `@arena(size, zero_on_free)`",
+        bad_example: "@arena(4KB, zero_on_free) {\n    secret := arena_str(\"token\")\n    _ = dbg(secret)\n}",
+        good_example: "@arena(4KB, zero_on_free) {\n    secret := arena_str(\"token\")\n    _ = dbg(secret.len)\n}",
     },
     ErrorExplanation {
         code: "E0300",

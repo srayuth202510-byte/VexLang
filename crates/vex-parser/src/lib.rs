@@ -679,6 +679,7 @@ impl<'a> Parser<'a> {
                 let span = merge_span(&kw.span, &body.span);
                 Ok(Stmt::Unsafe { body, span })
             }
+            TokenKind::At => self.parse_arena_stmt(),
             TokenKind::KwDefer => {
                 let kw = self.bump();
                 let (body, end_span) = if self.check(&TokenKind::LBrace) {
@@ -775,12 +776,56 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// ตรวจว่าฝั่งซ้ายของ `=` เป็น `PlaceExpr` ที่แก้ไขได้จริง (`x`, `a.b`, `*p`)
+    /// อ่านบล็อก `@arena(size[, zero_on_free]) { ... }` (`docs/spec/02-safety.md` §2.2)
+    fn parse_arena_stmt(&mut self) -> Result<Stmt, Box<Diagnostic>> {
+        let at_tok = self.expect(&TokenKind::At, "`@`")?;
+        let (attr, attr_span) = self.expect_ident("attribute name after `@`")?;
+        if attr != "arena" {
+            return Err(parse_error(
+                "E0151",
+                "unknown_attribute",
+                attr_span,
+                format!("unknown attribute `@{attr}` (expected `@arena`)"),
+                format!("ไม่รู้จัก attribute `@{attr}` (รองรับเฉพาะ `@arena`)"),
+            ));
+        }
+        let _ = self.expect(&TokenKind::LParen, "`(` after `@arena`")?;
+        let size = self.parse_expr(true)?;
+        let zero_on_free = if self.check(&TokenKind::Comma) {
+            let _ = self.bump();
+            let (flag, flag_span) = self.expect_ident("arena option after `,`")?;
+            if flag != "zero_on_free" {
+                return Err(parse_error(
+                    "E0151",
+                    "invalid_arena_option",
+                    flag_span,
+                    format!("unknown `@arena` option `{flag}` (expected `zero_on_free`)"),
+                    format!("ไม่รู้จักตัวเลือก `{flag}` ของ `@arena` (รองรับเฉพาะ `zero_on_free`)"),
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        let _ = self.expect(&TokenKind::RParen, "`)` after `@arena(...)`")?;
+        let body = self.parse_block()?;
+        self.expect_term()?;
+        let span = merge_span(&at_tok.span, &body.span);
+        Ok(Stmt::Arena {
+            size,
+            zero_on_free,
+            body,
+            span,
+        })
+    }
+
+    /// ตรวจว่าฝั่งซ้ายของ `=` เป็น `PlaceExpr` ที่แก้ไขได้จริง (`x`, `a.b`, `*p`, `s[i]`)
     fn build_assign(target: Expr, value: Expr) -> Result<Stmt, Box<Diagnostic>> {
         let is_place = matches!(
             target.kind,
             ExprKind::Ident(_)
                 | ExprKind::Field { .. }
+                | ExprKind::Index { .. }
                 | ExprKind::Unary {
                     op: UnaryOp::Deref,
                     ..
@@ -1684,6 +1729,47 @@ func main() {
                 .unwrap_err()
                 .kind,
             "invalid_extern_param_mode"
+        );
+    }
+
+    #[test]
+    fn parses_arena_blocks_and_slice_element_assign() {
+        let src = r#"package main
+func main() {
+    @arena(4KB) {
+        var buf []i64 = arena_alloc(4)
+        buf[0] = 42
+    }
+    @arena(64B, zero_on_free) {
+        s := arena_str("secret")
+        _ = s
+    }
+}
+"#;
+        let ast = parse_src(src).unwrap();
+        let TopDecl::Func(f) = &ast.decls()[0] else {
+            panic!("expected func");
+        };
+        let Stmt::Arena { zero_on_free, .. } = &f.body.stmts[0] else {
+            panic!("expected first arena stmt");
+        };
+        assert!(!zero_on_free);
+        let Stmt::Arena { zero_on_free, .. } = &f.body.stmts[1] else {
+            panic!("expected second arena stmt");
+        };
+        assert!(*zero_on_free);
+
+        assert_eq!(
+            parse_src("package main\nfunc main() { @foo(1) {} }\n")
+                .unwrap_err()
+                .kind,
+            "unknown_attribute"
+        );
+        assert_eq!(
+            parse_src("package main\nfunc main() { @arena(64B, bogus) {} }\n")
+                .unwrap_err()
+                .kind,
+            "invalid_arena_option"
         );
     }
 }

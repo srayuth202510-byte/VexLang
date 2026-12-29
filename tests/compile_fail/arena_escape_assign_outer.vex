@@ -1,0 +1,10 @@
+package main
+
+func bad() {
+    var outer = "init"
+    @arena(1KB) {
+        tmp := arena_str("ephemeral")
+        outer = tmp
+    }
+    _ = outer
+}

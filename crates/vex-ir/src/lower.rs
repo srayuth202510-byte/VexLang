@@ -268,7 +268,9 @@ impl ModuleLowerer {
             blocks: Vec::new(),
             cur_bb: BlockId(0),
             scopes: Vec::new(),
-            defer_scopes: Vec::new(),
+            cleanup_scopes: Vec::new(),
+            arena_handles: Vec::new(),
+            next_region_id: 0,
             loop_stack: Vec::new(),
             ret_sema: sig.ret.clone(),
             ret_ir,
@@ -366,6 +368,20 @@ struct LoopTarget {
     defer_depth: usize,
 }
 
+#[derive(Debug, Clone)]
+struct ArenaScopeInfo {
+    handle: ValueId,
+    region_id: u32,
+    zero_on_free: bool,
+    span: Span,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ScopeCleanup {
+    defers: Vec<DeferBody>,
+    arena: Option<ArenaScopeInfo>,
+}
+
 struct FnLowerer<'m> {
     module: &'m mut ModuleLowerer,
     next_val: u32,
@@ -373,8 +389,10 @@ struct FnLowerer<'m> {
     blocks: Vec<IrBlock>,
     cur_bb: BlockId,
     scopes: Vec<BTreeMap<String, LocalVar>>,
-    /// stack ของคำสั่ง `defer` แยกตาม lexical scope เพื่อให้รันแบบ LIFO ครบทุกเส้นทางออก
-    defer_scopes: Vec<Vec<DeferBody>>,
+    /// stack ของ cleanup (`defer` LIFO → `@arena` exit) แยกตาม lexical scope (`D-013`)
+    cleanup_scopes: Vec<ScopeCleanup>,
+    arena_handles: Vec<ValueId>,
+    next_region_id: u32,
     loop_stack: Vec<LoopTarget>,
     ret_sema: Type,
     ret_ir: IrType,
@@ -452,30 +470,49 @@ impl<'m> FnLowerer<'m> {
 
     fn push_scope(&mut self) {
         self.scopes.push(BTreeMap::new());
-        self.defer_scopes.push(Vec::new());
+        self.cleanup_scopes.push(ScopeCleanup::default());
     }
 
     fn pop_scope(&mut self) {
         let _ = self.scopes.pop();
-        let _ = self.defer_scopes.pop();
+        let _ = self.cleanup_scopes.pop();
     }
 
-    /// รัน `defer` ทั้งหมดของ scope ปัจจุบันแบบ LIFO (ล่าสุดก่อน)
+    /// รัน cleanup (`defer` LIFO ก่อน แล้วค่อย `ArenaExit`) ของ scope ปัจจุบัน
     fn emit_top_scope_defers(&mut self) {
-        let pending = self.defer_scopes.last().cloned().unwrap_or_default();
-        self.emit_defer_list_lifo(&pending);
+        if let Some(top) = self.cleanup_scopes.last().cloned() {
+            self.emit_scope_cleanup(&top);
+        }
     }
 
-    /// รัน `defer` ทั้งหมดตั้งแต่ scope บนสุดลงไปจนถึง `target_depth` แบบ LIFO
+    /// รัน cleanup ของทุก scope ตั้งแต่ชั้นในสุดลงไปจนถึง `target_depth` (`D-013`)
     fn emit_defers_down_to(&mut self, target_depth: usize) {
-        let snapshot: Vec<Vec<DeferBody>> = self
-            .defer_scopes
+        let snapshot: Vec<ScopeCleanup> = self
+            .cleanup_scopes
             .iter()
             .skip(target_depth)
             .cloned()
             .collect();
-        for scope_defers in snapshot.into_iter().rev() {
-            self.emit_defer_list_lifo(&scope_defers);
+        for scope in snapshot.into_iter().rev() {
+            self.emit_scope_cleanup(&scope);
+        }
+    }
+
+    fn emit_scope_cleanup(&mut self, scope: &ScopeCleanup) {
+        // ขั้นที่ 1: รัน defer แบบ LIFO (ระหว่างนี้ @arena ของ scope ยังมีชีวิตอยู่)
+        self.emit_defer_list_lifo(&scope.defers);
+        // ขั้นที่ 2: คืน/zero-wipe @arena ของ scope นี้
+        if let Some(ref arena) = scope.arena
+            && !self.is_terminated()
+        {
+            self.emit_void(
+                IrInstKind::ArenaExit {
+                    handle: arena.handle,
+                    region_id: arena.region_id,
+                    zero_on_free: arena.zero_on_free,
+                },
+                arena.span.clone(),
+            );
         }
     }
 
@@ -483,8 +520,8 @@ impl<'m> FnLowerer<'m> {
         if list.is_empty() {
             return;
         }
-        // ถอด defer_scopes ออกชั่วคราวระหว่าง lower body ของ defer เพื่อกันการเรียกซ้อนไม่สิ้นสุด
-        let saved = std::mem::take(&mut self.defer_scopes);
+        // ถอด cleanup_scopes ออกชั่วคราวระหว่าง lower body ของ defer เพื่อกันการเรียกซ้อนไม่สิ้นสุด
+        let saved = std::mem::take(&mut self.cleanup_scopes);
         for body in list.iter().rev() {
             if self.is_terminated() {
                 break;
@@ -492,12 +529,14 @@ impl<'m> FnLowerer<'m> {
             match body {
                 DeferBody::Block(block) => {
                     self.scopes.push(BTreeMap::new());
+                    self.cleanup_scopes.push(ScopeCleanup::default());
                     for stmt in &block.stmts {
                         if self.is_terminated() {
                             break;
                         }
                         self.lower_stmt(stmt);
                     }
+                    let _ = self.cleanup_scopes.pop();
                     let _ = self.scopes.pop();
                 }
                 DeferBody::Expr(expr) => {
@@ -505,7 +544,7 @@ impl<'m> FnLowerer<'m> {
                 }
             }
         }
-        self.defer_scopes = saved;
+        self.cleanup_scopes = saved;
     }
 
     fn bind_var(
@@ -612,6 +651,24 @@ impl<'m> FnLowerer<'m> {
                     let _ = self.lower_expr(value, None);
                     return;
                 }
+                if let ExprKind::Index { base, index } = &target.kind {
+                    if let Some((slice, slice_sema, _)) = self.lower_expr(base, None)
+                        && let Type::Slice(elem_sema) = slice_sema
+                        && let Some((idx_val, _, _)) = self.lower_expr(index, Some(&Type::Usize))
+                        && let Some((val, _, elem_ir)) = self.lower_expr(value, Some(&elem_sema))
+                    {
+                        self.emit_void(
+                            IrInstKind::SliceIndexStore {
+                                slice,
+                                index: idx_val,
+                                val,
+                                elem_ty: elem_ir,
+                            },
+                            span.clone(),
+                        );
+                    }
+                    return;
+                }
                 if let Some((ptr, target_sema, target_ir)) = self.lower_place_addr(target)
                     && let Some((val, _, _)) = self.lower_expr(value, Some(&target_sema))
                 {
@@ -664,9 +721,47 @@ impl<'m> FnLowerer<'m> {
                 }
             }
             Stmt::Unsafe { body, .. } => self.lower_block(body, true),
+            Stmt::Arena {
+                size,
+                zero_on_free,
+                body,
+                span,
+            } => {
+                let Some((size_val, _, _)) = self.lower_expr(size, Some(&Type::Usize)) else {
+                    return;
+                };
+                let region_id = self.next_region_id;
+                self.next_region_id += 1;
+                let handle = self.emit_val(
+                    IrType::Ptr,
+                    IrInstKind::ArenaEnter {
+                        region_id,
+                        size: size_val,
+                        zero_on_free: *zero_on_free,
+                    },
+                    span.clone(),
+                );
+                self.scopes.push(BTreeMap::new());
+                self.cleanup_scopes.push(ScopeCleanup {
+                    defers: Vec::new(),
+                    arena: Some(ArenaScopeInfo {
+                        handle,
+                        region_id,
+                        zero_on_free: *zero_on_free,
+                        span: span.clone(),
+                    }),
+                });
+                self.arena_handles.push(handle);
+                self.lower_block(body, false);
+                if !self.is_terminated() {
+                    self.emit_top_scope_defers();
+                }
+                let _ = self.arena_handles.pop();
+                self.pop_scope();
+            }
             Stmt::Defer { body, .. } => {
-                if let Some(top) = self.defer_scopes.last_mut() {
-                    top.push(body.clone());
+                if let Some(top) = self.cleanup_scopes.last_mut() {
+                    top.defers.push(body.clone());
                 }
             }
             Stmt::Expr { expr, .. } => {
@@ -736,7 +831,7 @@ impl<'m> FnLowerer<'m> {
                 self.loop_stack.push(LoopTarget {
                     continue_bb: body_bb,
                     break_bb: exit_bb,
-                    defer_depth: self.defer_scopes.len(),
+                    defer_depth: self.cleanup_scopes.len(),
                 });
                 self.lower_block(body, true);
                 let _ = self.loop_stack.pop();
@@ -771,7 +866,7 @@ impl<'m> FnLowerer<'m> {
                 self.loop_stack.push(LoopTarget {
                     continue_bb: cond_bb,
                     break_bb: exit_bb,
-                    defer_depth: self.defer_scopes.len(),
+                    defer_depth: self.cleanup_scopes.len(),
                 });
                 self.lower_block(body, true);
                 let _ = self.loop_stack.pop();
@@ -825,7 +920,7 @@ impl<'m> FnLowerer<'m> {
                 self.loop_stack.push(LoopTarget {
                     continue_bb: post_bb,
                     break_bb: exit_bb,
-                    defer_depth: self.defer_scopes.len(),
+                    defer_depth: self.cleanup_scopes.len(),
                 });
                 self.lower_block(body, true);
                 let _ = self.loop_stack.pop();
@@ -1570,6 +1665,44 @@ impl<'m> FnLowerer<'m> {
         let ExprKind::Ident(name) = &callee.kind else {
             return None;
         };
+
+        // built-in `arena_alloc(len)` / `arena_str(s)` สำหรับ `@arena`
+        if name == "arena_alloc" {
+            let handle = *self.arena_handles.last()?;
+            let Some(exp @ Type::Slice(elem)) = expected else {
+                return None;
+            };
+            let elem_ir = self.module.sema_to_ir(elem, span)?;
+            let (elem_size, elem_align) =
+                elem_ir.size_and_align_with(&self.module.structs, &self.module.results);
+            let len_arg = &args.first()?.expr;
+            let (len_val, _, _) = self.lower_expr(len_arg, Some(&Type::Usize))?;
+            let val = self.emit_val(
+                IrType::Slice,
+                IrInstKind::ArenaAlloc {
+                    handle,
+                    len: len_val,
+                    elem_size,
+                    elem_align,
+                },
+                span.clone(),
+            );
+            return Some((val, exp.clone(), IrType::Slice));
+        }
+        if name == "arena_str" {
+            let handle = *self.arena_handles.last()?;
+            let src_arg = &args.first()?.expr;
+            let (src_val, _, _) = self.lower_expr(src_arg, Some(&Type::Str))?;
+            let val = self.emit_val(
+                IrType::Str,
+                IrInstKind::ArenaCopyStr {
+                    handle,
+                    src: src_val,
+                },
+                span.clone(),
+            );
+            return Some((val, Type::Str, IrType::Str));
+        }
 
         // built-in `Ok(...)` / `Err(...)` ของ `Result[T, E]`
         if matches!(name.as_str(), "Ok" | "Err") {

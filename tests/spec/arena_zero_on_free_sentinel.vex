@@ -1,0 +1,27 @@
+package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+func say(s str) {
+    unsafe {
+        puts(s.ptr)
+    }
+}
+
+func inspect_secret() Result[usize, str] {
+    @arena(4KB, zero_on_free) {
+        defer say("secret-defer")
+        secret := arena_str("VEX_SENTINEL_SECRET_9941")
+        if secret.len == 24 {
+            return Err("auth failed")
+        }
+        return Ok(secret.len)
+    }
+}
+
+func main() Result[i32, str] {
+    _ = inspect_secret()?
+    return Ok(0)
+}

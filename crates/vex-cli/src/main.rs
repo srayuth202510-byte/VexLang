@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use vex_backend_cranelift::{build_executable, run_jit};
+use vex_backend_cranelift::{build_executable, run_jit_with_options};
 use vex_diag::{Diagnostic, DiagnosticsReport, Lang, Severity, escape_json_str, explain_code};
 use vex_ir::{IrModule, Verified, lower};
 use vex_lexer::tokenize_bytes;
@@ -59,12 +59,13 @@ struct CliArgs {
     input: Option<String>,
     output: Option<String>,
     release: bool,
+    trace_arena: bool,
     format: OutputFormat,
     lang: Lang,
 }
 
 fn usage_text() -> &'static str {
-    "Vex compiler & toolchain (Phase 1 MVP)\n\n\
+    "Vex compiler & toolchain (Phase 2)\n\n\
      Usage: vex <command> [file.vex] [options]\n\n\
      Commands:\n\
        check <file>      Type-check and verify IR\n\
@@ -78,6 +79,7 @@ fn usage_text() -> &'static str {
      Options:\n\
        -o, --output <path>  Output binary path for `vex build`\n\
        --release            Enable release rules (forbids `dbg(...)`)\n\
+       --trace-arena        Emit @arena metadata JSON lines to stderr (never logs payloads)\n\
        --format=text|json   Output format (default: text)\n\
        --lang=en|th         Diagnostic language (default: en)\n\
        -h, --help           Show help\n\
@@ -108,6 +110,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             input: None,
             output: None,
             release: false,
+            trace_arena: false,
             format: OutputFormat::Text,
             lang: Lang::En,
         });
@@ -117,6 +120,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
     let mut input: Option<String> = None;
     let mut output: Option<String> = None;
     let mut release = false;
+    let mut trace_arena = false;
     let mut format = OutputFormat::Text;
     let mut lang = Lang::En;
     let mut show_help = false;
@@ -129,6 +133,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             "-h" | "--help" => show_help = true,
             "-V" | "--version" => show_version = true,
             "--release" => release = true,
+            "--trace-arena" => trace_arena = true,
             "--format=json" => format = OutputFormat::Json,
             "--format=text" => format = OutputFormat::Text,
             "--lang=en" => lang = Lang::En,
@@ -223,6 +228,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
         input,
         output,
         release,
+        trace_arena,
         format,
         lang,
     })
@@ -385,7 +391,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     );
                 }
             };
-            match run_jit(&ir) {
+            match run_jit_with_options(&ir, parsed.trace_arena) {
                 Ok(code) => ((code & 0xff) as u8, String::new(), true),
                 Err(diag) => {
                     let to_stdout = parsed.format == OutputFormat::Json;

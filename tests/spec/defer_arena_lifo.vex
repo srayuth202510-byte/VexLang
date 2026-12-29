@@ -1,0 +1,50 @@
+package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+func say(s str) {
+    unsafe {
+        puts(s.ptr)
+    }
+}
+
+func compute_normal() i64 {
+    @arena(4KB) {
+        defer say("normal-defer-1")
+        defer say("normal-defer-2")
+        var buf []i64 = arena_alloc(4)
+        buf[0] = 10
+        buf[1] = 20
+        buf[2] = 12
+        tag := arena_str("ok")
+        if tag.len != 2 {
+            return -1
+        }
+        return buf[0] + buf[1] + buf[2]
+    }
+}
+
+func try_leaf() Result[i64, str] {
+    @arena(4KB) {
+        defer say("try-defer-1")
+        defer say("try-defer-2")
+        var xs []i64 = arena_alloc(2)
+        xs[0] = 7
+        return Ok(xs[0])
+    }
+}
+
+func main() Result[i32, str] {
+    sum := compute_normal()
+    if sum != 42 {
+        return Err("bad sum")
+    }
+    v := try_leaf()?
+    if v != 7 {
+        return Err("bad try")
+    }
+    say("defer_arena_lifo ok")
+    return Ok(0)
+}

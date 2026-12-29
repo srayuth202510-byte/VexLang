@@ -354,4 +354,50 @@ func main() {
         assert_eq!(swap.params[0].ty, IrType::Ptr);
         assert_eq!(swap.params[1].ty, IrType::Ptr);
     }
+
+    #[test]
+    fn lowers_arena_defer_lifo_and_slice_store() {
+        let src = r#"package main
+func main() usize {
+    @arena(4KB, zero_on_free) {
+        defer { _ = 1 }
+        var buf []i64 = arena_alloc(4)
+        buf[0] = 42
+        s := arena_str("secret")
+        return s.len + usize(buf[0])
+    }
+}
+"#;
+        let ir = lower_src(src, CheckOptions::dev()).unwrap();
+        let insts = &ir.functions()[0].blocks[0].insts;
+        assert!(insts.iter().any(|i| matches!(
+            i.kind,
+            IrInstKind::ArenaEnter {
+                zero_on_free: true,
+                ..
+            }
+        )));
+        assert!(
+            insts
+                .iter()
+                .any(|i| matches!(i.kind, IrInstKind::ArenaAlloc { .. }))
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|i| matches!(i.kind, IrInstKind::SliceIndexStore { .. }))
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|i| matches!(i.kind, IrInstKind::ArenaCopyStr { .. }))
+        );
+        assert!(insts.iter().any(|i| matches!(
+            i.kind,
+            IrInstKind::ArenaExit {
+                zero_on_free: true,
+                ..
+            }
+        )));
+    }
 }

@@ -405,6 +405,37 @@ pub enum IrInstKind {
         index: ValueId,
         elem_ty: IrType,
     },
+    /// เขียนค่าลงสมาชิก `slice[index]` พร้อม bounds check (`E0910`)
+    SliceIndexStore {
+        slice: ValueId,
+        index: ValueId,
+        val: ValueId,
+        elem_ty: IrType,
+    },
+    /// เปิดขอบเขต `@arena(size[, zero_on_free])` และคืน arena handle (`IrType::Ptr`)
+    ArenaEnter {
+        region_id: u32,
+        size: ValueId,
+        zero_on_free: bool,
+    },
+    /// จอง `[]T` จาก `@arena` handle ที่ครอบอยู่
+    ArenaAlloc {
+        handle: ValueId,
+        len: ValueId,
+        elem_size: u32,
+        elem_align: u32,
+    },
+    /// คัดลอก `str` ลง `@arena` handle ที่ครอบอยู่ (ห้าม log payload เมื่อ `zero_on_free`)
+    ArenaCopyStr {
+        handle: ValueId,
+        src: ValueId,
+    },
+    /// ปิดขอบเขต `@arena` (volatile zero-wipe ก่อน free หาก `zero_on_free = true`)
+    ArenaExit {
+        handle: ValueId,
+        region_id: u32,
+        zero_on_free: bool,
+    },
 }
 
 /// คำสั่งปิดท้าย basic block (ต้องมีพอดี 1 ตัวต่อ block)

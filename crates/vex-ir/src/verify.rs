@@ -709,6 +709,53 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, *elem_ty, span, "SliceIndex.result");
             }
+            IrInstKind::SliceIndexStore {
+                slice,
+                index,
+                val,
+                elem_ty,
+            } => {
+                if let Some(st) = self.check_value_use(ctx, *slice, b_idx, use_pos, span) {
+                    self.verify_type_eq(st, IrType::Slice, span, "SliceIndexStore.slice");
+                }
+                if let Some(it) = self.check_value_use(ctx, *index, b_idx, use_pos, span) {
+                    self.verify_type_eq(it, IrType::Usize, span, "SliceIndexStore.index");
+                }
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, *elem_ty, span, "SliceIndexStore.val");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "SliceIndexStore.result");
+            }
+            IrInstKind::ArenaEnter { size, .. } => {
+                if let Some(st) = self.check_value_use(ctx, *size, b_idx, use_pos, span) {
+                    self.verify_type_eq(st, IrType::Usize, span, "ArenaEnter.size");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Ptr, span, "ArenaEnter.result");
+            }
+            IrInstKind::ArenaAlloc { handle, len, .. } => {
+                if let Some(ht) = self.check_value_use(ctx, *handle, b_idx, use_pos, span) {
+                    self.verify_type_eq(ht, IrType::Ptr, span, "ArenaAlloc.handle");
+                }
+                if let Some(lt) = self.check_value_use(ctx, *len, b_idx, use_pos, span) {
+                    self.verify_type_eq(lt, IrType::Usize, span, "ArenaAlloc.len");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Slice, span, "ArenaAlloc.result");
+            }
+            IrInstKind::ArenaCopyStr { handle, src } => {
+                if let Some(ht) = self.check_value_use(ctx, *handle, b_idx, use_pos, span) {
+                    self.verify_type_eq(ht, IrType::Ptr, span, "ArenaCopyStr.handle");
+                }
+                if let Some(st) = self.check_value_use(ctx, *src, b_idx, use_pos, span) {
+                    self.verify_type_eq(st, IrType::Str, span, "ArenaCopyStr.src");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Str, span, "ArenaCopyStr.result");
+            }
+            IrInstKind::ArenaExit { handle, .. } => {
+                if let Some(ht) = self.check_value_use(ctx, *handle, b_idx, use_pos, span) {
+                    self.verify_type_eq(ht, IrType::Ptr, span, "ArenaExit.handle");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "ArenaExit.result");
+            }
         }
     }
 
