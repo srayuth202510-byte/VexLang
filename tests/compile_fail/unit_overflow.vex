@@ -1,0 +1,6 @@
+package main
+
+pub func main() {
+    huge := 99999999999999999GB
+    _ = huge
+}

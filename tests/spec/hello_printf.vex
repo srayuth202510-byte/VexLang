@@ -1,0 +1,12 @@
+package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+pub func main() i32 {
+    unsafe {
+        puts("Hello from Vex!")
+    }
+    return 0
+}

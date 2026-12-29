@@ -1,0 +1,9 @@
+package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+pub func main() {
+    puts("must fail")
+}

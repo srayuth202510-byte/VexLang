@@ -16,9 +16,14 @@ vex-parser = { path = "crates/vex-parser" }
 vex-sema = { path = "crates/vex-sema" }
 vex-ir = { path = "crates/vex-ir" }
 vex-backend-cranelift = { path = "crates/vex-backend-cranelift" }
+cranelift-codegen = "0.118"
+cranelift-frontend = "0.118"
+cranelift-module = "0.118"
+cranelift-jit = "0.118"
+cranelift-object = "0.118"
+cranelift-native = "0.118"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
 unexpected_cfgs = "warn"
 
 [workspace.lints.clippy]

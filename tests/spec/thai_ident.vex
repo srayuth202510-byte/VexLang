@@ -1,0 +1,29 @@
+package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+pub type ผู้ใช้ struct {
+    pub ชื่อ str
+    คะแนน u64
+}
+
+pub func คำนวณ(u ผู้ใช้, delta u32) u64 {
+    return u.คะแนน + u64(delta)
+}
+
+pub func main() i32 {
+    // ประกาศด้วยชื่อที่มีลำดับสระ/วรรณยุกต์ไทยแบบ NFC แล้วเรียกผ่านลำดับสลับ (NFD-like)
+    u := ผู้ใช้ { ชื่อ: "สมชาย", คะแนน: 40 }
+    // ตรวจสอบความเท่ากันของ identifier ละตินแบบ NFC vs NFD (café vs cafe\u{0301})
+    café := u64(2)
+    ผล := คำนวณ(ผู้ใช้ { ชื่อ: "สมชาย", คะแนน: 40 }, u32(café))
+    if ผล == 42 && u.ชื่อ == "สมชาย" {
+        unsafe {
+            puts("thai_ident ok")
+        }
+        return 0
+    }
+    return 1
+}

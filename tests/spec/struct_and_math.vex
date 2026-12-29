@@ -1,0 +1,33 @@
+package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+pub type Point struct {
+    pub x u64
+    pub y u32
+}
+
+pub func score(p Point) u64 {
+    return p.x + u64(p.y)
+}
+
+pub func main() i32 {
+    var acc u64 = 0
+    for var i u32 = 1; i <= 4; i = i + 1 {
+        pt := Point { x: u64(i * 2), y: i }
+        acc = acc + score(pt)
+    }
+    var max_u u64 = 18446744073709551615
+    wrapped_add := max_u +% u64(2)
+    wrapped_mul := max_u *% u64(2)
+    if acc == 30 && wrapped_add == 1 && wrapped_mul == 18446744073709551614 {
+        unsafe {
+            puts("struct_and_math ok")
+        }
+        return 0
+    } else {
+        return 1
+    }
+}

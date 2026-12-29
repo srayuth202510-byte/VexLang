@@ -1,0 +1,6 @@
+package main
+
+pub func main() i32 {
+    x := dbg(1 + 2)
+    return i32(x)
+}

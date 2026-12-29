@@ -1,4 +1,4 @@
-# VexLang — Architecture Decisions (`D-001`–`D-011`)
+# VexLang — Architecture Decisions (`D-001`–`D-012`)
 
 > ห้ามรื้อการตัดสินใจที่บันทึกไว้แล้ว หากเห็นว่าควรเปลี่ยน ให้เสนอเป็น decision ใหม่ต่อท้ายรายการ
 
@@ -52,3 +52,10 @@
 - **ตัดสินใจ:** เพิ่ม target `make vac-check` (ค่าเริ่มต้น `VAC_BASE=HEAD~1`, override ได้ด้วย `VAC_BASE=<commit>` และ `VAC_CHECK=<path>`) เพื่อรัน `vac-check --lang rust` จาก `TesWayAiHa` ตรวจแต่ละชิ้นงานหลัง commit โดย:
   - **Fail-closed (`D-054`):** หากไม่พบ executable `vac-check` ต้องคืน `exit 1` ห้ามข้ามเงียบ
   - **คงความ hermetic ของ `make verify`:** `make verify` ยังรันจบได้ภายใน repo โดยไม่ผูก path ภายนอก ส่วน `make vac-check` เป็นด่านเสริมหลัง commit ทุกชิ้นงานเพื่อตรวจ `L1:suppression`/`L1:sniff`/`L1:ast`/`L1:test-forgery` และ `L2a`/`L2b`/`L2c`
+
+## D-012 — Cranelift 0.118 Backend Pin & Scoped JIT `unsafe` Boundary
+- **สถานะ:** Accepted
+- **ตัดสินใจ:**
+  - ปักหมุด Cranelift (`cranelift-codegen`, `cranelift-frontend`, `cranelift-module`, `cranelift-jit`, `cranelift-object`, `cranelift-native`) ที่เวอร์ชัน `"0.118"` ใน `[workspace.dependencies]` (รองรับ MSRV `1.83 <= 1.85`, `resolver = "3"` และ `rust-toolchain.toml` `1.100.1`)
+  - จำกัดให้เฉพาะ `vex-backend-cranelift` พึ่งพา Cranelift เท่านั้น ส่วน `vex-diag`, `vex-lexer`, `vex-parser`, `vex-sema`, `vex-ir` และ `vex-cli` คงเป็น 0 third-party crates
+  - ย้าย `unsafe_code = "forbid"` จาก `[workspace.lints.rust]` ไปเป็น `#![forbid(unsafe_code)]` ราย crate (ทั้ง 6 safe crates: `vex-diag`, `vex-lexer`, `vex-parser`, `vex-sema`, `vex-ir`, `vex-cli`) และ `#[forbid(unsafe_code)]` บนโมดูลที่ปลอดภัย (`lower`, `object`, `dwarf`) ใน `vex-backend-cranelift` โดยคง `[workspace.lints.clippy] undocumented_unsafe_blocks = "deny"` เพื่อให้ทุก `unsafe` block ใน `vex-backend-cranelift/{jit,runtime}.rs` ต้องมีคอมเมนต์ `// SAFETY:` กำกับชัดเจน และ **ห้ามใช้ `#[allow(unsafe_code)]`** (เพื่อให้ `vac-check` `L1:suppression` ผ่านสะอาด)

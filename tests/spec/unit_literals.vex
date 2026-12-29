@@ -1,0 +1,18 @@
+package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+pub func main() i32 {
+    kb := 64KB
+    mb := 4MB
+    gb := 1GB
+    if kb == 65536 && mb == 4194304 && gb == 1073741824 {
+        unsafe {
+            puts("unit_literals ok")
+        }
+        return 0
+    }
+    return 1
+}

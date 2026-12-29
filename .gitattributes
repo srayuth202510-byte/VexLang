@@ -1,0 +1,2 @@
+# ไฟล์ทดสอบ invalid UTF-8 จงใจมีไบต์เสีย (0xFF 0xFE) ให้ git diff แสดงเป็น binary patch (UTF-8 100%)
+tests/compile_fail/invalid_utf8.vex binary

@@ -1,11 +1,23 @@
-#![forbid(unsafe_code)]
 //! Fast Dev Backend (`cranelift-jit` สำหรับ `run`/`test` และ `cranelift-object` สำหรับ `build`)
 //!
 //! รับเฉพาะ `&IrModule<Verified>` เพื่อป้องกันโค้ดที่ไม่ผ่านการตรวจหลุดเข้า codegen (`P8`)
+//! โมดูล `lower`, `dwarf` และ `object` บังคับ `#[forbid(unsafe_code)]` ส่วน `unsafe` ที่จำเป็นสำหรับ
+//! การเรียกฟังก์ชัน JIT และอ่าน pointer จาก rodata ถูกกักไว้เฉพาะใน `jit` และ `runtime` พร้อม `// SAFETY:` (`D-012`)
 
-use vex_diag::{Diagnostic, Severity};
+#[forbid(unsafe_code)]
+mod dwarf;
+mod jit;
+#[forbid(unsafe_code)]
+mod lower;
+#[forbid(unsafe_code)]
+mod object;
+mod runtime;
+
+use std::path::Path;
+use vex_diag::{Diagnostic, Lang};
 use vex_ir::{IrModule, Verified};
 
+/// โหมดการทำงานของ Cranelift backend
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendMode {
     Jit,
@@ -13,6 +25,7 @@ pub enum BackendMode {
 }
 
 impl BackendMode {
+    /// คืนชื่อโหมดเป็นข้อความสำหรับ diagnostic
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -22,44 +35,229 @@ impl BackendMode {
     }
 }
 
-/// คอมไพล์ `IrModule<Verified>` ด้วย Cranelift (โครงเริ่มต้นคืน Err แบบ fail-closed)
+/// คอมไพล์ `IrModule<Verified>` ในหน่วยความจำด้วย `cranelift-jit` และเรียก `main`
+///
+/// คืนค่า exit code (`0` เมื่อ `main` คืน `void`, หรือค่า `i32` จาก `main`)
+/// หรือคืน `Err(Box<Diagnostic>)` แบบ fail-closed (`E0401` เมื่อ lowering ล้มเหลว, `E0910` เมื่อ runtime panic)
+pub fn run_jit(ir: &IrModule<Verified>) -> Result<i32, Box<Diagnostic>> {
+    jit::run_jit(ir)
+}
+
+/// คอมไพล์ `IrModule<Verified>` เป็นไฟล์วัตถุ ELF (`.o`) พร้อม section `.debug_line` (DWARF v4)
+pub fn compile_object(ir: &IrModule<Verified>) -> Result<Vec<u8>, Box<Diagnostic>> {
+    object::compile_object(ir)
+}
+
+/// คอมไพล์ `IrModule<Verified>` และ link เป็น native executable ที่ `output_path`
+///
+/// ใช้ `cc` link ไฟล์ `.o` ร่วมกับ C99 runtime shim สำหรับ `__vex_panic`, `__vex_dbg_*` และ `__vex_str_eq`
+pub fn build_executable(
+    ir: &IrModule<Verified>,
+    output_path: &Path,
+    lang: Lang,
+) -> Result<(), Box<Diagnostic>> {
+    object::build_executable(ir, output_path, lang)
+}
+
+/// คอมไพล์ `IrModule<Verified>` ตามโหมดที่ระบุโดยไม่รันโค้ด
+///
+/// - `BackendMode::Object`: คืนไบต์ของไฟล์ `.o`
+/// - `BackendMode::Jit`: คอมไพล์ตรวจในหน่วยความจำและคืน `Vec::new()` เมื่อสำเร็จ
 pub fn compile_module(
     ir: &IrModule<Verified>,
     mode: BackendMode,
 ) -> Result<Vec<u8>, Box<Diagnostic>> {
-    Err(Box::new(Diagnostic {
-        code: "E0400",
-        kind: "backend_unimplemented",
-        severity: Severity::Error,
-        span: Some(ir.span().clone()),
-        message_en: format!(
-            "Cranelift {} backend codegen is not implemented yet (Phase 1 skeleton)",
-            mode.as_str()
-        ),
-        message_th: format!(
-            "ส่วนสร้างโค้ด Cranelift โหมด {} ยังไม่ได้พัฒนาในโครงเริ่มต้น Phase 1",
-            mode.as_str()
-        ),
-        suggested_edits: Vec::new(),
-    }))
+    match mode {
+        BackendMode::Object => compile_object(ir),
+        BackendMode::Jit => {
+            jit::compile_jit_verify(ir)?;
+            Ok(Vec::new())
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use vex_diag::Span;
-    use vex_ir::lower;
-    use vex_parser::Ast;
-    use vex_sema::check;
+    use vex_ir::lower as lower_ir;
+    use vex_lexer::tokenize;
+    use vex_parser::{Ast, parse};
+    use vex_sema::{CheckOptions, check, check_with_options};
+
+    fn compile_src(
+        file: &str,
+        src: &str,
+        opts: CheckOptions,
+    ) -> Result<IrModule<Verified>, Vec<Diagnostic>> {
+        let tokens = tokenize(file, src).map_err(|d| vec![*d])?;
+        let ast = parse(file, &tokens).map_err(|d| vec![*d])?;
+        let typed = check_with_options(ast, opts)?;
+        lower_ir(typed)
+    }
 
     #[test]
-    fn compile_module_fails_closed_until_implemented() {
+    fn missing_main_fails_closed_with_e0401() {
         let span = Span::point("billing.vex", 1, 1, 0);
         let typed = check(Ast::new_unchecked("billing", span.clone())).unwrap();
-        let ir = lower(typed).unwrap();
-        let err = compile_module(&ir, BackendMode::Jit).unwrap_err();
-        assert_eq!(err.code, "E0400");
+        let ir = lower_ir(typed).unwrap();
+        let err = run_jit(&ir).unwrap_err();
+        assert_eq!(err.code, "E0401");
         assert_eq!(err.span, Some(span));
-        assert!(err.message_en.contains("jit"));
+    }
+
+    #[test]
+    fn jit_runs_arithmetic_structs_loops_and_returns_exit_code() {
+        let src = r#"package main
+
+type Point struct {
+    x i32
+    y i32
+}
+
+func sum_point(p Point) i32 {
+    return p.x + p.y
+}
+
+func main() i32 {
+    var total i32 = 0
+    for var i i32 = 1; i <= 4; i = i + 1 {
+        p := Point { x: i, y: i * 2 }
+        total = total + sum_point(p)
+    }
+    return total
+}
+"#;
+        let ir = compile_src("math.vex", src, CheckOptions::dev()).unwrap();
+        let code = run_jit(&ir).unwrap();
+        // sum(i + 2*i for i in 1..=4) = 3 * 10 = 30
+        assert_eq!(code, 30);
+    }
+
+    #[test]
+    fn jit_handles_thai_identifiers_and_wrapping_ops() {
+        let src = r#"package main
+
+type ผู้ใช้ struct {
+    ชื่อ str
+    คะแนน u64
+}
+
+func เพิ่มคะแนน(u ผู้ใช้, delta u32) u64 {
+    return u.คะแนน +% u64(delta)
+}
+
+func main() i32 {
+    u := ผู้ใช้ { ชื่อ: "สมชาย", คะแนน: 18446744073709551615 }
+    res := เพิ่มคะแนน(u, 5)
+    if res == 4 && u.ชื่อ == "สมชาย" {
+        return 0
+    }
+    return 1
+}
+"#;
+        let ir = compile_src("thai.vex", src, CheckOptions::dev()).unwrap();
+        assert_eq!(run_jit(&ir).unwrap(), 0);
+    }
+
+    #[test]
+    fn jit_reports_source_mapped_overflow_and_div_by_zero_panics_without_crashing() {
+        let overflow_src = r#"package main
+
+func boom(x i64) i64 {
+    return x + 1
+}
+
+func main() i32 {
+    _ = boom(9223372036854775807)
+    return 0
+}
+"#;
+        let ir = compile_src("ovf.vex", overflow_src, CheckOptions::dev()).unwrap();
+        let err = run_jit(&ir).unwrap_err();
+        assert_eq!(err.code, "E0910");
+        assert!(err.message_en.contains("overflow"));
+        let span = err.span.unwrap();
+        assert_eq!(span.file, "ovf.vex");
+        assert_eq!(span.line, 4);
+        assert!(span.col >= 1);
+        assert!(span.byte_end > span.byte_start);
+
+        let div_src = r#"package main
+
+func div_it(a i64, b i64) i64 {
+    return a / b
+}
+
+func main() i32 {
+    _ = div_it(10, 0)
+    return 0
+}
+"#;
+        let ir_div = compile_src("div.vex", div_src, CheckOptions::dev()).unwrap();
+        let err_div = run_jit(&ir_div).unwrap_err();
+        assert_eq!(err_div.code, "E0910");
+        assert!(err_div.message_en.contains("division by zero"));
+        let span_div = err_div.span.unwrap();
+        assert_eq!(span_div.file, "div.vex");
+        assert_eq!(span_div.line, 4);
+    }
+
+    #[test]
+    fn compile_object_emits_elf_with_debug_line_section() {
+        let src = r#"package main
+
+func add(a i32, b i32) i32 {
+    return a + b
+}
+
+func main() i32 {
+    return add(2, 3)
+}
+"#;
+        let ir = compile_src("obj.vex", src, CheckOptions::dev()).unwrap();
+        let obj = compile_object(&ir).unwrap();
+        assert!(obj.len() > 16);
+        assert_eq!(&obj[..4], b"\x7fELF");
+        let needle = b".debug_line";
+        assert!(
+            obj.windows(needle.len()).any(|w| w == needle),
+            "expected .debug_line section in object file"
+        );
+    }
+
+    #[test]
+    fn build_executable_produces_runnable_native_binary() {
+        let src = r#"package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+func main() i32 {
+    unsafe {
+        puts("Hello native Vex!")
+    }
+    return 7
+}
+"#;
+        let ir = compile_src("hello.vex", src, CheckOptions::dev()).unwrap();
+        let out_path = std::env::temp_dir().join(format!(
+            "vex_backend_test_{}_{}",
+            std::process::id(),
+            "hello_bin"
+        ));
+        let _ = std::fs::remove_file(&out_path);
+        build_executable(&ir, &out_path, Lang::En).unwrap();
+
+        let status = Command::new(&out_path).output().unwrap();
+        let _ = std::fs::remove_file(&out_path);
+
+        assert_eq!(status.status.code(), Some(7));
+        assert_eq!(
+            String::from_utf8_lossy(&status.stdout),
+            "Hello native Vex!\n"
+        );
     }
 }

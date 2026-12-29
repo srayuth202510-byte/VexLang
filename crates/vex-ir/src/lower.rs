@@ -903,8 +903,8 @@ impl<'m> FnLowerer<'m> {
             ExprKind::Call { callee, args } => self.lower_call(callee, args, &expr.span),
             ExprKind::Dbg { expr: inner } => {
                 let (val, sema_ty, ir_ty) = self.lower_expr(inner, expected)?;
-                let label_text =
-                    format!("{}:{}:{}", inner.span.file, inner.span.line, inner.span.col);
+                // เก็บข้อความนิพจน์ต้นฉบับ (ตำแหน่งไฟล์/บรรทัด/คอลัมน์อยู่ใน inst.span แล้ว)
+                let label_text = format_expr_label(inner);
                 let label_id = self.module.intern_string(&label_text);
                 let ty_name_id = self.module.intern_string(&sema_ty.display_name());
                 let dbg_val = self.emit_val(
@@ -1304,5 +1304,75 @@ impl<'m> FnLowerer<'m> {
                 Some((res, sig.ret, ret_ir))
             }
         }
+    }
+}
+
+/// แปลงนิพจน์ `Expr` เป็นข้อความสั้นๆ สำหรับป้ายชื่อของ `dbg(...)`
+fn format_expr_label(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::IntLit(v) => v.to_string(),
+        ExprKind::UnitLit { value, unit } => {
+            let mult = unit.multiplier();
+            if mult > 0 && value % mult == 0 {
+                format!("{}{}", value / mult, unit.as_str())
+            } else {
+                format!("{value}B")
+            }
+        }
+        ExprKind::FloatLit(raw) => raw.clone(),
+        ExprKind::StrLit(s) => format!("{s:?}"),
+        ExprKind::BoolLit(b) => b.to_string(),
+        ExprKind::Ident(name) => name.clone(),
+        ExprKind::Unary { op, operand } => {
+            let prefix = match op {
+                UnaryOp::Neg => "-",
+                UnaryOp::Not => "!",
+                UnaryOp::Deref => "*",
+                UnaryOp::AddrOf => "&",
+            };
+            format!("{prefix}{}", format_expr_label(operand))
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let op_str = match op {
+                BinaryOp::Or => "||",
+                BinaryOp::And => "&&",
+                BinaryOp::Eq => "==",
+                BinaryOp::Ne => "!=",
+                BinaryOp::Lt => "<",
+                BinaryOp::Le => "<=",
+                BinaryOp::Gt => ">",
+                BinaryOp::Ge => ">=",
+                BinaryOp::Add => "+",
+                BinaryOp::Sub => "-",
+                BinaryOp::AddWrap => "+%",
+                BinaryOp::SubWrap => "-%",
+                BinaryOp::BitOr => "|",
+                BinaryOp::BitXor => "^",
+                BinaryOp::Mul => "*",
+                BinaryOp::Div => "/",
+                BinaryOp::Rem => "%",
+                BinaryOp::MulWrap => "*%",
+                BinaryOp::Shl => "<<",
+                BinaryOp::Shr => ">>",
+                BinaryOp::BitAnd => "&",
+            };
+            format!(
+                "{} {op_str} {}",
+                format_expr_label(lhs),
+                format_expr_label(rhs)
+            )
+        }
+        ExprKind::Call { callee, args } => {
+            let arg_text = args
+                .iter()
+                .map(format_expr_label)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{}({arg_text})", format_expr_label(callee))
+        }
+        ExprKind::Dbg { expr: inner } => format!("dbg({})", format_expr_label(inner)),
+        ExprKind::Field { base, name } => format!("{}.{name}", format_expr_label(base)),
+        ExprKind::StructLit { name, .. } => format!("{name} {{ ... }}"),
+        ExprKind::UnsafeBlock(_) => "unsafe { ... }".to_string(),
     }
 }

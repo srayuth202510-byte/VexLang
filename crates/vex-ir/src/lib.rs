@@ -205,11 +205,12 @@ pub func main() {
                 })
             })
         });
-        let has_dbg = ir.functions().iter().any(|f| {
-            f.blocks.iter().any(|b| {
-                b.insts
-                    .iter()
-                    .any(|i| matches!(i.kind, IrInstKind::DbgPrint { .. }))
+        let dbg_inst = ir.functions().iter().find_map(|f| {
+            f.blocks.iter().find_map(|b| {
+                b.insts.iter().find_map(|i| match i.kind {
+                    IrInstKind::DbgPrint { label_id, .. } => Some(label_id),
+                    _ => None,
+                })
             })
         });
         let has_extern_call = ir.functions().iter().any(|f| {
@@ -221,7 +222,8 @@ pub func main() {
         });
         assert!(has_wrap_add);
         assert!(has_checked_add);
-        assert!(has_dbg);
+        let label_id = dbg_inst.unwrap();
+        assert_eq!(ir.strings()[label_id.0 as usize], "u.คะแนน +% u64(delta)");
         assert!(has_extern_call);
     }
 

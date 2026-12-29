@@ -1,0 +1,6 @@
+package main
+
+pub func main() {
+    defer := 1
+    _ = defer
+}
