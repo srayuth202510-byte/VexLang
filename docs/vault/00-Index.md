@@ -1,0 +1,16 @@
+# VexLang — Knowledge Vault
+
+แหล่งรวมการตัดสินใจเชิงสถาปัตยกรรมและบทเรียนจากบั๊กของโปรเจกต์ **VexLang**
+
+| ไฟล์ | ใช้เมื่อ |
+|---|---|
+| [Decisions.md](Decisions.md) | ก่อนเสนอเปลี่ยนสถาปัตยกรรม, syntax, backend หรือขอบเขต (`D-001`–`D-010`) |
+| [Bug-Playbook.md](Bug-Playbook.md) | ก่อนแก้โค้ด และเมื่อเจอบั๊กที่เกิดซ้ำได้ (`INH-001`–`INH-003`) |
+| [project_plan.md](../../project_plan.md) | ภาพรวม Vision, Pillars, Taste of Vex และ Roadmap Phase 1–4 |
+| [AGENTS.md](../../AGENTS.md) | กฎการทำงานสำหรับ AI Agent ใน repo นี้ |
+
+## ค้นเร็ว
+
+```bash
+rg -n "^## (D|BUG|INH)-" docs/vault/
+```

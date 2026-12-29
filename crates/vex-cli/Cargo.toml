@@ -1,0 +1,22 @@
+[package]
+name = "vex-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vex"
+path = "src/main.rs"
+
+[dependencies]
+vex-backend-cranelift.workspace = true
+vex-diag.workspace = true
+vex-ir.workspace = true
+vex-lexer.workspace = true
+vex-parser.workspace = true
+vex-sema.workspace = true
+
+[lints]
+workspace = true

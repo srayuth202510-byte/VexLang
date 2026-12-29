@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+license = "MIT"
+
+[workspace.dependencies]
+vex-diag = { path = "crates/vex-diag" }
+vex-lexer = { path = "crates/vex-lexer" }
+vex-parser = { path = "crates/vex-parser" }
+vex-sema = { path = "crates/vex-sema" }
+vex-ir = { path = "crates/vex-ir" }
+vex-backend-cranelift = { path = "crates/vex-backend-cranelift" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+todo = "warn"

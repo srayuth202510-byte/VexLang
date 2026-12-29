@@ -1,0 +1,240 @@
+#![forbid(unsafe_code)]
+//! ระบบรายงานข้อผิดพลาดแบบมีโครงสร้างของ Vex (`--format=json`, `--lang=en|th`)
+//!
+//! ยึดหลัก Fail-Closed (`P1`): `DiagnosticsReport` ไม่ derive `Default`
+//! และจะตั้ง `ok = true` ได้ก็ต่อเมื่อไม่มี diagnostic ระดับ `Severity::Error` เท่านั้น
+
+use std::fmt::Write;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
+impl Span {
+    #[must_use]
+    pub fn point(file: impl Into<String>, line: u32, col: u32, byte_offset: usize) -> Self {
+        Self {
+            file: file.into(),
+            line,
+            col,
+            byte_start: byte_offset,
+            byte_end: byte_offset,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+impl Severity {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    En,
+    Th,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestedEdit {
+    pub span: Span,
+    pub replacement: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub code: &'static str,
+    pub kind: &'static str,
+    pub severity: Severity,
+    pub span: Span,
+    pub message_en: String,
+    pub message_th: String,
+    pub suggested_edits: Vec<SuggestedEdit>,
+}
+
+impl Diagnostic {
+    #[must_use]
+    pub fn message(&self, lang: Lang) -> &str {
+        match lang {
+            Lang::En => &self.message_en,
+            Lang::Th => &self.message_th,
+        }
+    }
+
+    #[must_use]
+    pub fn to_text(&self, lang: Lang) -> String {
+        format!(
+            "{}[{}]: {}\n  --> {}:{}:{}",
+            self.severity.as_str(),
+            self.code,
+            self.message(lang),
+            self.span.file,
+            self.span.line,
+            self.span.col
+        )
+    }
+
+    #[must_use]
+    pub fn to_json(&self, lang: Lang) -> String {
+        let mut out = String::new();
+        let _ = write!(
+            out,
+            "{{\"code\":\"{}\",\"kind\":\"{}\",\"severity\":\"{}\",\"file\":\"{}\",\"span\":{{\"line\":{},\"col\":{},\"byte_start\":{},\"byte_end\":{}}},\"message\":\"{}\",\"suggested_edits\":[",
+            escape_json_str(self.code),
+            escape_json_str(self.kind),
+            self.severity.as_str(),
+            escape_json_str(&self.span.file),
+            self.span.line,
+            self.span.col,
+            self.span.byte_start,
+            self.span.byte_end,
+            escape_json_str(self.message(lang)),
+        );
+        for (idx, edit) in self.suggested_edits.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"file\":\"{}\",\"span\":{{\"line\":{},\"col\":{},\"byte_start\":{},\"byte_end\":{}}},\"replacement\":\"{}\",\"description\":\"{}\"}}",
+                escape_json_str(&edit.span.file),
+                edit.span.line,
+                edit.span.col,
+                edit.span.byte_start,
+                edit.span.byte_end,
+                escape_json_str(&edit.replacement),
+                escape_json_str(&edit.description),
+            );
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+/// ผลรวมของ diagnostics (ตั้งใจไม่ derive `Default` เพื่อกัน default-allow ตาม P1)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticsReport {
+    pub ok: bool,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl DiagnosticsReport {
+    #[must_use]
+    pub fn from_diagnostics(diagnostics: Vec<Diagnostic>) -> Self {
+        let ok = !diagnostics.iter().any(|d| d.severity == Severity::Error);
+        Self { ok, diagnostics }
+    }
+
+    #[must_use]
+    pub fn to_json(&self, lang: Lang) -> String {
+        let mut out = String::new();
+        let _ = write!(out, "{{\"ok\":{},\"diagnostics\":[", self.ok);
+        for (idx, diag) in self.diagnostics.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&diag.to_json(lang));
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+/// escape สตริงให้เป็น JSON string literal ที่ถูกต้องตาม RFC 8259
+#[must_use]
+pub fn escape_json_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_error() -> Diagnostic {
+        Diagnostic {
+            code: "E0204",
+            kind: "exclusivity_violation",
+            severity: Severity::Error,
+            span: Span {
+                file: "main.vex".to_string(),
+                line: 9,
+                col: 19,
+                byte_start: 112,
+                byte_end: 119,
+            },
+            message_en: "cannot pass `x` as `inout` twice".to_string(),
+            message_th: "ไม่สามารถยืม `x` แบบ `inout` ซ้อนกันได้".to_string(),
+            suggested_edits: vec![SuggestedEdit {
+                span: Span::point("main.vex", 9, 19, 112),
+                replacement: "y".to_string(),
+                description: "ใช้ตัวแปรแยกกัน".to_string(),
+            }],
+        }
+    }
+
+    #[test]
+    fn message_respects_language() {
+        let diag = sample_error();
+        assert_eq!(diag.message(Lang::En), "cannot pass `x` as `inout` twice");
+        assert_eq!(diag.message(Lang::Th), "ไม่สามารถยืม `x` แบบ `inout` ซ้อนกันได้");
+    }
+
+    #[test]
+    fn report_is_fail_closed_on_error() {
+        let report = DiagnosticsReport::from_diagnostics(vec![sample_error()]);
+        assert!(!report.ok);
+        let json = report.to_json(Lang::Th);
+        assert!(json.starts_with("{\"ok\":false,\"diagnostics\":["));
+        assert!(json.contains("\"code\":\"E0204\""));
+        assert!(json.contains("ไม่สามารถยืม `x` แบบ `inout` ซ้อนกันได้"));
+        assert!(json.contains("\"suggested_edits\":[{"));
+    }
+
+    #[test]
+    fn report_warning_only_is_ok() {
+        let warn = Diagnostic {
+            severity: Severity::Warning,
+            ..sample_error()
+        };
+        let report = DiagnosticsReport::from_diagnostics(vec![warn]);
+        assert!(report.ok);
+    }
+
+    #[test]
+    fn escape_json_handles_special_and_control_chars() {
+        let escaped = escape_json_str("a\"b\\c\nd\te\u{0001}กี้");
+        assert_eq!(escaped, "a\\\"b\\\\c\\nd\\te\\u0001กี้");
+    }
+}

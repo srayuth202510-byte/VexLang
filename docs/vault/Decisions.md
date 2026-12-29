@@ -1,0 +1,48 @@
+# VexLang — Architecture Decisions (`D-001`–`D-010`)
+
+> ห้ามรื้อการตัดสินใจที่บันทึกไว้แล้ว หากเห็นว่าควรเปลี่ยน ให้เสนอเป็น decision ใหม่ต่อท้ายรายการ
+
+## D-001 — Host Language & Dual Backend (Option A)
+- **สถานะ:** Accepted
+- **ตัดสินใจ:** เขียนคอมไพเลอร์ด้วย **Rust (Cargo workspace)** ใช้ **Cranelift** เป็น fast dev backend (`cranelift-jit` สำหรับ `vex run`/`vex test`, `cranelift-object` + `lld`/`cc` สำหรับ `vex build`) และ **LLVM** สำหรับ `--release` (SIMD / auto-vectorization / cross-compilation) สลับระดับทั้ง build profile (ไม่ผสม per-function ABI ใน v1)
+
+## D-002 — Go-Style Minimal Syntax & Visibility
+- **สถานะ:** Accepted
+- **ตัดสินใจ:** ใช้ไวยากรณ์แนว Go (`package`, `func`, `type ... struct/enum/interface`, `[]T`, `:=` immutable vs `var` mutable, `u64(x)` explicit cast, ไม่มี `;`, ไม่มี `->`, ไม่มี `:` ในพารามิเตอร์) ใช้ **`pub`** คุม visibility แทนตัวพิมพ์ใหญ่ (เพราะภาษาไทยไม่มีตัวพิมพ์ใหญ่-เล็ก) และใช้ **`Result[T, E]` + `?`** แทน `(T, error)`
+
+## D-003 — Separated `*_test.vex` & Positive Evidence on Green
+- **สถานะ:** Accepted
+- **ตัดสินใจ:** แยกไฟล์เทสต์เป็น `*_test.vex` แบบ Go (รองรับทั้ง `package foo` white-box และ `package foo_test` black-box) เพื่อให้ `vex build` ข้ามไฟล์เทสต์ได้เร็วและเข้ากับเกต `TesWayAiHa` `L2a` (`vac-check --lang vex`) โดยตรง และให้ `vex test --format=json` บังคับ **Positive Evidence on Green** (ห้ามแปล `0 tests ran` เป็น `passed`)
+
+## D-004 — Memory Safety via Local Ownership + Second-Class Refs + Exclusivity
+- **สถานะ:** Accepted
+- **ตัดสินใจ:** ไม่ใช้ GC และไม่ใช้ lifetime annotations แบบ Rust แต่บังคับ Local Ownership + Second-Class References (ห้ามเก็บ ref ใน struct, ห้าม return ref, ห้าม closure จับ ref ออกนอก scope) + Law of Exclusivity ภายใน 1 ฟังก์ชัน ($O(n)$) พารามิเตอร์เริ่มต้นเป็น `let` และบังคับเขียน `inout` / `move` ทั้งหัวฟังก์ชันและจุดเรียก
+
+## D-005 — Explicit Memory, `zero_on_free`, `defer` & `unsafe` Boundary
+- **สถานะ:** Accepted
+- **ตัดสินใจ:** จอง heap ผ่าน lexical `@arena` (รวม **`@arena(..., zero_on_free)`** สำหรับล้างข้อมูลลับตอนจบ scope) และ `SlotMap[T]` + `Handle[T]` สำหรับกราฟ/การอ้างอิงข้ามเจ้าของ ใช้ `defer` คืน non-memory resources แทน hidden destructor และจำกัด raw pointer/`extern "C"` ให้อยู่ใน `unsafe { ... }` ที่ตรวจสอบได้ผ่าน `vex inspect --unsafe --json`
+
+## D-006 — Numeric Safety
+- **สถานะ:** Accepted
+- **ตัดสินใจ:** ใช้ fixed-width types (`i8..i64`, `u8..u64`, `f32`, `f64`, `usize`) ห้าม implicit numeric conversion (แปลงชัดเจนด้วย `u64(x)`) ใช้ checked overflow ใน dev build และมี explicit wrapping operators (เช่น `+%`, `*%`)
+
+## D-007 — AI-Agent-Friendly Diagnostics & Semantic Query CLI
+- **สถานะ:** Accepted
+- **ตัดสินใจ:** รองรับ `--format=json` พร้อม error code คงที่, exact spans, และ `suggested_edits` รวมถึงคำสั่ง query (`vex inspect --json`, `vex inspect --unsafe --json`, `vex graph --json`), zero-config `vex fmt`, และ standard manifest `vex.toml` + `vex.lock` (Phase 3)
+
+## D-008 — First-Class UTF-8 & Thai Language Support (Level 2)
+- **สถานะ:** Accepted
+- **ตัดสินใจ:** `str` เป็น valid UTF-8 แท้ พร้อมแยก API `bytes` / `codepoints` / Grapheme Clusters + NFC normalization (`std/text`) รองรับ Unicode / Thai Identifiers (`UAX #31` + NFC) และข้อความ diagnostic ภาษาไทย (`--lang=th`) โดยคง **English keywords** เป็น canonical syntax หลัก (ไม่ใช้ Thai keywords ใน syntax หลัก)
+
+## D-009 — Compiler Type-State, Fail-Closed & Zero-Dep Foundation
+- **สถานะ:** Accepted
+- **ตัดสินใจ:** บังคับ type-state ในคอมไพเลอร์ (`Ast<Unchecked>` → `Ast<Typed>` → `IrModule<Verified>`) ให้ compiler ของ Rust ป้องกันโค้ดที่ไม่ผ่านการตรวจหลุดเข้า backend (`P8`), ยึดหลัก fail-closed (`P1`, ไม่ derive `Default` ใน `DiagnosticsReport`), และวางโครง Phase 1 ด้วย 0 external crates พร้อม strict workspace lints และ `auto-audit.sh` (นำแนวทางจาก `TesWayAiHa`, MIT)
+
+## D-010 — First-Class & Fast Debugging
+- **สถานะ:** Accepted
+- **ตัดสินใจ:** วางระบบ debug 5 ส่วนกระจายตาม Phase 1–4 เพื่อลดรอบการไล่บั๊กทั้งสำหรับคนและ AI Agent โดยไม่ละเมิด Zero Hidden Allocation และ `INH-002`:
+  1. **Source-Mapped Panics & `dbg(expr)`** (Phase 1): panic แสดง `file:line:col`, โค้ด, ค่าจริง และ stack trace (`--lang=en|th`, `--format=json`); `dbg(expr)` ใช้ได้เฉพาะ dev และถูกบล็อกใน `--release`
+  2. **Zero-Alloc Error Return Trace** (Phase 2): บันทึกจุดเกิด `Err(...)` และทุกจุด `?` ใน fixed stack ring buffer
+  3. **Arena & SlotMap Telemetry** (Phase 2): `--trace-arena` รายงานยอดจอง/peak/`zero_on_free` และ dev `SlotMap` บอกตำแหน่งสร้าง/ลบเมื่อพบ stale handle
+  4. **IR-Level Structured Trace** (Phase 3): `vex test -f <name> --trace --format=json` instrument ที่ `vex-ir` ด้วย bounded ring buffer โดย **ห้าม log ข้อมูลภายใน `@arena(..., zero_on_free)`** (`INH-002`)
+  5. **Native Debugger Support** (Phase 1 & 4): DWARF line table ใน dev (`cranelift-object`), `gdb`/`lldb` pretty-printers (Phase 3), และ DWARF เต็มรูปแบบเมื่อระบุ `--release --debug` (LLVM, Phase 4)

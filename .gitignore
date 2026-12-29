@@ -1,0 +1,6 @@
+/target
+/out/
+*.o
+*.out
+.DS_Store
+*.swp

@@ -1,0 +1,3 @@
+# อนุญาตให้เทสต์ใช้ unwrap/expect ได้ (โค้ด runtime ห้าม — ดู Cargo.toml)
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# pre-commit: เกตเร็ว (ไม่ build) — ตรวจ auto-audit
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+if ! OUT="$(bash "$ROOT/scripts/auto-audit.sh")"; then
+    printf '%s\n' "$OUT" | grep -v '^OK'
+    exit 1
+fi

@@ -1,0 +1,17 @@
+[package]
+name = "vex-backend-cranelift"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+vex-diag.workspace = true
+vex-ir.workspace = true
+
+[dev-dependencies]
+vex-parser.workspace = true
+
+[lints]
+workspace = true
