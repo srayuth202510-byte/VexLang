@@ -62,7 +62,8 @@ pub struct Diagnostic {
     pub code: &'static str,
     pub kind: &'static str,
     pub severity: Severity,
-    pub span: Span,
+    /// `None` ใช้สำหรับข้อผิดพลาดระดับ CLI ที่ไม่มีไฟล์ซอร์สจริง (ไม่ปลอม `<cli>:1:1` ตาม P4)
+    pub span: Option<Span>,
     pub message_en: String,
     pub message_th: String,
     pub suggested_edits: Vec<SuggestedEdit>,
@@ -79,15 +80,25 @@ impl Diagnostic {
 
     #[must_use]
     pub fn to_text(&self, lang: Lang) -> String {
-        format!(
-            "{}[{}]: {}\n  --> {}:{}:{}",
-            self.severity.as_str(),
-            self.code,
-            self.message(lang),
-            self.span.file,
-            self.span.line,
-            self.span.col
-        )
+        match &self.span {
+            Some(span) => format!(
+                "{}[{}]: {}\n  --> {}:{}:{} (bytes {}..{})",
+                self.severity.as_str(),
+                self.code,
+                self.message(lang),
+                span.file,
+                span.line,
+                span.col,
+                span.byte_start,
+                span.byte_end
+            ),
+            None => format!(
+                "{}[{}]: {}",
+                self.severity.as_str(),
+                self.code,
+                self.message(lang)
+            ),
+        }
     }
 
     #[must_use]
@@ -95,15 +106,30 @@ impl Diagnostic {
         let mut out = String::new();
         let _ = write!(
             out,
-            "{{\"code\":\"{}\",\"kind\":\"{}\",\"severity\":\"{}\",\"file\":\"{}\",\"span\":{{\"line\":{},\"col\":{},\"byte_start\":{},\"byte_end\":{}}},\"message\":\"{}\",\"suggested_edits\":[",
+            "{{\"code\":\"{}\",\"kind\":\"{}\",\"severity\":\"{}\",",
             escape_json_str(self.code),
             escape_json_str(self.kind),
             self.severity.as_str(),
-            escape_json_str(&self.span.file),
-            self.span.line,
-            self.span.col,
-            self.span.byte_start,
-            self.span.byte_end,
+        );
+        match &self.span {
+            Some(span) => {
+                let _ = write!(
+                    out,
+                    "\"file\":\"{}\",\"span\":{{\"line\":{},\"col\":{},\"byte_start\":{},\"byte_end\":{}}},",
+                    escape_json_str(&span.file),
+                    span.line,
+                    span.col,
+                    span.byte_start,
+                    span.byte_end,
+                );
+            }
+            None => {
+                out.push_str("\"file\":null,\"span\":null,");
+            }
+        }
+        let _ = write!(
+            out,
+            "\"message\":\"{}\",\"suggested_edits\":[",
             escape_json_str(self.message(lang)),
         );
         for (idx, edit) in self.suggested_edits.iter().enumerate() {
@@ -187,13 +213,13 @@ mod tests {
             code: "E0204",
             kind: "exclusivity_violation",
             severity: Severity::Error,
-            span: Span {
+            span: Some(Span {
                 file: "main.vex".to_string(),
                 line: 9,
                 col: 19,
                 byte_start: 112,
                 byte_end: 119,
-            },
+            }),
             message_en: "cannot pass `x` as `inout` twice".to_string(),
             message_th: "ไม่สามารถยืม `x` แบบ `inout` ซ้อนกันได้".to_string(),
             suggested_edits: vec![SuggestedEdit {
@@ -209,6 +235,24 @@ mod tests {
         let diag = sample_error();
         assert_eq!(diag.message(Lang::En), "cannot pass `x` as `inout` twice");
         assert_eq!(diag.message(Lang::Th), "ไม่สามารถยืม `x` แบบ `inout` ซ้อนกันได้");
+    }
+
+    #[test]
+    fn text_output_includes_byte_span() {
+        let text = sample_error().to_text(Lang::En);
+        assert!(text.contains("main.vex:9:19 (bytes 112..119)"));
+    }
+
+    #[test]
+    fn none_span_renders_honestly_without_fake_location() {
+        let diag = Diagnostic {
+            span: None,
+            ..sample_error()
+        };
+        let text = diag.to_text(Lang::En);
+        assert!(!text.contains("-->"));
+        let json = diag.to_json(Lang::En);
+        assert!(json.contains("\"file\":null,\"span\":null"));
     }
 
     #[test]

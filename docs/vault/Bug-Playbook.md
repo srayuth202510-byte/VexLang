@@ -20,3 +20,14 @@
 - **แนวทางป้องกัน:**
   - ห้ามใช้ `unwrap_or(true)` หรือ `unwrap_or(...::Pass|Passed|Allow|Allowed|Clean)`
   - `DiagnosticsReport` ไม่ derive `Default` และต้องมี `ok = false` ทันทีที่มี `Severity::Error`
+
+## BUG-001 — `auto-audit.sh` False-Green เมื่อลบ `retries = 0` หรือ `git ls-files` พัง
+- **อาการ:**
+  1. `check_retries` ตรวจเฉพาะบรรทัด `retries != 0` ดังนั้นถ้าลบบรรทัด `retries = 0` ทิ้งทั้งหมด ผลกลับเป็น `OK [retries]`
+  2. `scan` และ `check_lints` ใช้ process substitution `< <(list_files)` ทำให้ bash กลืน exit status ของ `git ls-files` ส่งผลให้โฟลเดอร์ที่ไม่ใช่ git repo (แม้มี secret จริง) ได้ `OK` ทุกกฎสแกน
+  3. Regex `default-allow` จับเฉพาะ `unwrap_or(...)` ยังไม่จับ `unwrap_or_else(|| true)` หรือ `#[derive(Default)]` บน `DiagnosticsReport`/`Verdict`
+- **สาเหตุ:** ขาด Positive Evidence on Green และไม่แยกสถานะ "ตรวจไม่ได้" ออกจาก "สะอาด" (`D-054` / `INH-001`)
+- **การแก้ไข:**
+  - `collect_files()` เช็ก `git rev-parse --is-inside-work-tree`, exit code ของ `git ls-files` และความไม่ว่างของไฟล์รายการก่อนทุกกฎ; หากล้มเหลวทุกกฎสแกนต้องรายงาน `FAIL`
+  - `check_retries()` ใช้ `awk` บังคับว่าทั้ง `[profile.default]` และ `[profile.ci]` ต้องมี `retries = 0` ชัดเจน และห้ามมีค่าอื่น
+  - ขยาย `check_default_allow()` ให้จับ `unwrap_or_else` และ `#[derive(...Default...)]` บน `DiagnosticsReport`/`Verdict` พร้อมเพิ่ม `--self-test` ครบทั้ง 10 เคสเสีย (รวม non-git dir ที่มี secret)

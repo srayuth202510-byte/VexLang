@@ -9,6 +9,7 @@ dependencies = [
  "vex-diag",
  "vex-ir",
  "vex-parser",
+ "vex-sema",
 ]
 
 [[package]]
@@ -33,6 +34,7 @@ version = "0.1.0"
 dependencies = [
  "vex-diag",
  "vex-parser",
+ "vex-sema",
 ]
 
 [[package]]

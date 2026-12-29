@@ -3,7 +3,7 @@
 //!
 //! รับเฉพาะ `&IrModule<Verified>` เพื่อป้องกันโค้ดที่ไม่ผ่านการตรวจหลุดเข้า codegen (`P8`)
 
-use vex_diag::{Diagnostic, Severity, Span};
+use vex_diag::{Diagnostic, Severity};
 use vex_ir::{IrModule, Verified};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +31,7 @@ pub fn compile_module(
         code: "E0400",
         kind: "backend_unimplemented",
         severity: Severity::Error,
-        span: Span::point(format!("{}.vex", ir.package()), 1, 1, 0),
+        span: Some(ir.span().clone()),
         message_en: format!(
             "Cranelift {} backend codegen is not implemented yet (Phase 1 skeleton)",
             mode.as_str()
@@ -47,14 +47,19 @@ pub fn compile_module(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vex_diag::Span;
     use vex_ir::lower;
-    use vex_parser::{Ast, promote_to_typed};
+    use vex_parser::Ast;
+    use vex_sema::check;
 
     #[test]
     fn compile_module_fails_closed_until_implemented() {
-        let ir = lower(promote_to_typed(Ast::new_unchecked("billing"))).unwrap();
+        let span = Span::point("billing.vex", 1, 1, 0);
+        let typed = check(Ast::new_unchecked("billing", span.clone())).unwrap();
+        let ir = lower(typed).unwrap();
         let err = compile_module(&ir, BackendMode::Jit).unwrap_err();
         assert_eq!(err.code, "E0400");
+        assert_eq!(err.span, Some(span));
         assert!(err.message_en.contains("jit"));
     }
 }

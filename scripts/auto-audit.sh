@@ -4,7 +4,7 @@
 # โหมด:
 #   (ไม่มี)       ตรวจทั้ง repo พิมพ์ OK/FAIL ทุกกฎ, exit 1 ถ้ามี FAIL
 #   --hook        ใช้เป็น PostToolUse hook: เงียบเมื่อผ่าน, exit 2 + stderr เมื่อตก
-#   --self-test   ฉีดเคสเสียใน temp git repo เพื่อยืนยันว่าทุกกฎจับได้จริง (P5 / INH-001)
+#   --self-test   ฉีดเคสเสียใน temp git repo และ non-git dir เพื่อยืนยันว่าทุกกฎจับได้จริง (P5 / INH-001)
 #
 # บรรทัดที่ตั้งใจให้ยกเว้นได้ ใส่ comment `vex-audit: allow` พร้อมเหตุผล
 set -uo pipefail
@@ -14,32 +14,75 @@ DEFAULT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT="${VEX_AUDIT_ROOT:-$DEFAULT_ROOT}"
 REPORT=""
 FAILURES=0
+FILES_OK=0
+FILE_LIST_PATH=""
+SELF_TEST_TMP=""
+NON_GIT_TMP=""
 
 fail() { FAILURES=$((FAILURES + 1)); REPORT+="FAIL [$1] $2"$'\n'; }
 ok()   { REPORT+="OK   [$1]"$'\n'; }
 
-list_files() {
-    git -C "$ROOT" ls-files -z --cached --others --exclude-standard 2>/dev/null
+cleanup_temps() {
+    [[ -n "$FILE_LIST_PATH" ]] && rm -f "$FILE_LIST_PATH"
+    [[ -n "$SELF_TEST_TMP" ]] && rm -rf "$SELF_TEST_TMP"
+    [[ -n "$NON_GIT_TMP" ]] && rm -rf "$NON_GIT_TMP"
+    return 0
+}
+trap cleanup_temps EXIT
+
+collect_files() {
+    FILES_OK=0
+    if [[ -n "$FILE_LIST_PATH" ]]; then
+        rm -f "$FILE_LIST_PATH"
+    fi
+    FILE_LIST_PATH="$(mktemp)" || {
+        fail git-files "สร้างไฟล์ชั่วคราวสำหรับรายการไฟล์ไม่สำเร็จ"
+        return 1
+    }
+
+    if ! git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        fail git-files "$ROOT ไม่ใช่ git work tree — ปฏิเสธผลสแกนว่าง (D-054)"
+        return 1
+    fi
+
+    if ! git -C "$ROOT" ls-files -z --cached --others --exclude-standard >"$FILE_LIST_PATH" 2>/dev/null; then
+        fail git-files "git ls-files ล้มเหลว — ปฏิเสธผลสแกนว่าง (D-054)"
+        return 1
+    fi
+
+    if [[ ! -s "$FILE_LIST_PATH" ]]; then
+        fail git-files "git ls-files คืนรายการไฟล์ว่าง (D-054)"
+        return 1
+    fi
+
+    FILES_OK=1
+    ok git-files
+    return 0
 }
 
 scan() {
     local re="$1" path_re="$2" hide="${3:-}"
+    local f
     while IFS= read -r -d '' f; do
         [[ "$f" =~ $path_re ]] || continue
         [[ -f "$ROOT/$f" ]] || continue
         grep -nIE -- "$re" "$ROOT/$f" 2>/dev/null | grep -v 'vex-audit: allow' |
             if [[ -n "$hide" ]]; then cut -d: -f1 | sed "s|^|$f:|"; else sed "s|^|$f:|"; fi
-    done < <(list_files)
+    done <"$FILE_LIST_PATH"
 }
 
 check_lints() {
+    if (( FILES_OK == 0 )); then
+        fail lints "ตรวจไม่ได้เพราะ git ls-files ล้มเหลว (D-054)"
+        return
+    fi
     local bad="" f found=0
     while IFS= read -r -d '' f; do
         [[ "$f" =~ ^crates/[^/]+/Cargo\.toml$ ]] || continue
         found=1
         awk '/^\[lints\]/{s=1;next} /^\[/{s=0} s && /^[[:space:]]*workspace[[:space:]]*=[[:space:]]*true/{x=1} END{exit !x}' \
             "$ROOT/$f" || bad+="$f "
-    done < <(list_files)
+    done <"$FILE_LIST_PATH"
     if [[ "$found" -eq 0 ]]; then
         fail lints "ไม่พบ crates/*/Cargo.toml (D-054: ผลว่าง != ผ่าน)"
     elif [[ -n "$bad" ]]; then
@@ -50,25 +93,88 @@ check_lints() {
 }
 
 check_default_allow() {
-    local hits
-    hits="$(scan 'unwrap_or\(\s*(true|[A-Za-z_:]*::(Pass|Passed|Allow|Allowed|Clean))\s*\)' '\.rs$')"
-    if [[ -n "$hits" ]]; then fail default-allow "default-allow (P1):"$'\n'"$hits"; else ok default-allow; fi
+    if (( FILES_OK == 0 )); then
+        fail default-allow "ตรวจไม่ได้เพราะ git ls-files ล้มเหลว (D-054)"
+        return
+    fi
+    local re hits derive_hits="" f hit
+    re='unwrap_or\(\s*(true|[A-Za-z_:]*::(Pass|Passed|Allow|Allowed|Clean))\s*\)'
+    re+='|unwrap_or_else\(\s*\|[^|]*\|\s*(true|[A-Za-z_:]*::(Pass|Passed|Allow|Allowed|Clean))\s*\)'
+    hits="$(scan "$re" '\.rs$')"
+
+    while IFS= read -r -d '' f; do
+        [[ "$f" =~ \.rs$ ]] || continue
+        [[ -f "$ROOT/$f" ]] || continue
+        hit="$(awk '
+            /vex-audit: allow/ { next }
+            /#\[derive\([^]]*Default[^]]*\)\]/ { pending = 3; line = NR; next }
+            pending > 0 {
+                if ($0 ~ /(pub(\([^)]*\))?[[:space:]]+)?(struct|enum)[[:space:]]+(DiagnosticsReport|Verdict)([^A-Za-z0-9_]|$)/) {
+                    print FILENAME ":" line ": " $0
+                    pending = 0
+                    next
+                }
+                pending--
+            }
+        ' "$ROOT/$f")"
+        [[ -n "$hit" ]] && derive_hits+="$hit"$'\n'
+    done <"$FILE_LIST_PATH"
+
+    if [[ -n "$hits" || -n "$derive_hits" ]]; then
+        fail default-allow "default-allow (P1):"$'\n'"${hits}${derive_hits}"
+    else
+        ok default-allow
+    fi
 }
 
 check_bare_ignore() {
+    if (( FILES_OK == 0 )); then
+        fail bare-ignore "ตรวจไม่ได้เพราะ git ls-files ล้มเหลว (D-054)"
+        return
+    fi
     local hits
     hits="$(scan '#\[ignore\]' '\.rs$')"
     if [[ -n "$hits" ]]; then fail bare-ignore "#[ignore] ไม่มีเหตุผล ใช้ #[ignore = \"...\"]:"$'\n'"$hits"; else ok bare-ignore; fi
 }
 
 check_retries() {
-    local f="$ROOT/.config/nextest.toml" bad
+    local f="$ROOT/.config/nextest.toml" out
     if [[ ! -f "$f" ]]; then fail retries ".config/nextest.toml หายไป"; return; fi
-    bad="$(grep -nE '^[[:space:]]*retries[[:space:]]*=' "$f" | grep -vE '=[[:space:]]*0[[:space:]]*(#.*)?$')"
-    if [[ -n "$bad" ]]; then fail retries "nextest ต้อง retries = 0:"$'\n'"$bad"; else ok retries; fi
+    if ! out="$(awk '
+        /^\[profile\.default\][[:space:]]*(#.*)?$/ { sec="default"; seen_default=1; next }
+        /^\[profile\.ci\][[:space:]]*(#.*)?$/      { sec="ci"; seen_ci=1; next }
+        /^\[/                                      { sec=""; next }
+        /^[[:space:]]*retries[[:space:]]*=/ {
+            val=$0
+            sub(/^[[:space:]]*retries[[:space:]]*=[[:space:]]*/, "", val)
+            sub(/[[:space:]]*(#.*)?$/, "", val)
+            if (val != "0") {
+                print "line " NR ": retries = " val
+                bad=1
+            } else {
+                if (sec == "default") default_zero=1
+                if (sec == "ci") ci_zero=1
+            }
+        }
+        END {
+            if (!seen_default) { print "missing [profile.default]"; bad=1 }
+            else if (!default_zero) { print "[profile.default] missing explicit retries = 0"; bad=1 }
+            if (!seen_ci) { print "missing [profile.ci]"; bad=1 }
+            else if (!ci_zero) { print "[profile.ci] missing explicit retries = 0"; bad=1 }
+            exit bad ? 1 : 0
+        }
+    ' "$f")"; then
+        fail retries "nextest retries policy ผิด (INH-001):"$'\n'"$out"
+    else
+        ok retries
+    fi
 }
 
 check_secrets() {
+    if (( FILES_OK == 0 )); then
+        fail secrets "ตรวจไม่ได้เพราะ git ls-files ล้มเหลว (D-054)"
+        return
+    fi
     local re hits
     # ประกอบคำด้วย string concat เพื่อไม่ให้ self-match กับไฟล์สคริปต์นี้เอง
     re='-----BEGIN ([A-Z]+ )*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}'
@@ -80,23 +186,42 @@ check_secrets() {
 run_all_checks() {
     REPORT=""
     FAILURES=0
+    collect_files
     check_lints
     check_default_allow
     check_bare_ignore
     check_retries
     check_secrets
+    if [[ -n "$FILE_LIST_PATH" ]]; then
+        rm -f "$FILE_LIST_PATH"
+        FILE_LIST_PATH=""
+    fi
 }
 
-SELF_TEST_TMP=""
-cleanup_self_test() {
-    [[ -n "$SELF_TEST_TMP" ]] && rm -rf "$SELF_TEST_TMP"
+write_clean_nextest() {
+    local target="$1"
+    cat >"$target" <<'EOF'
+[profile.default]
+retries = 0
+
+[profile.ci]
+retries = 0
+EOF
+}
+
+assert_fail() {
+    local rule="$1" label="$2"
+    if [[ "$REPORT" != *"FAIL [$rule]"* ]]; then
+        echo "self-test FAIL: [$rule] did not fail for case: $label" >&2
+        printf '%s' "$REPORT" >&2
+        exit 1
+    fi
 }
 
 self_test() {
-    local tmp
-    tmp="$(mktemp -d)" || { echo "self-test: mktemp failed" >&2; exit 1; }
-    SELF_TEST_TMP="$tmp"
-    trap cleanup_self_test EXIT
+    SELF_TEST_TMP="$(mktemp -d)" || { echo "self-test: mktemp failed" >&2; exit 1; }
+    NON_GIT_TMP="$(mktemp -d)" || { echo "self-test: mktemp failed" >&2; exit 1; }
+    local tmp="$SELF_TEST_TMP"
 
     git -C "$tmp" init -q
     mkdir -p "$tmp/crates/demo/src" "$tmp/.config"
@@ -110,7 +235,7 @@ edition = "2024"
 workspace = true
 EOF
     printf 'fn ok() -> bool { false }\n' >"$tmp/crates/demo/src/lib.rs"
-    printf '[profile.default]\nretries = 0\n' >"$tmp/.config/nextest.toml"
+    write_clean_nextest "$tmp/.config/nextest.toml"
 
     # 1) repo สะอาดต้องผ่าน
     ROOT="$tmp" run_all_checks
@@ -128,7 +253,7 @@ version = "0.1.0"
 edition = "2024"
 EOF
     ROOT="$tmp" run_all_checks
-    [[ "$REPORT" == *"FAIL [lints]"* ]] || { echo "self-test FAIL: lints did not catch missing workspace lints" >&2; exit 1; }
+    assert_fail lints "missing [lints] workspace = true"
     cat >"$tmp/crates/demo/Cargo.toml" <<'EOF'
 [package]
 name = "demo"
@@ -139,32 +264,77 @@ edition = "2024"
 workspace = true
 EOF
 
-    # 3) default-allow
+    # 3) default-allow: unwrap_or(true)
     printf 'fn bad(v: Option<bool>) -> bool { v.unwrap_or(true) }\n' >"$tmp/crates/demo/src/lib.rs"
     ROOT="$tmp" run_all_checks
-    [[ "$REPORT" == *"FAIL [default-allow]"* ]] || { echo "self-test FAIL: default-allow did not catch unwrap_or(true)" >&2; exit 1; }
+    assert_fail default-allow "unwrap_or(true)"
 
-    # 4) bare-ignore
+    # 4) default-allow: unwrap_or_else(|| true)
+    printf 'fn bad(v: Option<bool>) -> bool { v.unwrap_or_else(|| true) }\n' >"$tmp/crates/demo/src/lib.rs"
+    ROOT="$tmp" run_all_checks
+    assert_fail default-allow "unwrap_or_else(|| true)"
+
+    # 5) default-allow: #[derive(Default)] on DiagnosticsReport
+    printf '#[derive(Default)]\nstruct DiagnosticsReport { ok: bool }\n' >"$tmp/crates/demo/src/lib.rs"
+    ROOT="$tmp" run_all_checks
+    assert_fail default-allow "derive(Default) on DiagnosticsReport"
+
+    # 6) bare-ignore
     printf '#[ignore]\n#[test]\nfn skipped() {}\n' >"$tmp/crates/demo/src/lib.rs"
     ROOT="$tmp" run_all_checks
-    [[ "$REPORT" == *"FAIL [bare-ignore]"* ]] || { echo "self-test FAIL: bare-ignore did not catch #[ignore]" >&2; exit 1; }
+    assert_fail bare-ignore "bare #[ignore]"
     printf 'fn ok() -> bool { false }\n' >"$tmp/crates/demo/src/lib.rs"
 
-    # 5) retries != 0
-    printf '[profile.default]\nretries = 2\n' >"$tmp/.config/nextest.toml"
-    ROOT="$tmp" run_all_checks
-    [[ "$REPORT" == *"FAIL [retries]"* ]] || { echo "self-test FAIL: retries did not catch retries = 2" >&2; exit 1; }
-    printf '[profile.default]\nretries = 0\n' >"$tmp/.config/nextest.toml"
+    # 7) retries != 0
+    cat >"$tmp/.config/nextest.toml" <<'EOF'
+[profile.default]
+retries = 2
 
-    # 6) secrets (ประกอบ string ตอน runtime เพื่อไม่ให้สแกนเจอในไฟล์นี้)
+[profile.ci]
+retries = 0
+EOF
+    ROOT="$tmp" run_all_checks
+    assert_fail retries "retries = 2"
+
+    # 8) deleted retries = 0 inside [profile.default]
+    cat >"$tmp/.config/nextest.toml" <<'EOF'
+[profile.default]
+fail-fast = true
+
+[profile.ci]
+retries = 0
+EOF
+    ROOT="$tmp" run_all_checks
+    assert_fail retries "deleted retries = 0 in default profile"
+
+    # 9) missing [profile.ci]
+    cat >"$tmp/.config/nextest.toml" <<'EOF'
+[profile.default]
+retries = 0
+EOF
+    ROOT="$tmp" run_all_checks
+    assert_fail retries "missing [profile.ci]"
+    write_clean_nextest "$tmp/.config/nextest.toml"
+
+    # 10) secrets in git repo (must fail without leaking token)
     local fake_tok="ghp_"
     fake_tok+="0123456789abcdefghijklmnopqrstuvwxyz"
     printf 'TOKEN=%s\n' "$fake_tok" >"$tmp/leak.txt"
     ROOT="$tmp" run_all_checks
-    [[ "$REPORT" == *"FAIL [secrets]"* ]] || { echo "self-test FAIL: secrets did not catch synthetic token" >&2; exit 1; }
+    assert_fail secrets "synthetic token in git repo"
     [[ "$REPORT" != *"$fake_tok"* ]] || { echo "self-test FAIL: secrets leaked token value (INH-002)" >&2; exit 1; }
+    rm -f "$tmp/leak.txt"
 
-    echo "[PASS] auto-audit self-test: clean pass + 5/5 injected violations caught without leaking secret"
+    # 11) non-git directory with synthetic secret (must fail git-files and secrets, never OK)
+    printf 'TOKEN=%s\n' "$fake_tok" >"$NON_GIT_TMP/leak.txt"
+    ROOT="$NON_GIT_TMP" run_all_checks
+    assert_fail git-files "non-git directory"
+    assert_fail secrets "non-git directory must fail secrets check"
+    assert_fail lints "non-git directory must fail lints check"
+    assert_fail default-allow "non-git directory must fail default-allow check"
+    assert_fail bare-ignore "non-git directory must fail bare-ignore check"
+
+    echo "[PASS] auto-audit self-test: clean pass + 10/10 injected violations caught without leaking secret"
 }
 
 case "${1:-}" in

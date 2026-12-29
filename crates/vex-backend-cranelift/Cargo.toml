@@ -12,6 +12,7 @@ vex-ir.workspace = true
 
 [dev-dependencies]
 vex-parser.workspace = true
+vex-sema.workspace = true
 
 [lints]
 workspace = true
