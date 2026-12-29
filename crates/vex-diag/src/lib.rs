@@ -153,11 +153,22 @@ impl Diagnostic {
     }
 }
 
-/// ผลรวมของ diagnostics (ตั้งใจไม่ derive `Default` เพื่อกัน default-allow ตาม P1)
+/// ผลรวมของ diagnostics (ตั้งใจไม่ derive `Default` และปิดฟิลด์เป็น private เพื่อกัน default-allow ตาม P1)
+///
+/// สร้างได้ทางเดียวผ่าน [`DiagnosticsReport::from_diagnostics`]:
+///
+/// ```compile_fail
+/// use vex_diag::DiagnosticsReport;
+///
+/// let _forged = DiagnosticsReport {
+///     ok: true,
+///     diagnostics: Vec::new(),
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticsReport {
-    pub ok: bool,
-    pub diagnostics: Vec<Diagnostic>,
+    ok: bool,
+    diagnostics: Vec<Diagnostic>,
 }
 
 impl DiagnosticsReport {
@@ -165,6 +176,16 @@ impl DiagnosticsReport {
     pub fn from_diagnostics(diagnostics: Vec<Diagnostic>) -> Self {
         let ok = !diagnostics.iter().any(|d| d.severity == Severity::Error);
         Self { ok, diagnostics }
+    }
+
+    #[must_use]
+    pub const fn is_ok(&self) -> bool {
+        self.ok
+    }
+
+    #[must_use]
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
     }
 
     #[must_use]
@@ -258,7 +279,8 @@ mod tests {
     #[test]
     fn report_is_fail_closed_on_error() {
         let report = DiagnosticsReport::from_diagnostics(vec![sample_error()]);
-        assert!(!report.ok);
+        assert!(!report.is_ok());
+        assert_eq!(report.diagnostics().len(), 1);
         let json = report.to_json(Lang::Th);
         assert!(json.starts_with("{\"ok\":false,\"diagnostics\":["));
         assert!(json.contains("\"code\":\"E0204\""));
@@ -273,7 +295,8 @@ mod tests {
             ..sample_error()
         };
         let report = DiagnosticsReport::from_diagnostics(vec![warn]);
-        assert!(report.ok);
+        assert!(report.is_ok());
+        assert_eq!(report.diagnostics().len(), 1);
     }
 
     #[test]

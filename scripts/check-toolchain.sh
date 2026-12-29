@@ -43,14 +43,43 @@ pinned="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' 
 if [ "${1:-}" = "--self-test" ]; then
     target="${pinned:-$msrv}"
     check "$target" "$msrv" "$pinned" || die "self-test: ไม่ยอมรับเวอร์ชันที่ตรง pin"
+
+    # คำนวณเวอร์ชันเก่ากว่า MSRV และเวอร์ชันไม่ตรง pin จากค่าจริงใน Cargo.toml / rust-toolchain.toml (D-054)
+    msrv_major="${msrv%%.*}"
+    msrv_rest="${msrv#*.}"
+    msrv_minor="${msrv_rest%%.*}"
+    if [ "$msrv_minor" -gt 0 ]; then
+        too_old="${msrv_major}.$((msrv_minor - 1)).0"
+    elif [ "$msrv_major" -gt 0 ]; then
+        too_old="$((msrv_major - 1)).99.0"
+    else
+        die "self-test: ไม่สามารถคำนวณเวอร์ชันที่เก่ากว่า MSRV '$msrv'"
+    fi
+
+    if [ -n "$pinned" ]; then
+        p_major="${pinned%%.*}"
+        p_rest="${pinned#*.}"
+        p_minor="${p_rest%%.*}"
+        p_patch="${p_rest#*.}"
+        if [ "$p_patch" = "$p_rest" ]; then
+            wrong_pin="${p_major}.${p_minor}.1"
+        else
+            wrong_pin="${p_major}.${p_minor}.$((p_patch + 1))"
+        fi
+    else
+        wrong_pin=""
+    fi
+
     bad=0
-    if ( check "1.63.0" "$msrv" "$pinned" ) 2>/dev/null; then echo "self-test ผิด: ยอมรับ cargo เก่า" >&2; bad=1; fi
-    if ( check "1.90.0" "1.85" "1.100.1" ) 2>/dev/null; then echo "self-test ผิด: ยอมรับ cargo ที่ไม่ตรง pin" >&2; bad=1; fi
+    if ( check "$too_old" "$msrv" "$pinned" ) 2>/dev/null; then echo "self-test ผิด: ยอมรับ cargo เก่า ($too_old < $msrv)" >&2; bad=1; fi
+    if [ -n "$wrong_pin" ]; then
+        if ( check "$wrong_pin" "$msrv" "$pinned" ) 2>/dev/null; then echo "self-test ผิด: ยอมรับ cargo ที่ไม่ตรง pin ($wrong_pin != $pinned)" >&2; bad=1; fi
+    fi
     if ( check "garbage" "$msrv" "$pinned" ) 2>/dev/null; then echo "self-test ผิด: ยอมรับเวอร์ชันเสีย" >&2; bad=1; fi
     if ( check "" "$msrv" "$pinned" ) 2>/dev/null; then echo "self-test ผิด: ยอมรับเมื่อไม่มี cargo" >&2; bad=1; fi
     if ( check "$target" "" "$pinned" ) 2>/dev/null; then echo "self-test ผิด: ยอมรับเมื่ออ่าน MSRV ไม่ได้" >&2; bad=1; fi
     [ "$bad" -eq 0 ] || exit 1
-    echo "[PASS] toolchain self-test: ปฏิเสธ cargo เก่า/ไม่ตรง pin/เวอร์ชันเสีย/ไม่มี cargo/MSRV หาย (MSRV=$msrv, pin=${pinned:-none})"
+    echo "[PASS] toolchain self-test: ปฏิเสธ cargo เก่า ($too_old)/ไม่ตรง pin (${wrong_pin:-n/a})/เวอร์ชันเสีย/ไม่มี cargo/MSRV หาย (MSRV=$msrv, pin=${pinned:-none})"
     exit 0
 fi
 

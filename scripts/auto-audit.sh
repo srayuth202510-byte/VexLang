@@ -107,14 +107,30 @@ check_default_allow() {
         [[ -f "$ROOT/$f" ]] || continue
         hit="$(awk '
             /vex-audit: allow/ { next }
-            /#\[derive\([^]]*Default[^]]*\)\]/ { pending = 3; line = NR; next }
-            pending > 0 {
-                if ($0 ~ /(pub(\([^)]*\))?[[:space:]]+)?(struct|enum)[[:space:]]+(DiagnosticsReport|Verdict)([^A-Za-z0-9_]|$)/) {
-                    print FILENAME ":" line ": " $0
-                    pending = 0
+            in_derive {
+                if ($0 ~ /(^|[^A-Za-z0-9_])Default([^A-Za-z0-9_]|$)/) {
+                    has_default_derive = 1
+                    derive_line = NR
+                }
+                if ($0 ~ /\)\]/) { in_derive = 0 }
+                next
+            }
+            /#\[derive\(/ {
+                if ($0 ~ /(^|[^A-Za-z0-9_])Default([^A-Za-z0-9_]|$)/) {
+                    has_default_derive = 1
+                    derive_line = NR
+                }
+                if ($0 !~ /\)\]/) { in_derive = 1 }
+                next
+            }
+            has_default_derive {
+                if ($0 ~ /^[[:space:]]*$/ || $0 ~ /^[[:space:]]*\/\// || $0 ~ /^[[:space:]]*#\[/) {
                     next
                 }
-                pending--
+                if ($0 ~ /(pub(\([^)]*\))?[[:space:]]+)?(struct|enum)[[:space:]]+(DiagnosticsReport|Verdict)([^A-Za-z0-9_]|$)/) {
+                    print FILENAME ":" derive_line ": " $0
+                }
+                has_default_derive = 0
             }
         ' "$ROOT/$f")"
         [[ -n "$hit" ]] && derive_hits+="$hit"$'\n'
@@ -133,8 +149,8 @@ check_bare_ignore() {
         return
     fi
     local hits
-    hits="$(scan '#\[ignore\]' '\.rs$')"
-    if [[ -n "$hits" ]]; then fail bare-ignore "#[ignore] ไม่มีเหตุผล ใช้ #[ignore = \"...\"]:"$'\n'"$hits"; else ok bare-ignore; fi
+    hits="$(scan '#\[ignore(\s*=\s*"\s*")?\]' '\.rs$')"
+    if [[ -n "$hits" ]]; then fail bare-ignore "#[ignore] ไม่มีเหตุผลหรือเหตุผลว่าง ใช้ #[ignore = \"...\"]:"$'\n'"$hits"; else ok bare-ignore; fi
 }
 
 check_retries() {
@@ -176,7 +192,7 @@ check_secrets() {
         return
     fi
     local re hits
-    # ประกอบคำด้วย string concat เพื่อไม่ให้ self-match กับไฟล์สคริปต์นี้เอง
+    # ใช้ regex pattern แทนค่า token จริง จึงไม่ self-match กับไฟล์สคริปต์นี้เอง
     re='-----BEGIN ([A-Z]+ )*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}'
     re+='|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-ant-[A-Za-z0-9_-]{20,}|glpat-[A-Za-z0-9_-]{20}'
     hits="$(scan "$re" '.' hide)"
@@ -279,13 +295,35 @@ EOF
     ROOT="$tmp" run_all_checks
     assert_fail default-allow "derive(Default) on DiagnosticsReport"
 
-    # 6) bare-ignore
+    # 6) default-allow: multi-line #[derive(..., Default)] followed by 5 lines of comments/attrs
+    cat >"$tmp/crates/demo/src/lib.rs" <<'EOF'
+#[derive(
+    Debug,
+    Default,
+)]
+/// line 1
+/// line 2
+/// line 3
+#[allow(dead_code)]
+// line 5
+pub struct DiagnosticsReport { ok: bool }
+EOF
+    ROOT="$tmp" run_all_checks
+    assert_fail default-allow "multi-line derive(Default) separated by 5 lines"
+
+    # 7) bare-ignore: #[ignore], #[ignore = ""], #[ignore = "   "]
     printf '#[ignore]\n#[test]\nfn skipped() {}\n' >"$tmp/crates/demo/src/lib.rs"
     ROOT="$tmp" run_all_checks
     assert_fail bare-ignore "bare #[ignore]"
+    printf '#[ignore = ""]\n#[test]\nfn skipped() {}\n' >"$tmp/crates/demo/src/lib.rs"
+    ROOT="$tmp" run_all_checks
+    assert_fail bare-ignore "empty #[ignore = \"\"]"
+    printf '#[ignore = "   "]\n#[test]\nfn skipped() {}\n' >"$tmp/crates/demo/src/lib.rs"
+    ROOT="$tmp" run_all_checks
+    assert_fail bare-ignore "whitespace #[ignore = \"   \"]"
     printf 'fn ok() -> bool { false }\n' >"$tmp/crates/demo/src/lib.rs"
 
-    # 7) retries != 0
+    # 8) retries != 0
     cat >"$tmp/.config/nextest.toml" <<'EOF'
 [profile.default]
 retries = 2
@@ -296,7 +334,7 @@ EOF
     ROOT="$tmp" run_all_checks
     assert_fail retries "retries = 2"
 
-    # 8) deleted retries = 0 inside [profile.default]
+    # 9) deleted retries = 0 inside [profile.default]
     cat >"$tmp/.config/nextest.toml" <<'EOF'
 [profile.default]
 fail-fast = true
@@ -307,7 +345,7 @@ EOF
     ROOT="$tmp" run_all_checks
     assert_fail retries "deleted retries = 0 in default profile"
 
-    # 9) missing [profile.ci]
+    # 10) missing [profile.ci]
     cat >"$tmp/.config/nextest.toml" <<'EOF'
 [profile.default]
 retries = 0
@@ -316,7 +354,7 @@ EOF
     assert_fail retries "missing [profile.ci]"
     write_clean_nextest "$tmp/.config/nextest.toml"
 
-    # 10) secrets in git repo (must fail without leaking token)
+    # 11) secrets in git repo (must fail without leaking token)
     local fake_tok="ghp_"
     fake_tok+="0123456789abcdefghijklmnopqrstuvwxyz"
     printf 'TOKEN=%s\n' "$fake_tok" >"$tmp/leak.txt"
@@ -325,7 +363,7 @@ EOF
     [[ "$REPORT" != *"$fake_tok"* ]] || { echo "self-test FAIL: secrets leaked token value (INH-002)" >&2; exit 1; }
     rm -f "$tmp/leak.txt"
 
-    # 11) non-git directory with synthetic secret (must fail git-files and secrets, never OK)
+    # 12) non-git directory with synthetic secret (must fail git-files and secrets, never OK)
     printf 'TOKEN=%s\n' "$fake_tok" >"$NON_GIT_TMP/leak.txt"
     ROOT="$NON_GIT_TMP" run_all_checks
     assert_fail git-files "non-git directory"
@@ -334,7 +372,7 @@ EOF
     assert_fail default-allow "non-git directory must fail default-allow check"
     assert_fail bare-ignore "non-git directory must fail bare-ignore check"
 
-    echo "[PASS] auto-audit self-test: clean pass + 10/10 injected violations caught without leaking secret"
+    echo "[PASS] auto-audit self-test: clean pass + 13/13 injected violations caught without leaking secret"
 }
 
 case "${1:-}" in
