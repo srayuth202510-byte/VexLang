@@ -7,9 +7,9 @@
 mod ast;
 
 pub use ast::{
-    BinaryOp, Block, DeferBody, ElseBranch, Expr, ExprKind, ExternBlock, ExternFn, FieldDecl,
-    FieldInit, ForStmt, FuncDecl, IfStmt, Param, Stmt, StructDecl, TopDecl, TypeExpr, TypeKind,
-    UnaryOp,
+    BinaryOp, Block, CallArg, DeferBody, ElseBranch, Expr, ExprKind, ExternBlock, ExternFn,
+    FieldDecl, FieldInit, ForStmt, FuncDecl, IfStmt, Param, ParamMode, Stmt, StructDecl, TopDecl,
+    TypeExpr, TypeKind, UnaryOp,
 };
 
 use std::marker::PhantomData;
@@ -342,7 +342,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// อ่านรายการพารามิเตอร์ `(p1 T1, p2 T2[, ...])` (เปิด `allow_variadic` เฉพาะใน `extern`)
+    /// อ่านรายการพารามิเตอร์ `([inout|move] p1 T1, ...)` (เปิด `allow_variadic` เฉพาะใน `extern`)
     fn parse_param_list(
         &mut self,
         allow_variadic: bool,
@@ -361,10 +361,35 @@ impl<'a> Parser<'a> {
                 }
                 break;
             }
+            let (mode, mode_span) = if self.check(&TokenKind::KwInout) {
+                let tok = self.bump();
+                (ParamMode::Inout, Some(tok.span.clone()))
+            } else if self.check(&TokenKind::KwMove) {
+                let tok = self.bump();
+                (ParamMode::Move, Some(tok.span.clone()))
+            } else {
+                (ParamMode::Let, None)
+            };
+            if allow_variadic && mode != ParamMode::Let {
+                let span = mode_span.unwrap_or_else(|| self.current().span.clone());
+                return Err(parse_error(
+                    "E0151",
+                    "invalid_extern_param_mode",
+                    span,
+                    "`extern` function parameters cannot use `inout` or `move`",
+                    "พารามิเตอร์ของฟังก์ชัน `extern` ห้ามระบุ `inout` หรือ `move`",
+                ));
+            }
             let (name, name_span) = self.expect_ident("parameter name")?;
             let ty = self.parse_type_expr()?;
-            let span = merge_span(&name_span, &ty.span);
-            params.push(Param { name, ty, span });
+            let start_span = mode_span.as_ref().unwrap_or(&name_span);
+            let span = merge_span(start_span, &ty.span);
+            params.push(Param {
+                mode,
+                name,
+                ty,
+                span,
+            });
 
             if self.check(&TokenKind::Comma) {
                 let _ = self.bump();
@@ -1175,7 +1200,25 @@ impl<'a> Parser<'a> {
                     let _ = self.bump();
                     let mut args = Vec::new();
                     while !self.check(&TokenKind::RParen) {
-                        args.push(self.parse_expr(true)?);
+                        let (mode, mode_span) = if self.check(&TokenKind::KwInout) {
+                            let tok = self.bump();
+                            (ParamMode::Inout, Some(tok.span.clone()))
+                        } else if self.check(&TokenKind::KwMove) {
+                            let tok = self.bump();
+                            (ParamMode::Move, Some(tok.span.clone()))
+                        } else {
+                            (ParamMode::Let, None)
+                        };
+                        let arg_expr = self.parse_expr(true)?;
+                        let arg_span = match &mode_span {
+                            Some(ms) => merge_span(ms, &arg_expr.span),
+                            None => arg_expr.span.clone(),
+                        };
+                        args.push(CallArg {
+                            mode,
+                            expr: arg_expr,
+                            span: arg_span,
+                        });
                         if self.check(&TokenKind::Comma) {
                             let _ = self.bump();
                         } else {
@@ -1576,6 +1619,71 @@ func work(xs []u8, m SlotMap[u64], h Handle[u64]) Result[u64, str] {
                 .unwrap_err()
                 .code,
             "E0212"
+        );
+    }
+
+    #[test]
+    fn parses_inout_and_move_params_and_call_args() {
+        let src = r#"package main
+type Point struct { x i64; y i64 }
+func swap(inout a i64, inout b i64) {}
+func take(move p Point) {}
+func main() {
+    var p = Point { x: 1, y: 2 }
+    swap(inout p.x, inout p.y)
+    take(move p)
+}
+"#;
+        let ast = parse_src(src).unwrap();
+        let TopDecl::Func(swap) = &ast.decls()[1] else {
+            panic!("expected swap func");
+        };
+        assert_eq!(swap.params[0].mode, ParamMode::Inout);
+        assert_eq!(swap.params[1].mode, ParamMode::Inout);
+
+        let TopDecl::Func(take) = &ast.decls()[2] else {
+            panic!("expected take func");
+        };
+        assert_eq!(take.params[0].mode, ParamMode::Move);
+
+        let TopDecl::Func(main_fn) = &ast.decls()[3] else {
+            panic!("expected main func");
+        };
+        let Stmt::Expr {
+            expr: swap_call, ..
+        } = &main_fn.body.stmts[1]
+        else {
+            panic!("expected swap call");
+        };
+        let ExprKind::Call { args, .. } = &swap_call.kind else {
+            panic!("expected call expr");
+        };
+        assert_eq!(args[0].mode, ParamMode::Inout);
+        assert_eq!(args[1].mode, ParamMode::Inout);
+
+        let Stmt::Expr {
+            expr: take_call, ..
+        } = &main_fn.body.stmts[2]
+        else {
+            panic!("expected take call");
+        };
+        let ExprKind::Call { args, .. } = &take_call.kind else {
+            panic!("expected call expr");
+        };
+        assert_eq!(args[0].mode, ParamMode::Move);
+
+        // ห้ามใช้ inout / move ใน extern "C"
+        assert_eq!(
+            parse_src("package main\nextern \"C\" { func f(inout x i32) }\n")
+                .unwrap_err()
+                .kind,
+            "invalid_extern_param_mode"
+        );
+        assert_eq!(
+            parse_src("package main\nextern \"C\" { func f(move x i32) }\n")
+                .unwrap_err()
+                .kind,
+            "invalid_extern_param_mode"
         );
     }
 }

@@ -29,11 +29,32 @@ pub struct FuncDecl {
     pub span: Span,
 }
 
-/// พารามิเตอร์ของฟังก์ชัน (`name Type`)
+/// โหมดการรับและส่งพารามิเตอร์ตามสัญญา Local Ownership (`docs/spec/02-safety.md` §4.2)
+///
+/// - `Let`: ยืมอ่านอย่างเดียว (ค่าเริ่มต้น)
+/// - `Inout`: ยืมแก้ไขได้แบบ exclusive (ต้องเขียน `inout` ทั้งหัวฟังก์ชันและจุดเรียก)
+/// - `Move`: โอนความเป็นเจ้าของเข้าฟังก์ชัน (ต้องเขียน `move` ทั้งหัวฟังก์ชันและจุดเรียก)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamMode {
+    Let,
+    Inout,
+    Move,
+}
+
+/// พารามิเตอร์ของฟังก์ชัน (`[inout | move] name Type`)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Param {
+    pub mode: ParamMode,
     pub name: String,
     pub ty: TypeExpr,
+    pub span: Span,
+}
+
+/// อาร์กิวเมนต์ที่จุดเรียกฟังก์ชัน (`[inout | move] expr`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallArg {
+    pub mode: ParamMode,
+    pub expr: Expr,
     pub span: Span,
 }
 
@@ -225,10 +246,10 @@ pub enum ExprKind {
         lhs: Box<Expr>,
         rhs: Box<Expr>,
     },
-    /// การเรียกฟังก์ชันหรือ explicit cast (`f(a, b)` หรือ `u64(x)`)
+    /// การเรียกฟังก์ชันหรือ explicit cast (`f(a, inout b, move c)` หรือ `u64(x)`)
     Call {
         callee: Box<Expr>,
-        args: Vec<Expr>,
+        args: Vec<CallArg>,
     },
     /// built-in `dbg(expr)` สำหรับ dev build (บล็อกใน `--release`)
     Dbg {

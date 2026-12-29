@@ -1,0 +1,14 @@
+package main
+
+type Point struct {
+    x i64
+}
+
+func consume(move p Point) {}
+
+func main() {
+    p := Point { x: 1 }
+    for var i i64 = 0; i < 3; i = i + 1 {
+        consume(move p)
+    }
+}

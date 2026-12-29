@@ -333,4 +333,25 @@ func main() Result[void, str] {
         });
         assert!(has_trace_push);
     }
+
+    #[test]
+    fn lowers_inout_param_as_ptr_and_verifies() {
+        let src = r#"package main
+type Point struct { x i64; y i64 }
+func swap(inout a i64, inout b i64) {
+    tmp := a
+    a = b
+    b = tmp
+}
+func main() {
+    var p = Point { x: 1, y: 2 }
+    swap(inout p.x, inout p.y)
+}
+"#;
+        let ir = lower_src(src, CheckOptions::dev()).unwrap();
+        let swap = ir.functions().iter().find(|f| f.name == "swap").unwrap();
+        assert_eq!(swap.params.len(), 2);
+        assert_eq!(swap.params[0].ty, IrType::Ptr);
+        assert_eq!(swap.params[1].ty, IrType::Ptr);
+    }
 }

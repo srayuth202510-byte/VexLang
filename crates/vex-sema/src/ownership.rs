@@ -1,0 +1,1113 @@
+//! Stage 2 ของ `vex-sema`: ตรวจ Local Ownership, Second-Class References และ
+//! กฎ Exclusivity แบบ O(n) ภายในฟังก์ชัน (`docs/spec/02-safety.md` §4, `D-004`, `D-013`)
+//!
+//! ฟังก์ชัน [`verify_ownership`] เป็นจุดเดียวที่สามารถเลื่อนสถานะจาก [`TypeCheckedAst`]
+//! เป็น [`TypedAst`] ได้ เพื่อให้แน่ใจว่าโค้ดที่ผ่านไป `vex-ir` ผ่านทั้ง type-check
+//! และ safety/exclusivity rules ครบถ้วน (`P8`)
+
+use std::collections::BTreeMap;
+use vex_diag::{Diagnostic, Severity, Span, SuggestedEdit};
+use vex_parser::{
+    Block, CallArg, DeferBody, ElseBranch, Expr, ExprKind, ForStmt, FuncDecl, IfStmt, ParamMode,
+    Stmt, TopDecl, UnaryOp,
+};
+
+use crate::types::{FuncSig, Type};
+use crate::{TypeCheckedAst, TypedAst};
+
+/// สถานะความเป็นเจ้าของของตัวแปรตาม Control-Flow Move Lattice
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MoveState {
+    Live,
+    Moved(Span),
+    MaybeMoved(Span),
+}
+
+impl MoveState {
+    /// รวมสถานะของตัวแปรเดียวกันจากสองแขนงการไหลของโปรแกรม
+    fn join(a: &Self, b: &Self) -> Self {
+        match (a, b) {
+            (Self::Live, Self::Live) => Self::Live,
+            (Self::Moved(s), Self::Moved(_)) => Self::Moved(s.clone()),
+            (Self::Moved(s), _)
+            | (_, Self::Moved(s))
+            | (Self::MaybeMoved(s), _)
+            | (_, Self::MaybeMoved(s)) => Self::MaybeMoved(s.clone()),
+        }
+    }
+
+    fn move_span(&self) -> Option<&Span> {
+        match self {
+            Self::Live => None,
+            Self::Moved(s) | Self::MaybeMoved(s) => Some(s),
+        }
+    }
+}
+
+/// แหล่งกำเนิดของการอ้างอิงแบบ Second-Class (ห้ามหลุดออกนอกขอบเขต)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalRefOrigin {
+    /// `&local` ที่ชี้ไปยัง stack slot ของฟังก์ชันปัจจุบัน
+    LocalStack,
+    /// `&param` ที่ชี้ไปยังพารามิเตอร์ `inout`
+    InoutParam,
+}
+
+/// ข้อมูล ownership ของตัวแปรหนึ่งตัวใน lexical scope
+#[derive(Debug, Clone)]
+struct OwnVar {
+    is_inout_param: bool,
+    state: MoveState,
+    local_ref_origin: Option<LocalRefOrigin>,
+    declared_loop_depth: usize,
+}
+
+/// เส้นทางการเข้าถึงตำแหน่งหน่วยความจำสำหรับตรวจ Law of Exclusivity (`p`, `p.x`, `p.a.b`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AccessPath {
+    root: String,
+    fields: Vec<String>,
+}
+
+impl AccessPath {
+    /// คืน `true` เมื่อ path หนึ่งเป็น prefix ของอีก path หนึ่ง (เช่น `p` ซ้อน `p.x`, แต่ `p.x` ไม่ซ้อน `p.y`)
+    fn overlaps(&self, other: &Self) -> bool {
+        if self.root != other.root {
+            return false;
+        }
+        let min_len = self.fields.len().min(other.fields.len());
+        self.fields[..min_len] == other.fields[..min_len]
+    }
+
+    fn display(&self) -> String {
+        if self.fields.is_empty() {
+            self.root.clone()
+        } else {
+            format!("{}.{}", self.root, self.fields.join("."))
+        }
+    }
+}
+
+/// ข้อมูลการเข้าถึงในหนึ่งอาร์กิวเมนต์ของจุดเรียกฟังก์ชัน
+#[derive(Debug, Clone)]
+struct ArgAccess {
+    arg_idx: usize,
+    mode: ParamMode,
+    path: AccessPath,
+    span: Span,
+}
+
+type ScopeSnapshot = Vec<BTreeMap<String, OwnVar>>;
+
+/// เฟรมติดตามสถานะ `continue` และ `break` ของลูป `for` ที่ครอบอยู่
+#[derive(Debug, Clone)]
+struct LoopFrame {
+    /// รายชื่อตัวแปรนอกลูปที่อยู่ในสถานะ `Live` ตอนเริ่มเข้าลูป
+    pre_live_outer: Vec<(String, Span)>,
+    continue_snapshots: Vec<ScopeSnapshot>,
+    break_snapshots: Vec<ScopeSnapshot>,
+}
+
+/// ตัวตรวจ ownership และ exclusivity ระดับทั้งโมดูล (Stage 2 ของ `vex-sema`)
+pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<Diagnostic>> {
+    let mut verifier = OwnershipVerifier {
+        functions: checked.program.functions().clone(),
+        scopes: Vec::new(),
+        defer_reads: Vec::new(),
+        loop_depth: 0,
+        loop_frames: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+
+    for decl in checked.ast.decls() {
+        if let TopDecl::Func(func) = decl {
+            verifier.check_func(func);
+        }
+    }
+
+    if verifier.diagnostics.is_empty() {
+        Ok(TypedAst {
+            ast: checked.ast,
+            program: checked.program,
+        })
+    } else {
+        Err(verifier.diagnostics)
+    }
+}
+
+struct OwnershipVerifier {
+    functions: BTreeMap<String, FuncSig>,
+    scopes: ScopeSnapshot,
+    /// รายการตัวแปรที่ถูกอ่านภายใน `defer` แยกตาม lexical scope
+    defer_reads: Vec<Vec<(String, Span)>>,
+    loop_depth: usize,
+    loop_frames: Vec<LoopFrame>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl OwnershipVerifier {
+    fn emit_with_edit(
+        &mut self,
+        code: &'static str,
+        kind: &'static str,
+        span: Span,
+        message_en: impl Into<String>,
+        message_th: impl Into<String>,
+        edit: SuggestedEdit,
+    ) {
+        self.diagnostics.push(Diagnostic {
+            code,
+            kind,
+            severity: Severity::Error,
+            span: Some(span),
+            message_en: message_en.into(),
+            message_th: message_th.into(),
+            suggested_edits: vec![edit],
+        });
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(BTreeMap::new());
+        self.defer_reads.push(Vec::new());
+    }
+
+    fn pop_scope(&mut self) {
+        let _ = self.scopes.pop();
+        let _ = self.defer_reads.pop();
+    }
+
+    fn bind_var(&mut self, name: String, is_inout_param: bool, origin: Option<LocalRefOrigin>) {
+        if name == "_" {
+            return;
+        }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(
+                name,
+                OwnVar {
+                    is_inout_param,
+                    state: MoveState::Live,
+                    local_ref_origin: origin,
+                    declared_loop_depth: self.loop_depth,
+                },
+            );
+        }
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<&OwnVar> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(v) = scope.get(name) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn lookup_var_mut(&mut self, name: &str) -> Option<&mut OwnVar> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(v) = scope.get_mut(name) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn check_func(&mut self, func: &FuncDecl) {
+        self.scopes.clear();
+        self.defer_reads.clear();
+        self.loop_depth = 0;
+        self.loop_frames.clear();
+        self.push_scope();
+
+        for p in &func.params {
+            let is_inout = p.mode == ParamMode::Inout;
+            self.bind_var(p.name.clone(), is_inout, None);
+        }
+
+        let _ = self.check_block(&func.body, false);
+        self.check_defer_reads_down_to(0);
+        self.pop_scope();
+    }
+
+    /// คืน `true` หาก block นี้จบด้วยการควบคุมการไหลเสมอ (`return` / `break` / `continue`)
+    fn check_block(&mut self, block: &Block, create_scope: bool) -> bool {
+        if create_scope {
+            self.push_scope();
+        }
+        let mut terminated = false;
+        for stmt in &block.stmts {
+            if terminated {
+                break;
+            }
+            if self.check_stmt(stmt) {
+                terminated = true;
+            }
+        }
+        if create_scope {
+            if !terminated {
+                let top_idx = self.defer_reads.len().saturating_sub(1);
+                self.check_defer_reads_down_to(top_idx);
+            }
+            self.pop_scope();
+        }
+        terminated
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt) -> bool {
+        match stmt {
+            Stmt::ShortVarDecl { name, value, .. } => {
+                self.check_expr(value);
+                let origin = self.expr_local_ref_origin(value);
+                self.bind_var(name.clone(), false, origin);
+                false
+            }
+            Stmt::VarDecl { name, value, .. } => {
+                let origin = if let Some(val) = value {
+                    self.check_expr(val);
+                    self.expr_local_ref_origin(val)
+                } else {
+                    None
+                };
+                self.bind_var(name.clone(), false, origin);
+                false
+            }
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => {
+                if matches!(&target.kind, ExprKind::Ident(n) if n == "_") {
+                    self.check_expr(value);
+                    return false;
+                }
+                if let ExprKind::Ident(name) = &target.kind {
+                    // ตรวจ RHS ก่อนเสมอเพื่อให้ `x = use(x)` หลัง `move` ยังถูกจับ E0208
+                    self.check_expr(value);
+                    let origin = self.expr_local_ref_origin(value);
+                    if let Some(var) = self.lookup_var_mut(name) {
+                        var.state = MoveState::Live;
+                        var.local_ref_origin = origin;
+                    }
+                    return false;
+                }
+                // การกำหนดค่าให้ฟิลด์หรือผ่าน pointer ต้องมี place ต้นทางที่ยัง Live
+                self.check_place_read(target);
+                self.check_expr(value);
+                if matches!(target.kind, ExprKind::Field { .. })
+                    && self.expr_local_ref_origin(value) == Some(LocalRefOrigin::InoutParam)
+                {
+                    self.emit_with_edit(
+                        "E0209",
+                        "ref_escape",
+                        span.clone(),
+                        "cannot store a reference derived from an `inout` parameter inside a struct field",
+                        "ห้ามเก็บการอ้างอิงที่มาจากพารามิเตอร์ `inout` ลงในฟิลด์ของ struct",
+                        SuggestedEdit {
+                            span: value.span.clone(),
+                            replacement: "/* copy value instead of storing &inout */".to_string(),
+                            description: "คัดลอกค่าแทนการเก็บ pointer ของพารามิเตอร์ `inout` ลง struct"
+                                .to_string(),
+                        },
+                    );
+                }
+                false
+            }
+            Stmt::If(if_stmt) => self.check_if(if_stmt),
+            Stmt::For(for_stmt) => {
+                self.check_for(for_stmt);
+                false
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(expr) = value {
+                    self.check_expr(expr);
+                    if let Some(origin) = self.expr_local_ref_origin(expr) {
+                        let (en, th, desc) = match origin {
+                            LocalRefOrigin::LocalStack => (
+                                "cannot return a reference to a local variable (second-class reference escapes scope)",
+                                "ห้าม `return` การอ้างอิงไปยังตัวแปรท้องถิ่น (Second-Class Reference หลุดออกนอกขอบเขต)",
+                                "คืนค่าด้วย copy/move แทนการคืน `&local`",
+                            ),
+                            LocalRefOrigin::InoutParam => (
+                                "cannot return a reference derived from an `inout` parameter",
+                                "ห้าม `return` การอ้างอิงที่มาจากพารามิเตอร์ `inout`",
+                                "คืนค่าด้วย copy/move แทนการคืน `&inout`",
+                            ),
+                        };
+                        self.emit_with_edit(
+                            "E0209",
+                            "ref_escape",
+                            expr.span.clone(),
+                            en,
+                            th,
+                            SuggestedEdit {
+                                span: expr.span.clone(),
+                                replacement: Self::strip_addr_of_snippet(expr),
+                                description: desc.to_string(),
+                            },
+                        );
+                    }
+                }
+                self.check_defer_reads_down_to(0);
+                true
+            }
+            Stmt::Break { .. } => {
+                if let Some(frame) = self.loop_frames.last_mut() {
+                    let snap = self.scopes.clone();
+                    frame.break_snapshots.push(snap);
+                }
+                true
+            }
+            Stmt::Continue { .. } => {
+                if let Some(frame) = self.loop_frames.last_mut() {
+                    let snap = self.scopes.clone();
+                    frame.continue_snapshots.push(snap);
+                }
+                true
+            }
+            Stmt::Unsafe { body, .. } => self.check_block(body, true),
+            Stmt::Defer { body, .. } => {
+                let mut reads = Vec::new();
+                match body {
+                    DeferBody::Block(block) => Self::collect_block_reads(block, &mut reads),
+                    DeferBody::Expr(expr) => Self::collect_expr_reads(expr, &mut reads),
+                }
+                // ตรวจว่าตัวแปรที่ defer อ้างถึงยัง Live ณ จุดลงทะเบียน
+                for (name, span) in &reads {
+                    self.check_var_live(name, span);
+                }
+                if let Some(top) = self.defer_reads.last_mut() {
+                    top.extend(reads);
+                }
+                false
+            }
+            Stmt::Expr { expr, .. } => {
+                self.check_expr(expr);
+                false
+            }
+        }
+    }
+
+    fn check_if(&mut self, if_stmt: &IfStmt) -> bool {
+        self.check_expr(&if_stmt.cond);
+        let before = self.scopes.clone();
+
+        let then_term = self.check_block(&if_stmt.then_block, true);
+        let then_after = self.scopes.clone();
+
+        self.scopes = before;
+        let else_term = match &if_stmt.else_branch {
+            Some(ElseBranch::If(nested)) => self.check_if(nested),
+            Some(ElseBranch::Block(block)) => self.check_block(block, true),
+            None => false,
+        };
+        let else_after = self.scopes.clone();
+
+        match (then_term, else_term) {
+            (true, true) => {
+                self.scopes = then_after;
+                true
+            }
+            (true, false) => {
+                // แขนง then จบการไหลแล้ว (เช่น return) จึงคงสถานะของแขนง else ต่อได้
+                self.scopes = else_after;
+                false
+            }
+            (false, true) => {
+                self.scopes = then_after;
+                false
+            }
+            (false, false) => {
+                self.scopes = Self::join_snapshots(&[then_after, else_after]);
+                false
+            }
+        }
+    }
+
+    fn check_for(&mut self, for_stmt: &ForStmt) {
+        match for_stmt {
+            ForStmt::Infinite { body, span } => {
+                self.check_for_parts(None, None, None, body, span, false);
+            }
+            ForStmt::While { cond, body, span } => {
+                self.check_for_parts(None, Some(cond), None, body, span, true);
+            }
+            ForStmt::Classic {
+                init,
+                cond,
+                post,
+                body,
+                span,
+            } => {
+                self.push_scope();
+                if let Some(init_stmt) = init {
+                    let _ = self.check_stmt(init_stmt);
+                }
+                self.check_for_parts(
+                    None,
+                    cond.as_ref(),
+                    post.as_deref(),
+                    body,
+                    span,
+                    cond.is_some(),
+                );
+                self.pop_scope();
+            }
+        }
+    }
+
+    fn check_for_parts(
+        &mut self,
+        _unused_init: Option<&Stmt>,
+        cond: Option<&Expr>,
+        post: Option<&Stmt>,
+        body: &Block,
+        loop_span: &Span,
+        cond_can_skip_body: bool,
+    ) {
+        if let Some(c) = cond {
+            self.check_expr(c);
+        }
+        let pre_entry = self.scopes.clone();
+        let pre_live_outer = self.collect_live_outer_vars(loop_span);
+
+        self.loop_depth += 1;
+        self.loop_frames.push(LoopFrame {
+            pre_live_outer,
+            continue_snapshots: Vec::new(),
+            break_snapshots: Vec::new(),
+        });
+
+        let body_term = self.check_block(body, true);
+        let body_after = self.scopes.clone();
+
+        let Some(mut frame) = self.loop_frames.pop() else {
+            self.loop_depth -= 1;
+            return;
+        };
+        if !body_term {
+            frame.continue_snapshots.push(body_after);
+        }
+
+        // ตรวจ back-edge (ทั้งจาก fallthrough และจาก `continue` หลังผ่าน `post`)
+        let mut back_edge_snap: Option<ScopeSnapshot> = None;
+        if !frame.continue_snapshots.is_empty() {
+            let joined_cont = Self::join_snapshots(&frame.continue_snapshots);
+            self.scopes = joined_cont;
+            if let Some(post_stmt) = post {
+                let _ = self.check_stmt(post_stmt);
+            }
+            if let Some(c) = cond {
+                self.check_expr(c);
+            }
+            self.check_loop_back_edge(&frame.pre_live_outer);
+            back_edge_snap = Some(self.scopes.clone());
+        }
+        self.loop_depth -= 1;
+
+        let mut exit_snaps = frame.break_snapshots;
+        if cond_can_skip_body {
+            exit_snaps.push(pre_entry);
+            if let Some(be) = back_edge_snap {
+                exit_snaps.push(be);
+            }
+        }
+        if !exit_snaps.is_empty() {
+            self.scopes = Self::join_snapshots(&exit_snaps);
+        }
+    }
+
+    fn collect_live_outer_vars(&self, span: &Span) -> Vec<(String, Span)> {
+        let mut out = Vec::new();
+        for scope in &self.scopes {
+            for (name, var) in scope {
+                if var.declared_loop_depth <= self.loop_depth && var.state == MoveState::Live {
+                    out.push((name.clone(), span.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    fn check_loop_back_edge(&mut self, pre_live_outer: &[(String, Span)]) {
+        for (name, loop_span) in pre_live_outer {
+            let moved_span = self
+                .lookup_var(name)
+                .and_then(|v| v.state.move_span().cloned());
+            if let Some(m_span) = moved_span {
+                self.emit_with_edit(
+                    "E0208",
+                    "use_after_move",
+                    m_span.clone(),
+                    format!("variable `{name}` moved inside `for` loop without being re-initialized on every iteration"),
+                    format!("ตัวแปร `{name}` ถูก `move` ภายในลูป `for` โดยไม่ได้กำหนดค่าใหม่ให้ครบทุกรอบ"),
+                    SuggestedEdit {
+                        span: m_span,
+                        replacement: name.clone(),
+                        description: format!(
+                            "นำ `move` ออกจาก `{name}` ในลูป หรือกำหนดค่า `{name} = ...` ใหม่ก่อนจบแต่ละรอบ (ลูปเริ่มที่บรรทัด {})",
+                            loop_span.line
+                        ),
+                    },
+                );
+            }
+        }
+    }
+
+    fn join_snapshots(snaps: &[ScopeSnapshot]) -> ScopeSnapshot {
+        let Some(first) = snaps.first() else {
+            return Vec::new();
+        };
+        let mut out = first.clone();
+        for snap in snaps.iter().skip(1) {
+            for (out_scope, in_scope) in out.iter_mut().zip(snap.iter()) {
+                for (name, out_var) in out_scope.iter_mut() {
+                    if let Some(in_var) = in_scope.get(name) {
+                        out_var.state = MoveState::join(&out_var.state, &in_var.state);
+                        if out_var.local_ref_origin.is_none() {
+                            out_var.local_ref_origin = in_var.local_ref_origin;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn check_defer_reads_down_to(&mut self, start_idx: usize) {
+        let snapshot: Vec<(String, Span)> = self
+            .defer_reads
+            .iter()
+            .skip(start_idx)
+            .flat_map(|v| v.iter().cloned())
+            .collect();
+        for (name, use_span) in snapshot {
+            self.check_var_live(&name, &use_span);
+        }
+    }
+
+    fn check_var_live(&mut self, name: &str, use_span: &Span) {
+        let Some(var) = self.lookup_var(name) else {
+            return;
+        };
+        if let Some(move_span) = var.state.move_span().cloned() {
+            let state_label = match var.state {
+                MoveState::Moved(_) => "moved",
+                MoveState::MaybeMoved(_) => "maybe moved",
+                MoveState::Live => return,
+            };
+            self.emit_with_edit(
+                "E0208",
+                "use_after_move",
+                use_span.clone(),
+                format!(
+                    "use of {state_label} variable `{name}` (moved at {}:{}:{})",
+                    move_span.file, move_span.line, move_span.col
+                ),
+                format!(
+                    "ใช้งานตัวแปร `{name}` หลังจากถูก `move` แล้ว (สถานะ: {state_label} ที่ {}:{}:{})",
+                    move_span.file, move_span.line, move_span.col
+                ),
+                SuggestedEdit {
+                    span: move_span,
+                    replacement: name.to_string(),
+                    description: format!(
+                        "นำ `move` ออกจากจุดส่ง `{name}` หรือย้ายการใช้งานมาไว้ก่อนจุด `move`"
+                    ),
+                },
+            );
+        }
+    }
+
+    fn check_place_read(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Ident(name) => self.check_var_live(name, &expr.span),
+            ExprKind::Field { base, .. } => self.check_place_read(base),
+            ExprKind::Unary { operand, .. } => self.check_expr(operand),
+            _ => self.check_expr(expr),
+        }
+    }
+
+    fn check_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::IntLit(_)
+            | ExprKind::UnitLit { .. }
+            | ExprKind::FloatLit(_)
+            | ExprKind::StrLit(_)
+            | ExprKind::BoolLit(_) => {}
+            ExprKind::Ident(name) => self.check_var_live(name, &expr.span),
+            ExprKind::Unary { operand, .. } => self.check_expr(operand),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.check_expr(lhs);
+                self.check_expr(rhs);
+            }
+            ExprKind::Call { callee, args } => self.check_call(callee, args),
+            ExprKind::Dbg { expr: inner } => self.check_expr(inner),
+            ExprKind::Field { base, .. } => self.check_expr(base),
+            ExprKind::Try { expr: inner } => {
+                self.check_expr(inner);
+                // จุด `?` อาจ early-return จึงต้องตรวจตัวแปรใน `defer` ณ จุดนี้ด้วย
+                self.check_defer_reads_down_to(0);
+            }
+            ExprKind::Index { base, index } => {
+                self.check_expr(base);
+                self.check_expr(index);
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for f in fields {
+                    self.check_expr(&f.value);
+                    if self.expr_local_ref_origin(&f.value) == Some(LocalRefOrigin::InoutParam) {
+                        self.emit_with_edit(
+                            "E0209",
+                            "ref_escape",
+                            f.value.span.clone(),
+                            format!(
+                                "cannot store a reference derived from an `inout` parameter in struct field `{}`",
+                                f.name
+                            ),
+                            format!(
+                                "ห้ามเก็บการอ้างอิงที่มาจากพารามิเตอร์ `inout` ลงในฟิลด์ `{}` ของ struct",
+                                f.name
+                            ),
+                            SuggestedEdit {
+                                span: f.value.span.clone(),
+                                replacement: "/* copy value instead of storing &inout */"
+                                    .to_string(),
+                                description:
+                                    "คัดลอกค่าแทนการเก็บ pointer ของพารามิเตอร์ `inout` ลง struct"
+                                        .to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+            ExprKind::UnsafeBlock(block) => {
+                let _ = self.check_block(block, true);
+            }
+        }
+    }
+
+    fn check_call(&mut self, callee: &Expr, args: &[CallArg]) {
+        let ExprKind::Ident(name) = &callee.kind else {
+            self.check_expr(callee);
+            for arg in args {
+                self.check_expr(&arg.expr);
+            }
+            return;
+        };
+
+        // built-in `Ok`/`Err`, primitive cast และ `extern "C"` รับเฉพาะ `let`
+        let sig_opt = self.functions.get(name).cloned();
+        let is_let_only = matches!(name.as_str(), "Ok" | "Err")
+            || Type::from_primitive_name(name).is_some()
+            || sig_opt.as_ref().is_some_and(|s| s.is_extern);
+
+        if is_let_only {
+            for arg in args {
+                if arg.mode != ParamMode::Let {
+                    let mode_word = Self::mode_name(arg.mode);
+                    self.emit_with_edit(
+                        "E0204",
+                        "param_mode_mismatch",
+                        arg.span.clone(),
+                        format!(
+                            "`{name}` does not accept `{mode_word}` arguments (expected `let`)"
+                        ),
+                        format!("`{name}` ไม่รับอาร์กิวเมนต์แบบ `{mode_word}` (คาดว่า `let`)"),
+                        SuggestedEdit {
+                            span: arg.span.clone(),
+                            replacement: Self::expr_snippet(&arg.expr),
+                            description: format!("นำคำว่า `{mode_word}` ออกจากจุดเรียก `{name}(...)`"),
+                        },
+                    );
+                }
+                self.check_expr(&arg.expr);
+            }
+            return;
+        }
+
+        let Some(sig) = sig_opt else {
+            for arg in args {
+                self.check_expr(&arg.expr);
+            }
+            return;
+        };
+
+        // 1) ตรวจความตรงกันของโหมดระหว่างหัวฟังก์ชันกับจุดเรียก
+        for (idx, arg) in args.iter().enumerate() {
+            let expected = sig.param_modes.get(idx).copied().unwrap_or(ParamMode::Let);
+            if arg.mode != expected {
+                let exp_word = Self::mode_name(expected);
+                let act_word = Self::mode_name(arg.mode);
+                let snippet = Self::expr_snippet(&arg.expr);
+                let replacement = match expected {
+                    ParamMode::Let => snippet,
+                    ParamMode::Inout => format!("inout {snippet}"),
+                    ParamMode::Move => format!("move {snippet}"),
+                };
+                self.emit_with_edit(
+                    "E0204",
+                    "param_mode_mismatch",
+                    arg.span.clone(),
+                    format!(
+                        "argument {} to `{name}` requires `{exp_word}`, found `{act_word}`",
+                        idx + 1
+                    ),
+                    format!(
+                        "อาร์กิวเมนต์ที่ {} ของ `{name}` ต้องระบุโหมด `{exp_word}` แต่พบ `{act_word}`",
+                        idx + 1
+                    ),
+                    SuggestedEdit {
+                        span: arg.span.clone(),
+                        replacement,
+                        description: format!("เปลี่ยนโหมดอาร์กิวเมนต์ที่ {} ให้เป็น `{exp_word}`", idx + 1),
+                    },
+                );
+            }
+
+            if arg.mode == ParamMode::Move {
+                if let ExprKind::Ident(var_name) = &arg.expr.kind {
+                    if self.lookup_var(var_name).is_some_and(|v| v.is_inout_param) {
+                        self.emit_with_edit(
+                            "E0204",
+                            "cannot_move_inout_param",
+                            arg.span.clone(),
+                            format!("cannot `move` out of `inout` parameter `{var_name}`"),
+                            format!("ห้าม `move` พารามิเตอร์ `inout` (`{var_name}`) ออกนอกฟังก์ชัน"),
+                            SuggestedEdit {
+                                span: arg.span.clone(),
+                                replacement: var_name.clone(),
+                                description: format!(
+                                    "ส่ง `{var_name}` แบบ `let` หรือ `inout` แทน `move`"
+                                ),
+                            },
+                        );
+                    }
+                } else if matches!(arg.expr.kind, ExprKind::Field { .. }) {
+                    let snippet = Self::expr_snippet(&arg.expr);
+                    self.emit_with_edit(
+                        "E0204",
+                        "partial_move_forbidden",
+                        arg.span.clone(),
+                        "partial `move` of a struct field is not allowed; move the whole variable instead",
+                        "ห้าม `move` เฉพาะบางฟิลด์ของ struct ต้อง `move` ทั้งตัวแปร",
+                        SuggestedEdit {
+                            span: arg.span.clone(),
+                            replacement: snippet,
+                            description: "ย้ายค่าทั้งตัวแปรหรือคัดลอกฟิลด์แทน `move p.field`"
+                                .to_string(),
+                        },
+                    );
+                }
+            }
+        }
+
+        // 2) ตรวจความมีชีวิต (Live) ของอาร์กิวเมนต์ก่อนบันทึกการ move
+        for arg in args {
+            self.check_expr(&arg.expr);
+        }
+
+        // 3) ตรวจ O(n) Intra-Function Law of Exclusivity ข้ามทุกอาร์กิวเมนต์ในจุดเรียกเดียว
+        let mut accesses = Vec::new();
+        for (idx, arg) in args.iter().enumerate() {
+            match arg.mode {
+                ParamMode::Inout | ParamMode::Move => {
+                    if let Some(path) = Self::extract_place_path(&arg.expr) {
+                        accesses.push(ArgAccess {
+                            arg_idx: idx,
+                            mode: arg.mode,
+                            path,
+                            span: arg.span.clone(),
+                        });
+                    }
+                }
+                ParamMode::Let => {
+                    Self::collect_access_paths(&arg.expr, idx, ParamMode::Let, &mut accesses);
+                }
+            }
+        }
+
+        for i in 0..accesses.len() {
+            for j in (i + 1)..accesses.len() {
+                let a = &accesses[i];
+                let b = &accesses[j];
+                if a.arg_idx == b.arg_idx {
+                    continue;
+                }
+                if a.mode == ParamMode::Let && b.mode == ParamMode::Let {
+                    continue;
+                }
+                if a.path.overlaps(&b.path) {
+                    let a_desc = a.path.display();
+                    let b_desc = b.path.display();
+                    self.emit_with_edit(
+                        "E0204",
+                        "exclusivity_violation",
+                        b.span.clone(),
+                        format!(
+                            "exclusivity violation in call to `{name}`: `{}` ({a_desc}) overlaps with `{}` ({b_desc})",
+                            Self::mode_name(a.mode),
+                            Self::mode_name(b.mode),
+                        ),
+                        format!(
+                            "ละเมิดกฎ Exclusivity ในการเรียก `{name}`: `{}` ({a_desc}) ซ้อนทับกับ `{}` ({b_desc})",
+                            Self::mode_name(a.mode),
+                            Self::mode_name(b.mode),
+                        ),
+                        SuggestedEdit {
+                            span: b.span.clone(),
+                            replacement: format!("tmp_{}", b.path.root),
+                            description: format!(
+                                "แยกค่า `{b_desc}` เก็บในตัวแปรชั่วคราวก่อนเรียก `{name}` หรือส่งฟิลด์ที่แยกจากกัน"
+                            ),
+                        },
+                    );
+                }
+            }
+        }
+
+        // 4) บันทึกสถานะ `Moved` สำหรับอาร์กิวเมนต์ที่ส่งด้วย `move`
+        for arg in args {
+            if arg.mode == ParamMode::Move
+                && let ExprKind::Ident(var_name) = &arg.expr.kind
+                && let Some(var) = self.lookup_var_mut(var_name)
+                && !var.is_inout_param
+            {
+                var.state = MoveState::Moved(arg.span.clone());
+            }
+        }
+    }
+
+    fn extract_place_path(expr: &Expr) -> Option<AccessPath> {
+        match &expr.kind {
+            ExprKind::Ident(name) => Some(AccessPath {
+                root: name.clone(),
+                fields: Vec::new(),
+            }),
+            ExprKind::Field { base, name } => {
+                let mut path = Self::extract_place_path(base)?;
+                path.fields.push(name.clone());
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+
+    fn collect_access_paths(
+        expr: &Expr,
+        arg_idx: usize,
+        mode: ParamMode,
+        out: &mut Vec<ArgAccess>,
+    ) {
+        if let Some(path) = Self::extract_place_path(expr) {
+            out.push(ArgAccess {
+                arg_idx,
+                mode,
+                path,
+                span: expr.span.clone(),
+            });
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Unary { operand, .. } => {
+                Self::collect_access_paths(operand, arg_idx, mode, out);
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                Self::collect_access_paths(lhs, arg_idx, mode, out);
+                Self::collect_access_paths(rhs, arg_idx, mode, out);
+            }
+            ExprKind::Call { args, .. } => {
+                for a in args {
+                    Self::collect_access_paths(&a.expr, arg_idx, mode, out);
+                }
+            }
+            ExprKind::Dbg { expr: inner } | ExprKind::Try { expr: inner } => {
+                Self::collect_access_paths(inner, arg_idx, mode, out);
+            }
+            ExprKind::Index { base, index } => {
+                Self::collect_access_paths(base, arg_idx, mode, out);
+                Self::collect_access_paths(index, arg_idx, mode, out);
+            }
+            ExprKind::Field { base, .. } => {
+                Self::collect_access_paths(base, arg_idx, mode, out);
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for f in fields {
+                    Self::collect_access_paths(&f.value, arg_idx, mode, out);
+                }
+            }
+            ExprKind::IntLit(_)
+            | ExprKind::UnitLit { .. }
+            | ExprKind::FloatLit(_)
+            | ExprKind::StrLit(_)
+            | ExprKind::BoolLit(_)
+            | ExprKind::Ident(_)
+            | ExprKind::UnsafeBlock(_) => {}
+        }
+    }
+
+    fn collect_block_reads(block: &Block, out: &mut Vec<(String, Span)>) {
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::ShortVarDecl { value, .. } => Self::collect_expr_reads(value, out),
+                Stmt::VarDecl { value: Some(v), .. } => Self::collect_expr_reads(v, out),
+                Stmt::Assign { target, value, .. } => {
+                    Self::collect_expr_reads(target, out);
+                    Self::collect_expr_reads(value, out);
+                }
+                Stmt::If(if_stmt) => {
+                    Self::collect_expr_reads(&if_stmt.cond, out);
+                    Self::collect_block_reads(&if_stmt.then_block, out);
+                    if let Some(eb) = &if_stmt.else_branch {
+                        match eb {
+                            ElseBranch::If(nested) => {
+                                Self::collect_expr_reads(&nested.cond, out);
+                                Self::collect_block_reads(&nested.then_block, out);
+                            }
+                            ElseBranch::Block(b) => Self::collect_block_reads(b, out),
+                        }
+                    }
+                }
+                Stmt::For(for_stmt) => match for_stmt {
+                    ForStmt::Infinite { body, .. } => Self::collect_block_reads(body, out),
+                    ForStmt::While { cond, body, .. } => {
+                        Self::collect_expr_reads(cond, out);
+                        Self::collect_block_reads(body, out);
+                    }
+                    ForStmt::Classic { cond, body, .. } => {
+                        if let Some(c) = cond {
+                            Self::collect_expr_reads(c, out);
+                        }
+                        Self::collect_block_reads(body, out);
+                    }
+                },
+                Stmt::Unsafe { body, .. } => Self::collect_block_reads(body, out),
+                Stmt::Expr { expr, .. } => Self::collect_expr_reads(expr, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_expr_reads(expr: &Expr, out: &mut Vec<(String, Span)>) {
+        match &expr.kind {
+            ExprKind::Ident(name) => out.push((name.clone(), expr.span.clone())),
+            ExprKind::Unary { operand, .. } => Self::collect_expr_reads(operand, out),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                Self::collect_expr_reads(lhs, out);
+                Self::collect_expr_reads(rhs, out);
+            }
+            ExprKind::Call { args, .. } => {
+                for a in args {
+                    Self::collect_expr_reads(&a.expr, out);
+                }
+            }
+            ExprKind::Dbg { expr: inner } | ExprKind::Try { expr: inner } => {
+                Self::collect_expr_reads(inner, out);
+            }
+            ExprKind::Field { base, .. } => Self::collect_expr_reads(base, out),
+            ExprKind::Index { base, index } => {
+                Self::collect_expr_reads(base, out);
+                Self::collect_expr_reads(index, out);
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for f in fields {
+                    Self::collect_expr_reads(&f.value, out);
+                }
+            }
+            ExprKind::UnsafeBlock(block) => Self::collect_block_reads(block, out),
+            ExprKind::IntLit(_)
+            | ExprKind::UnitLit { .. }
+            | ExprKind::FloatLit(_)
+            | ExprKind::StrLit(_)
+            | ExprKind::BoolLit(_) => {}
+        }
+    }
+
+    /// ตรวจว่านิพจน์สร้างหรือส่งต่อ pointer ที่อ้างถึง local stack หรือ `inout` param หรือไม่
+    fn expr_local_ref_origin(&self, expr: &Expr) -> Option<LocalRefOrigin> {
+        match &expr.kind {
+            ExprKind::Unary {
+                op: UnaryOp::AddrOf,
+                operand,
+            } => self.addr_of_origin(operand),
+            ExprKind::Ident(name) => self.lookup_var(name).and_then(|v| v.local_ref_origin),
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(name) = &callee.kind
+                    && (matches!(name.as_str(), "Ok" | "Err")
+                        || Type::from_primitive_name(name).is_some())
+                {
+                    return args
+                        .first()
+                        .and_then(|a| self.expr_local_ref_origin(&a.expr));
+                }
+                None
+            }
+            ExprKind::Dbg { expr: inner } | ExprKind::Try { expr: inner } => {
+                self.expr_local_ref_origin(inner)
+            }
+            ExprKind::StructLit { fields, .. } => {
+                let mut found = None;
+                for f in fields {
+                    match self.expr_local_ref_origin(&f.value) {
+                        Some(LocalRefOrigin::InoutParam) => {
+                            return Some(LocalRefOrigin::InoutParam);
+                        }
+                        Some(LocalRefOrigin::LocalStack) => {
+                            found = Some(LocalRefOrigin::LocalStack);
+                        }
+                        None => {}
+                    }
+                }
+                found
+            }
+            ExprKind::UnsafeBlock(block) => {
+                if let Some(Stmt::Expr { expr: tail, .. }) = block.stmts.last() {
+                    self.expr_local_ref_origin(tail)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn addr_of_origin(&self, operand: &Expr) -> Option<LocalRefOrigin> {
+        match &operand.kind {
+            ExprKind::Ident(name) => match self.lookup_var(name) {
+                Some(v) if v.is_inout_param => Some(LocalRefOrigin::InoutParam),
+                Some(_) => Some(LocalRefOrigin::LocalStack),
+                None => Some(LocalRefOrigin::LocalStack),
+            },
+            ExprKind::Field { base, .. } => self.addr_of_origin(base),
+            // การ `&(*p)` บน raw pointer จากภายนอกไม่ได้อ้างถึง stack slot ของฟังก์ชันนี้
+            ExprKind::Unary {
+                op: UnaryOp::Deref, ..
+            } => None,
+            _ => Some(LocalRefOrigin::LocalStack),
+        }
+    }
+
+    const fn mode_name(mode: ParamMode) -> &'static str {
+        match mode {
+            ParamMode::Let => "let",
+            ParamMode::Inout => "inout",
+            ParamMode::Move => "move",
+        }
+    }
+
+    fn expr_snippet(expr: &Expr) -> String {
+        match &expr.kind {
+            ExprKind::Ident(name) => name.clone(),
+            ExprKind::Field { base, name } => format!("{}.{name}", Self::expr_snippet(base)),
+            _ => "expr".to_string(),
+        }
+    }
+
+    fn strip_addr_of_snippet(expr: &Expr) -> String {
+        match &expr.kind {
+            ExprKind::Unary {
+                op: UnaryOp::AddrOf,
+                operand,
+            } => Self::expr_snippet(operand),
+            _ => Self::expr_snippet(expr),
+        }
+    }
+}

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use vex_diag::Span;
+use vex_parser::ParamMode;
 
 /// โหมดการคอมไพล์สำหรับคุมกฎเฉพาะ build profile (เช่น ห้าม `dbg(...)` ใน `Release`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +173,40 @@ impl Type {
         false
     }
 
+    /// ตรวจว่าเป็นชนิด Copy หรือไม่ตาม `docs/spec/02-safety.md` §4.2
+    ///
+    /// `Slice` และ `SlotMap` เป็นชนิด non-Copy (owned) ส่วน `Result` และ `Struct`
+    /// เป็น Copy ก็ต่อเมื่อสมาชิกทุกตัวภายในเป็น Copy
+    #[must_use]
+    pub fn is_copy(&self, structs: &BTreeMap<String, StructInfo>) -> bool {
+        match self {
+            Self::I8
+            | Self::I16
+            | Self::I32
+            | Self::I64
+            | Self::Isize
+            | Self::U8
+            | Self::U16
+            | Self::U32
+            | Self::U64
+            | Self::Usize
+            | Self::F32
+            | Self::F64
+            | Self::Bool
+            | Self::Str
+            | Self::Void
+            | Self::ConstPtr(_)
+            | Self::MutPtr(_)
+            | Self::Handle(_) => true,
+            Self::Slice(_) | Self::SlotMap(_) => false,
+            Self::Result { ok, err } => ok.is_copy(structs) && err.is_copy(structs),
+            Self::Struct(name) => structs.get(name).is_some_and(|info| {
+                // ป้องกัน recursion กรณี struct ผิดพลาดก่อนผ่านการตรวจวงจร
+                info.fields.iter().all(|f| f.ty.is_copy(structs))
+            }),
+        }
+    }
+
     /// คืนชื่อชนิดสำหรับแสดงผลใน diagnostic และ `dbg(...)`
     #[must_use]
     pub fn display_name(&self) -> String {
@@ -228,6 +263,8 @@ pub struct StructInfo {
 pub struct FuncSig {
     pub name: String,
     pub params: Vec<Type>,
+    /// โหมดของแต่ละพารามิเตอร์ (เรียง 1-ต่อ-1 กับ `params`)
+    pub param_modes: Vec<ParamMode>,
     pub ret: Type,
     pub is_extern: bool,
     pub is_variadic: bool,

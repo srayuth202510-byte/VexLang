@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 use vex_diag::{Diagnostic, Severity, Span};
 use vex_parser::{
-    BinaryOp, Block, DeferBody, ElseBranch, Expr, ExprKind, ForStmt, FuncDecl, IfStmt, Stmt,
-    TopDecl, UnaryOp,
+    BinaryOp, Block, CallArg, DeferBody, ElseBranch, Expr, ExprKind, ForStmt, FuncDecl, IfStmt,
+    ParamMode, Stmt, TopDecl, UnaryOp,
 };
 use vex_sema::{FuncSig, Type, TypedAst};
 
@@ -207,8 +207,11 @@ impl ModuleLowerer {
         let func_sigs: Vec<FuncSig> = self.ast_funcs.values().cloned().collect();
         for sig in func_sigs {
             let mut ir_params = Vec::with_capacity(sig.params.len());
-            for p in &sig.params {
-                if let Some(t) = self.sema_to_ir(p, &sig.span) {
+            for (idx, p) in sig.params.iter().enumerate() {
+                let mode = sig.param_modes.get(idx).copied().unwrap_or(ParamMode::Let);
+                if !sig.is_extern && mode == ParamMode::Inout {
+                    ir_params.push(IrType::Ptr);
+                } else if let Some(t) = self.sema_to_ir(p, &sig.span) {
                     ir_params.push(t);
                 }
             }
@@ -276,18 +279,25 @@ impl ModuleLowerer {
         fl.push_scope();
 
         let mut ir_params = Vec::with_capacity(func.params.len());
-        for (p_ast, p_sema) in func.params.iter().zip(sig.params.iter()) {
-            let Some(p_ir) = fl.module.sema_to_ir(p_sema, &p_ast.span) else {
+        for (p_ast, (p_sema, &mode)) in func
+            .params
+            .iter()
+            .zip(sig.params.iter().zip(sig.param_modes.iter()))
+        {
+            let Some(inner_ir) = fl.module.sema_to_ir(p_sema, &p_ast.span) else {
                 continue;
             };
+            let is_indirect = mode == ParamMode::Inout;
+            // พารามิเตอร์ `inout` รับเป็น pointer ชี้ไปยังตำแหน่งหน่วยความจำของผู้เรียก
+            let param_ir = if is_indirect { IrType::Ptr } else { inner_ir };
             let val = fl.fresh_val();
             ir_params.push(IrParam {
                 name: p_ast.name.clone(),
-                ty: p_ir,
+                ty: param_ir,
                 val,
                 span: p_ast.span.clone(),
             });
-            let slot = fl.new_slot(&p_ast.name, p_ir, &p_ast.span);
+            let slot = fl.new_slot(&p_ast.name, param_ir, &p_ast.span);
             let slot_addr = fl.emit_val(
                 IrType::Ptr,
                 IrInstKind::SlotAddr { slot },
@@ -297,11 +307,17 @@ impl ModuleLowerer {
                 IrInstKind::Store {
                     ptr: slot_addr,
                     val,
-                    ty: p_ir,
+                    ty: param_ir,
                 },
                 p_ast.span.clone(),
             );
-            fl.bind_var(p_ast.name.clone(), slot, p_sema.clone(), p_ir);
+            fl.bind_var(
+                p_ast.name.clone(),
+                slot,
+                p_sema.clone(),
+                inner_ir,
+                is_indirect,
+            );
         }
 
         fl.lower_block(&func.body, false);
@@ -339,6 +355,8 @@ struct LocalVar {
     slot: SlotId,
     sema_ty: Type,
     ir_ty: IrType,
+    /// `true` สำหรับพารามิเตอร์ `inout` ซึ่ง `slot` เก็บ `IrType::Ptr` ชี้ไปหาตำแหน่งจริงของผู้เรียก
+    is_indirect: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -490,7 +508,14 @@ impl<'m> FnLowerer<'m> {
         self.defer_scopes = saved;
     }
 
-    fn bind_var(&mut self, name: String, slot: SlotId, sema_ty: Type, ir_ty: IrType) {
+    fn bind_var(
+        &mut self,
+        name: String,
+        slot: SlotId,
+        sema_ty: Type,
+        ir_ty: IrType,
+        is_indirect: bool,
+    ) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(
                 name,
@@ -498,6 +523,7 @@ impl<'m> FnLowerer<'m> {
                     slot,
                     sema_ty,
                     ir_ty,
+                    is_indirect,
                 },
             );
         }
@@ -547,7 +573,7 @@ impl<'m> FnLowerer<'m> {
                         },
                         span.clone(),
                     );
-                    self.bind_var(name.clone(), slot, sema_ty, ir_ty);
+                    self.bind_var(name.clone(), slot, sema_ty, ir_ty, false);
                 }
             }
             Stmt::VarDecl {
@@ -574,7 +600,7 @@ impl<'m> FnLowerer<'m> {
                         },
                         span.clone(),
                     );
-                    self.bind_var(name.clone(), slot, sema_ty, ir_ty);
+                    self.bind_var(name.clone(), slot, sema_ty, ir_ty, false);
                 }
             }
             Stmt::Assign {
@@ -875,11 +901,24 @@ impl<'m> FnLowerer<'m> {
         match &expr.kind {
             ExprKind::Ident(name) => {
                 let var = self.lookup_var(name)?.clone();
-                let addr = self.emit_val(
+                let slot_addr = self.emit_val(
                     IrType::Ptr,
                     IrInstKind::SlotAddr { slot: var.slot },
                     expr.span.clone(),
                 );
+                let addr = if var.is_indirect {
+                    // โหลด pointer ที่ส่งเข้ามาจากผู้เรียกเพื่อให้การอ่าน/เขียนและส่งต่อ inout แก้ค่าต้นทางจริง
+                    self.emit_val(
+                        IrType::Ptr,
+                        IrInstKind::Load {
+                            ptr: slot_addr,
+                            ty: IrType::Ptr,
+                        },
+                        expr.span.clone(),
+                    )
+                } else {
+                    slot_addr
+                };
                 Some((addr, var.sema_ty, var.ir_ty))
             }
             ExprKind::Field { base, name } => {
@@ -1014,22 +1053,17 @@ impl<'m> FnLowerer<'m> {
                 let val = self.emit_val(IrType::Bool, IrInstKind::ConstBool(*b), expr.span.clone());
                 Some((val, Type::Bool, IrType::Bool))
             }
-            ExprKind::Ident(name) => {
-                let var = self.lookup_var(name)?.clone();
-                let addr = self.emit_val(
-                    IrType::Ptr,
-                    IrInstKind::SlotAddr { slot: var.slot },
-                    expr.span.clone(),
-                );
+            ExprKind::Ident(_) => {
+                let (addr, sema_ty, ir_ty) = self.lower_place_addr(expr)?;
                 let val = self.emit_val(
-                    var.ir_ty,
+                    ir_ty,
                     IrInstKind::Load {
                         ptr: addr,
-                        ty: var.ir_ty,
+                        ty: ir_ty,
                     },
                     expr.span.clone(),
                 );
-                Some((val, var.sema_ty, var.ir_ty))
+                Some((val, sema_ty, ir_ty))
             }
             ExprKind::Unary { op, operand } => self.lower_unary(*op, operand, expected, &expr.span),
             ExprKind::Binary { op, lhs, rhs } => {
@@ -1529,7 +1563,7 @@ impl<'m> FnLowerer<'m> {
     fn lower_call(
         &mut self,
         callee: &Expr,
-        args: &[Expr],
+        args: &[CallArg],
         expected: Option<&Type>,
         span: &Span,
     ) -> Option<(ValueId, Type, IrType)> {
@@ -1552,7 +1586,7 @@ impl<'m> FnLowerer<'m> {
                     None
                 } else {
                     let arg = args.first()?;
-                    let (v, _, _) = self.lower_expr(arg, Some(ok))?;
+                    let (v, _, _) = self.lower_expr(&arg.expr, Some(ok))?;
                     Some(v)
                 };
                 let val = self.emit_val(
@@ -1566,7 +1600,7 @@ impl<'m> FnLowerer<'m> {
                 return Some((val, exp.clone(), res_ir));
             }
             let arg = args.first()?;
-            let (err_val, _, _) = self.lower_expr(arg, Some(err))?;
+            let (err_val, _, _) = self.lower_expr(&arg.expr, Some(err))?;
             // บันทึกจุดกำเนิด Err ลง fixed stack ring buffer (ไม่เก็บ payload ตาม INH-002)
             self.emit_void(IrInstKind::ErrTraceClear, span.clone());
             self.emit_void(IrInstKind::ErrTracePush { is_origin: true }, span.clone());
@@ -1583,7 +1617,7 @@ impl<'m> FnLowerer<'m> {
 
         // Explicit cast เช่น `u64(x)`
         if let Some(target_sema) = Type::from_primitive_name(name) {
-            let arg_expr = args.first()?;
+            let arg_expr = &args.first()?.expr;
             let (val, src_sema, src_ir) = self.lower_expr(arg_expr, None)?;
             let to_ir = self.module.sema_to_ir(&target_sema, span)?;
             let res = self.emit_val(
@@ -1607,20 +1641,20 @@ impl<'m> FnLowerer<'m> {
             let mut arg_vals = Vec::with_capacity(args.len());
             for (idx, arg) in args.iter().enumerate() {
                 if let Some(expected_ty) = sig.params.get(idx) {
-                    let is_c_str_bridge = matches!(arg.kind, ExprKind::StrLit(_))
+                    let is_c_str_bridge = matches!(arg.expr.kind, ExprKind::StrLit(_))
                         && matches!(expected_ty, Type::ConstPtr(inner) if **inner == Type::U8);
                     if is_c_str_bridge {
-                        let (sval, _, _) = self.lower_expr(arg, None)?;
+                        let (sval, _, _) = self.lower_expr(&arg.expr, None)?;
                         let ptr = self.emit_val(
                             IrType::Ptr,
                             IrInstKind::StrPtr { val: sval },
-                            arg.span.clone(),
+                            arg.expr.span.clone(),
                         );
                         arg_vals.push(ptr);
-                    } else if let Some((v, _, _)) = self.lower_expr(arg, Some(expected_ty)) {
+                    } else if let Some((v, _, _)) = self.lower_expr(&arg.expr, Some(expected_ty)) {
                         arg_vals.push(v);
                     }
-                } else if let Some((v, _, _)) = self.lower_expr(arg, None) {
+                } else if let Some((v, _, _)) = self.lower_expr(&arg.expr, None) {
                     arg_vals.push(v);
                 }
             }
@@ -1638,8 +1672,15 @@ impl<'m> FnLowerer<'m> {
         } else {
             let func_id = *self.module.func_ids.get(name)?;
             let mut arg_vals = Vec::with_capacity(args.len());
-            for (arg, expected_ty) in args.iter().zip(sig.params.iter()) {
-                if let Some((v, _, _)) = self.lower_expr(arg, Some(expected_ty)) {
+            for (arg, (expected_ty, &mode)) in args
+                .iter()
+                .zip(sig.params.iter().zip(sig.param_modes.iter()))
+            {
+                if mode == ParamMode::Inout {
+                    if let Some((ptr, _, _)) = self.lower_place_addr(&arg.expr) {
+                        arg_vals.push(ptr);
+                    }
+                } else if let Some((v, _, _)) = self.lower_expr(&arg.expr, Some(expected_ty)) {
                     arg_vals.push(v);
                 }
             }
@@ -1716,7 +1757,14 @@ fn format_expr_label(expr: &Expr) -> String {
         ExprKind::Call { callee, args } => {
             let arg_text = args
                 .iter()
-                .map(format_expr_label)
+                .map(|arg| {
+                    let prefix = match arg.mode {
+                        ParamMode::Let => "",
+                        ParamMode::Inout => "inout ",
+                        ParamMode::Move => "move ",
+                    };
+                    format!("{prefix}{}", format_expr_label(&arg.expr))
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{}({arg_text})", format_expr_label(callee))

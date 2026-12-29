@@ -1,0 +1,16 @@
+package main
+
+type Point struct {
+    x i64
+    y i64
+}
+
+func consume(move p Point) i64 {
+    return p.x
+}
+
+func main() {
+    p := Point { x: 1, y: 2 }
+    _ = consume(move p)
+    _ = p.x
+}

@@ -1,0 +1,59 @@
+package main
+
+extern "C" {
+    func puts(s *const u8) i32
+}
+
+type Point struct {
+    x i64
+    y i64
+}
+
+func swap(inout a i64, inout b i64) {
+    tmp := a
+    a = b
+    b = tmp
+}
+
+func scale_and_swap(inout p Point, k i64) {
+    p.x = p.x * k
+    p.y = p.y * k
+    swap(inout p.x, inout p.y)
+}
+
+func consume(move q Point) i64 {
+    return q.x + q.y
+}
+
+func maybe_take(cond bool) i64 {
+    q := Point { x: 10, y: 20 }
+    if cond {
+        return consume(move q)
+    }
+    return q.x * 2 + q.y
+}
+
+func main() i32 {
+    var p = Point { x: 2, y: 5 }
+    scale_and_swap(inout p, 3)
+    if p.x != 15 || p.y != 6 {
+        return 1
+    }
+
+    var q = Point { x: 4, y: 7 }
+    sum1 := consume(move q)
+    q = Point { x: 1, y: 9 }
+    sum2 := consume(move q)
+    if sum1 != 11 || sum2 != 10 {
+        return 2
+    }
+
+    if maybe_take(true) != 30 || maybe_take(false) != 40 {
+        return 3
+    }
+
+    unsafe {
+        puts("exclusivity_disjoint_fields ok")
+    }
+    return 0
+}

@@ -1,0 +1,15 @@
+package main
+
+type Point struct {
+    x i64
+}
+
+func consume(move p Point) {}
+
+func f(cond bool) i64 {
+    p := Point { x: 7 }
+    if cond {
+        consume(move p)
+    }
+    return p.x
+}

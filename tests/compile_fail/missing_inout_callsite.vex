@@ -1,0 +1,10 @@
+package main
+
+func bump(inout x i64) {
+    x = x + 1
+}
+
+func main() {
+    var x i64 = 10
+    bump(x)
+}

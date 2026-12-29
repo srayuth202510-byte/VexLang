@@ -3,6 +3,7 @@
 //!
 //! [`TypedAst`] เป็นชนิดที่สร้างได้ทางเดียวผ่าน [`check`] หรือ [`check_with_options`] เท่านั้น (`P8`)
 
+mod ownership;
 mod types;
 
 pub use types::{BuildProfile, CheckOptions, CheckedProgram, FieldInfo, FuncSig, StructInfo, Type};
@@ -10,9 +11,20 @@ pub use types::{BuildProfile, CheckOptions, CheckedProgram, FieldInfo, FuncSig, 
 use std::collections::{BTreeMap, BTreeSet};
 use vex_diag::{Diagnostic, Severity, Span, SuggestedEdit};
 use vex_parser::{
-    Ast, BinaryOp, Block, DeferBody, ElseBranch, Expr, ExprKind, ExternBlock, ForStmt, FuncDecl,
-    IfStmt, Stmt, StructDecl, TopDecl, TypeExpr, TypeKind, UnaryOp, Unchecked,
+    Ast, BinaryOp, Block, CallArg, DeferBody, ElseBranch, Expr, ExprKind, ExternBlock, ForStmt,
+    FuncDecl, IfStmt, ParamMode, Stmt, StructDecl, TopDecl, TypeExpr, TypeKind, UnaryOp, Unchecked,
 };
+
+/// ชื่อ alias ที่ชัดเจนสำหรับ AST ซึ่งผ่านทั้ง Type-Check และ Ownership/Exclusivity (`D-013`)
+pub type OwnedAst = TypedAst;
+
+/// สถานะกลางแบบ private ระหว่าง Stage 1 (Type Check) และ Stage 2 (Ownership & Exclusivity)
+///
+/// ไม่มีโค้ดภายนอก `vex-sema` สร้างหรือข้ามไปยัง `TypedAst` ได้ (`P8`)
+pub(crate) struct TypeCheckedAst {
+    pub(crate) ast: Ast<Unchecked>,
+    pub(crate) program: CheckedProgram,
+}
 
 /// AST ที่ผ่านการตรวจจาก `vex-sema` แล้วเท่านั้น
 ///
@@ -70,11 +82,20 @@ pub fn check(ast: Ast<Unchecked>) -> Result<TypedAst, Vec<Diagnostic>> {
     check_with_options(ast, CheckOptions::dev())
 }
 
-/// ตรวจสอบ AST ตามตัวเลือก `options` (เช่น `CheckOptions::release()` เพื่อบล็อก `dbg(...)`)
+/// ตรวจสอบ AST ตามตัวเลือก `options` (Stage 1: Type Check → Stage 2: Ownership & Exclusivity)
 pub fn check_with_options(
     ast: Ast<Unchecked>,
     options: CheckOptions,
 ) -> Result<TypedAst, Vec<Diagnostic>> {
+    let typechecked = typecheck(ast, options)?;
+    ownership::verify_ownership(typechecked)
+}
+
+/// Stage 1 (private): ตรวจชนิดข้อมูล, immutability, `unsafe`, `defer`, `Result`/`?` และ `dbg(...)`
+fn typecheck(
+    ast: Ast<Unchecked>,
+    options: CheckOptions,
+) -> Result<TypeCheckedAst, Vec<Diagnostic>> {
     if ast.package().trim().is_empty() {
         return Err(vec![Diagnostic {
             code: "E0200",
@@ -94,7 +115,7 @@ pub fn check_with_options(
 
     if checker.diagnostics.is_empty() {
         let program = CheckedProgram::new(checker.structs, checker.functions, options.profile);
-        Ok(TypedAst { ast, program })
+        Ok(TypeCheckedAst { ast, program })
     } else {
         Err(checker.diagnostics)
     }
@@ -326,6 +347,7 @@ impl Checker {
             return;
         }
         let mut params = Vec::new();
+        let mut param_modes = Vec::new();
         let mut seen_params = BTreeSet::new();
         for p in &func.params {
             if !seen_params.insert(p.name.clone()) {
@@ -352,6 +374,7 @@ impl Checker {
                     );
                 } else {
                     params.push(ty);
+                    param_modes.push(p.mode);
                 }
             }
         }
@@ -364,6 +387,7 @@ impl Checker {
             FuncSig {
                 name: func.name.clone(),
                 params,
+                param_modes,
                 ret,
                 is_extern: false,
                 is_variadic: false,
@@ -407,11 +431,13 @@ impl Checker {
                 Some(rt) => self.resolve_type_expr(rt).unwrap_or(Type::Void),
                 None => Type::Void,
             };
+            let param_modes = vec![ParamMode::Let; params.len()];
             self.functions.insert(
                 efn.name.clone(),
                 FuncSig {
                     name: efn.name.clone(),
                     params,
+                    param_modes,
                     ret,
                     is_extern: true,
                     is_variadic: efn.is_variadic,
@@ -551,7 +577,9 @@ impl Checker {
         self.current_ret = sig.ret.clone();
 
         for (param_ast, param_ty) in func.params.iter().zip(sig.params.iter()) {
-            self.bind_var(param_ast.name.clone(), param_ty.clone(), false);
+            // พารามิเตอร์ `inout` แก้ไขค่าได้ภายในฟังก์ชัน ส่วน `let` / `move` เป็น immutable โดยค่าเริ่มต้น
+            let is_mutable = param_ast.mode == ParamMode::Inout;
+            self.bind_var(param_ast.name.clone(), param_ty.clone(), is_mutable);
         }
 
         let returns = self.check_block(&func.body, false);
@@ -1513,7 +1541,7 @@ impl Checker {
     fn check_call(
         &mut self,
         callee: &Expr,
-        args: &[Expr],
+        args: &[CallArg],
         expected: Option<&Type>,
         span: &Span,
     ) -> Option<Type> {
@@ -1563,7 +1591,7 @@ impl Checker {
                 );
                 return None;
             }
-            let _ = self.check_expr(&args[0], Some(target));
+            let _ = self.check_expr(&args[0].expr, Some(target));
             return expected.cloned();
         }
 
@@ -1579,7 +1607,7 @@ impl Checker {
                 );
                 return None;
             }
-            let src_ty = self.check_expr(&args[0], None)?;
+            let src_ty = self.check_expr(&args[0].expr, None)?;
             if !Type::can_explicitly_cast(&src_ty, &target_ty) {
                 self.emit(
                     "E0202",
@@ -1647,15 +1675,26 @@ impl Checker {
 
         for (idx, arg) in args.iter().enumerate() {
             if let Some(expected_ty) = sig.params.get(idx) {
+                let param_mode = sig.param_modes.get(idx).copied().unwrap_or(ParamMode::Let);
+                // อาร์กิวเมนต์ `inout` ต้องเป็น mutable place (ป้องกัน *const laundering และการแก้ไข `:=`)
+                if !sig.is_extern && arg.mode == ParamMode::Inout && param_mode == ParamMode::Inout
+                {
+                    if let Some(actual_ty) = self.check_assign_target(&arg.expr)
+                        && &actual_ty != expected_ty
+                    {
+                        self.emit_type_mismatch(&arg.expr, expected_ty, &actual_ty);
+                    }
+                    continue;
+                }
                 // อนุญาต string literal -> `*const u8` เมื่อเรียกฟังก์ชัน `extern "C"` (เช่น puts/printf)
                 let is_c_str_bridge = sig.is_extern
-                    && matches!(arg.kind, ExprKind::StrLit(_))
+                    && matches!(arg.expr.kind, ExprKind::StrLit(_))
                     && matches!(expected_ty, Type::ConstPtr(inner) if **inner == Type::U8);
                 if !is_c_str_bridge {
-                    let _ = self.check_expr(arg, Some(expected_ty));
+                    let _ = self.check_expr(&arg.expr, Some(expected_ty));
                 }
             } else {
-                let _ = self.check_expr(arg, None);
+                let _ = self.check_expr(&arg.expr, None);
             }
         }
 
@@ -2265,5 +2304,215 @@ func f() Result[i64, str] {
             assert_eq!(err.code, "E0213");
             assert!(!err.suggested_edits.is_empty());
         }
+    }
+
+    #[test]
+    fn phase2_m2_exclusivity_disjoint_fields_and_mode_symmetry() {
+        let ok_src = r#"package main
+type Point struct { x i64; y i64 }
+func swap(inout a i64, inout b i64) {
+    tmp := a
+    a = b
+    b = tmp
+}
+func take(move p Point) i64 {
+    return p.x + p.y
+}
+func main() {
+    var p = Point { x: 1, y: 2 }
+    swap(inout p.x, inout p.y)
+    var q = Point { x: 3, y: 4 }
+    _ = take(move q)
+    q = Point { x: 5, y: 6 }
+    _ = q.x
+}
+"#;
+        assert!(check_src(ok_src, CheckOptions::dev()).is_ok());
+
+        // ซ้อนทับแบบ inout-inout
+        let alias = r#"package main
+func swap(inout a i64, inout b i64) {}
+func main() {
+    var x i64 = 1
+    swap(inout x, inout x)
+}
+"#;
+        let errs = check_src(alias, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0204");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        // ซ้อนทับแบบ prefix (inout p, let p.x)
+        let prefix = r#"package main
+type Point struct { x i64; y i64 }
+func peek(inout p Point, v i64) {}
+func main() {
+    var p = Point { x: 1, y: 2 }
+    peek(inout p, p.x)
+}
+"#;
+        let errs = check_src(prefix, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0204");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        // ขาด inout ที่จุดเรียก
+        let missing_mode = r#"package main
+func bump(inout x i64) { x = x + 1 }
+func main() {
+    var x i64 = 1
+    bump(x)
+}
+"#;
+        let errs = check_src(missing_mode, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0204");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        // ส่งตัวแปร immutable `:=` เข้าพารามิเตอร์ `inout` ต้องคืน E0205 พร้อม suggested_edits
+        let immut_inout = r#"package main
+func bump(inout x i64) { x = x + 1 }
+func main() {
+    x := 1
+    bump(inout x)
+}
+"#;
+        let errs = check_src(immut_inout, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0205");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        // ห้าม *const laundering ผ่าน inout
+        let const_inout = r#"package main
+type P struct { x i32 }
+func bump(inout x i32) { x = x + 1 }
+func f(p *const P) {
+    unsafe {
+        bump(inout (*p).x)
+    }
+}
+"#;
+        assert_eq!(error_codes(const_inout, CheckOptions::dev()), vec!["E0205"]);
+    }
+
+    #[test]
+    fn phase2_m2_move_lattice_loop_and_early_return() {
+        // แขนง if ที่ return หลัง move ทำให้หลัง if ตัวแปรยัง Live
+        let early_ret_ok = r#"package main
+type Point struct { x i64 }
+func consume(move p Point) i64 { return p.x }
+func f(cond bool) i64 {
+    p := Point { x: 10 }
+    if cond {
+        return consume(move p)
+    }
+    return p.x
+}
+"#;
+        assert!(check_src(early_ret_ok, CheckOptions::dev()).is_ok());
+
+        // กำหนดค่าใหม่ในลูปหลัง move ผ่านได้
+        let loop_reinit_ok = r#"package main
+type Point struct { x i64 }
+func consume(move p Point) i64 { return p.x }
+func f() i64 {
+    var p = Point { x: 1 }
+    var total i64 = 0
+    for var i i64 = 0; i < 3; i = i + 1 {
+        total = total + consume(move p)
+        p = Point { x: i }
+    }
+    return total + p.x
+}
+"#;
+        assert!(check_src(loop_reinit_ok, CheckOptions::dev()).is_ok());
+
+        // ใช้หลัง move -> E0208
+        let uam = r#"package main
+type Point struct { x i64 }
+func consume(move p Point) {}
+func f() i64 {
+    p := Point { x: 1 }
+    consume(move p)
+    return p.x
+}
+"#;
+        let errs = check_src(uam, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0208");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        // MaybeMoved จากแขนง if เดียว -> E0208
+        let maybe = r#"package main
+type Point struct { x i64 }
+func consume(move p Point) {}
+func f(cond bool) i64 {
+    p := Point { x: 1 }
+    if cond {
+        consume(move p)
+    }
+    return p.x
+}
+"#;
+        let errs = check_src(maybe, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0208");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        // move ตัวแปรนอกลูปใน for -> E0208
+        let in_loop = r#"package main
+type Point struct { x i64 }
+func consume(move p Point) {}
+func f() {
+    p := Point { x: 1 }
+    for var i i64 = 0; i < 2; i = i + 1 {
+        consume(move p)
+    }
+}
+"#;
+        let errs = check_src(in_loop, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0208");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        // ห้าม move ตัวแปรที่ถูก defer อ่านทีหลัง -> E0208
+        let defer_move = r#"package main
+type Point struct { x i64 }
+func consume(move p Point) {}
+func f() {
+    p := Point { x: 1 }
+    defer { _ = p.x }
+    consume(move p)
+}
+"#;
+        let errs = check_src(defer_move, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0208");
+        assert!(!errs[0].suggested_edits.is_empty());
+    }
+
+    #[test]
+    fn phase2_m2_second_class_refs_and_struct_field_escape() {
+        let ret_local = r#"package main
+func bad() *const i64 {
+    x := 1
+    return &x
+}
+"#;
+        let errs = check_src(ret_local, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        let ret_inout = r#"package main
+func bad(inout x i64) *mut i64 {
+    return &x
+}
+"#;
+        let errs = check_src(ret_inout, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+        assert!(!errs[0].suggested_edits.is_empty());
+
+        let store_inout = r#"package main
+type Holder struct { p *mut i64 }
+func bad(inout x i64) {
+    h := Holder { p: &x }
+    _ = h
+}
+"#;
+        let errs = check_src(store_inout, CheckOptions::dev()).unwrap_err();
+        assert_eq!(errs[0].code, "E0209");
+        assert!(!errs[0].suggested_edits.is_empty());
     }
 }

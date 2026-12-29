@@ -52,8 +52,9 @@ impl ErrorExplanation {
 
 const KNOWN_CODES: &[&str] = &[
     "E0001", "E0002", "E0003", "E0101", "E0102", "E0103", "E0104", "E0105", "E0106", "E0150",
-    "E0151", "E0200", "E0201", "E0202", "E0203", "E0205", "E0206", "E0207", "E0210", "E0211",
-    "E0212", "E0213", "E0220", "E0300", "E0301", "E0401", "E0402", "E0900", "E0910",
+    "E0151", "E0200", "E0201", "E0202", "E0203", "E0204", "E0205", "E0206", "E0207", "E0208",
+    "E0209", "E0210", "E0211", "E0212", "E0213", "E0220", "E0300", "E0301", "E0401", "E0402",
+    "E0900", "E0910",
 ];
 
 const EXPLANATIONS: &[ErrorExplanation] = &[
@@ -193,6 +194,15 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         good_example: "func answer() i32 { return 42 }",
     },
     ErrorExplanation {
+        code: "E0204",
+        title_en: "Exclusivity violation or parameter mode mismatch",
+        title_th: "ละเมิดกฎ Exclusivity หรือโหมดพารามิเตอร์ไม่ตรงกัน",
+        summary_en: "Under Vex's O(n) Law of Exclusivity (`D-004`), call sites must match each parameter's mode (`let`/`inout`/`move`) and may not pass overlapping paths when any access is `inout` or `move`. Disjoint struct fields such as `p.x` and `p.y` are allowed.",
+        summary_th: "ตามกฎ Exclusivity แบบ O(n) ของ Vex (`D-004`) จุดเรียกฟังก์ชันต้องระบุโหมดให้ตรงกับพารามิเตอร์ (`let`/`inout`/`move`) และห้ามส่ง path ที่ซ้อนทับกันเมื่อมี `inout` หรือ `move` แต่สามารถส่งฟิลด์ที่แยกจากกันเช่น `p.x` กับ `p.y` ได้",
+        bad_example: "swap(inout x, inout x)\npeek_and_bump(inout p, p.x)",
+        good_example: "swap(inout p.x, inout p.y)\ntmp := p.x\npeek_and_bump(inout p, tmp)",
+    },
+    ErrorExplanation {
         code: "E0205",
         title_en: "Cannot assign to immutable place",
         title_th: "ไม่สามารถแก้ไขค่าที่เปลี่ยนแปลงไม่ได้ (immutable หรือ `*const`)",
@@ -218,6 +228,24 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         summary_th: "`break` และ `continue` ใช้ได้เฉพาะภายในบล็อกของลูป `for` เท่านั้น",
         bad_example: "func main() { break }",
         good_example: "func main() { for { break } }",
+    },
+    ErrorExplanation {
+        code: "E0208",
+        title_en: "Use of moved value",
+        title_th: "ใช้งานตัวแปรหลังจากถูก `move` แล้ว",
+        summary_en: "A variable passed with `move` becomes `Moved` (or `MaybeMoved` after a conditional branch) until reassigned. Moving an outer variable inside a `for` loop without re-initializing it on every iteration is also rejected.",
+        summary_th: "ตัวแปรที่ถูกส่งด้วย `move` จะเปลี่ยนสถานะเป็น `Moved` (หรือ `MaybeMoved` หลังแขนง `if`) จนกว่าจะกำหนดค่าใหม่ และห้าม `move` ตัวแปรนอกลูปภายใน `for` โดยไม่กำหนดค่าใหม่ในทุกรอบ",
+        bad_example: "consume(move p)\n_ = p.x",
+        good_example: "_ = p.x\nconsume(move p)",
+    },
+    ErrorExplanation {
+        code: "E0209",
+        title_en: "Reference or arena region escape",
+        title_th: "การอ้างอิงหรือข้อมูลใน `@arena` หลุดออกนอกขอบเขต",
+        summary_en: "Second-class references cannot escape their owning scope: returning `&local` or `&inout_param`, storing an `inout` reference in a struct field, or escaping an `@arena` region is forbidden.",
+        summary_th: "การอ้างอิงแบบ Second-Class ห้ามหลุดออกนอกขอบเขตเจ้าของ: ห้าม `return &local` หรือ `&inout_param`, ห้ามเก็บการอ้างอิงของพารามิเตอร์ `inout` ลงในฟิลด์ `struct`, และห้ามส่งข้อมูลจาก `@arena` ออกนอกบล็อก",
+        bad_example: "func bad() *const i64 {\n    x := 1\n    return &x\n}",
+        good_example: "func ok() i64 {\n    x := 1\n    return x\n}",
     },
     ErrorExplanation {
         code: "E0210",

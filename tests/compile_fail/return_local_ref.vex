@@ -1,0 +1,6 @@
+package main
+
+func bad() *const i64 {
+    x := 42
+    return &x
+}

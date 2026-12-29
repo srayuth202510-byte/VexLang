@@ -1,0 +1,12 @@
+package main
+
+func swap(inout a i64, inout b i64) {
+    tmp := a
+    a = b
+    b = tmp
+}
+
+func main() {
+    var x i64 = 1
+    swap(inout x, inout x)
+}

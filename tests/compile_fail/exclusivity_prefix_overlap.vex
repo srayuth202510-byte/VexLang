@@ -1,0 +1,15 @@
+package main
+
+type Point struct {
+    x i64
+    y i64
+}
+
+func peek_and_bump(inout p Point, v i64) {
+    p.y = p.y + v
+}
+
+func main() {
+    var p = Point { x: 1, y: 2 }
+    peek_and_bump(inout p, p.x)
+}
