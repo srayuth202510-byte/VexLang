@@ -194,13 +194,22 @@ impl Type {
     }
 }
 
+/// ข้อมูลฟิลด์ของ `struct` ที่ผ่านการตรวจแล้ว พร้อม `Span` ต้นฉบับ (`P4`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldInfo {
+    pub name: String,
+    pub ty: Type,
+    pub is_pub: bool,
+    pub span: Span,
+}
+
 /// ข้อมูลโครงสร้าง `struct` ที่ผ่านการตรวจแล้ว
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructInfo {
     pub name: String,
     pub is_pub: bool,
-    /// รายการฟิลด์ตามลำดับการประกาศ: `(ชื่อฟิลด์, ชนิดข้อมูล, is_pub)`
-    pub fields: Vec<(String, Type, bool)>,
+    /// รายการฟิลด์ตามลำดับการประกาศ
+    pub fields: Vec<FieldInfo>,
     pub span: Span,
 }
 

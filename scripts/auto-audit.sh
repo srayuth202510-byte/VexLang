@@ -99,7 +99,7 @@ check_default_allow() {
     fi
     local re hits derive_hits="" f hit
     re='unwrap_or\(\s*(true|[A-Za-z_:]*::(Pass|Passed|Allow|Allowed|Clean))\s*\)'
-    re+='|unwrap_or_else\(\s*\|[^|]*\|\s*(true|[A-Za-z_:]*::(Pass|Passed|Allow|Allowed|Clean))\s*\)'
+    re+='|unwrap_or_else\(\s*\|[^|]*\|\s*\{?\s*(true|[A-Za-z_:]*::(Pass|Passed|Allow|Allowed|Clean))\s*\}?\s*\)'
     hits="$(scan "$re" '\.rs$')"
 
     while IFS= read -r -d '' f; do
@@ -285,10 +285,13 @@ EOF
     ROOT="$tmp" run_all_checks
     assert_fail default-allow "unwrap_or(true)"
 
-    # 4) default-allow: unwrap_or_else(|| true)
+    # 4) default-allow: unwrap_or_else(|| true) และรูปแบบ block { true }
     printf 'fn bad(v: Option<bool>) -> bool { v.unwrap_or_else(|| true) }\n' >"$tmp/crates/demo/src/lib.rs"
     ROOT="$tmp" run_all_checks
     assert_fail default-allow "unwrap_or_else(|| true)"
+    printf 'fn bad(v: Option<bool>) -> bool { v.unwrap_or_else(|| { true }) }\n' >"$tmp/crates/demo/src/lib.rs"
+    ROOT="$tmp" run_all_checks
+    assert_fail default-allow "unwrap_or_else(|| { true })"
 
     # 5) default-allow: #[derive(Default)] on DiagnosticsReport
     printf '#[derive(Default)]\nstruct DiagnosticsReport { ok: bool }\n' >"$tmp/crates/demo/src/lib.rs"
@@ -372,7 +375,7 @@ EOF
     assert_fail default-allow "non-git directory must fail default-allow check"
     assert_fail bare-ignore "non-git directory must fail bare-ignore check"
 
-    echo "[PASS] auto-audit self-test: clean pass + 13/13 injected violations caught without leaking secret"
+    echo "[PASS] auto-audit self-test: clean pass + 14/14 injected violations caught without leaking secret"
 }
 
 case "${1:-}" in

@@ -1,4 +1,4 @@
-# VexLang — Architecture Decisions (`D-001`–`D-010`)
+# VexLang — Architecture Decisions (`D-001`–`D-011`)
 
 > ห้ามรื้อการตัดสินใจที่บันทึกไว้แล้ว หากเห็นว่าควรเปลี่ยน ให้เสนอเป็น decision ใหม่ต่อท้ายรายการ
 
@@ -46,3 +46,9 @@
   3. **Arena & SlotMap Telemetry** (Phase 2): `--trace-arena` รายงานยอดจอง/peak/`zero_on_free` และ dev `SlotMap` บอกตำแหน่งสร้าง/ลบเมื่อพบ stale handle
   4. **IR-Level Structured Trace** (Phase 3): `vex test -f <name> --trace --format=json` instrument ที่ `vex-ir` ด้วย bounded ring buffer โดย **ห้าม log ข้อมูลภายใน `@arena(..., zero_on_free)`** (`INH-002`)
   5. **Native Debugger Support** (Phase 1 & 4): DWARF line table ใน dev (`cranelift-object`), `gdb`/`lldb` pretty-printers (Phase 3), และ DWARF เต็มรูปแบบเมื่อระบุ `--release --debug` (LLVM, Phase 4)
+
+## D-011 — Mandatory `vac-check --lang rust` Gate After Each Milestone
+- **สถานะ:** Accepted
+- **ตัดสินใจ:** เพิ่ม target `make vac-check` (ค่าเริ่มต้น `VAC_BASE=HEAD~1`, override ได้ด้วย `VAC_BASE=<commit>` และ `VAC_CHECK=<path>`) เพื่อรัน `vac-check --lang rust` จาก `TesWayAiHa` ตรวจแต่ละชิ้นงานหลัง commit โดย:
+  - **Fail-closed (`D-054`):** หากไม่พบ executable `vac-check` ต้องคืน `exit 1` ห้ามข้ามเงียบ
+  - **คงความ hermetic ของ `make verify`:** `make verify` ยังรันจบได้ภายใน repo โดยไม่ผูก path ภายนอก ส่วน `make vac-check` เป็นด่านเสริมหลัง commit ทุกชิ้นงานเพื่อตรวจ `L1:suppression`/`L1:sniff`/`L1:ast`/`L1:test-forgery` และ `L2a`/`L2b`/`L2c`

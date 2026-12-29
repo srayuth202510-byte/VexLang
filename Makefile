@@ -1,4 +1,7 @@
-.PHONY: help toolchain-check toolchain-self-test fmt fmt-check lint check test audit audit-self-test install-hooks verify
+.PHONY: help toolchain-check toolchain-self-test fmt fmt-check lint check test audit audit-self-test vac-check install-hooks verify
+
+VAC_CHECK ?= /home/akhlys/เอกสาร/TesWayAiHa/target/debug/vac-check
+VAC_BASE ?= HEAD~1
 
 help:
 	@echo "VexLang Makefile targets:"
@@ -10,6 +13,7 @@ help:
 	@echo "  make fmt-check       Check Rust formatting"
 	@echo "  make audit           Run scripts/auto-audit.sh"
 	@echo "  make audit-self-test Run scripts/auto-audit.sh --self-test"
+	@echo "  make vac-check       Run Testimony vac-check --lang rust (VAC_BASE=HEAD~1)"
 	@echo "  make install-hooks   Configure git core.hooksPath=.githooks"
 
 toolchain-check:
@@ -38,6 +42,10 @@ audit:
 
 audit-self-test:
 	bash scripts/auto-audit.sh --self-test
+
+vac-check:
+	@[ -x "$(VAC_CHECK)" ] || { echo "FAIL: ไม่พบ vac-check ที่ $(VAC_CHECK) (D-054: fail-closed ไม่ข้ามเงียบ)" >&2; exit 1; }
+	"$(VAC_CHECK)" --lang rust --base "$(VAC_BASE)" --head HEAD
 
 install-hooks:
 	git config core.hooksPath .githooks

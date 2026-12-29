@@ -7,7 +7,7 @@
 
 1. **อ่านก่อนแก้:** `docs/vault/00-Index.md` → `docs/vault/Decisions.md` → `docs/vault/Bug-Playbook.md`
 2. **แก้แบบเล็กและชัด:** ระหว่างพัฒนาใช้ `make check` / `make test`
-3. **ปิดงาน:** `make verify` ต้องเขียวทั้งหมดก่อนรายงานว่าเสร็จ
+3. **ปิดงาน:** `make verify` ต้องเขียวทั้งหมดก่อนรายงานว่าเสร็จ และหลัง commit แต่ละชิ้นงานต้องรัน `make vac-check` (หรือ `make vac-check VAC_BASE=<commit>`) เพื่อยืนยัน `PASS` จาก `vac-check --lang rust` (`D-011`)
 4. **เจอบั๊กใหม่ที่เกิดซ้ำได้:** บันทึกเป็น `BUG-NNN` ใน `docs/vault/Bug-Playbook.md`
 
 ## หลักการที่ห้ามละเมิด
