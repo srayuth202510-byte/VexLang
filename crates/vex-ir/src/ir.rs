@@ -752,6 +752,333 @@ pub enum IrInstKind {
     },
 }
 
+impl IrInstKind {
+    /// เรียก `f` กับทุกค่าที่คำสั่งนี้ใช้
+    ///
+    /// แจกแจงทุกฟิลด์โดยไม่ใช้ `_` หรือ `..` เพื่อให้คำสั่งหรือฟิลด์ใหม่คอมไพล์ไม่ผ่านจนกว่าจะระบุที่นี่
+    pub fn for_each_operand(&self, mut f: impl FnMut(ValueId)) {
+        match self {
+            Self::ConstInt { ty: _, bits: _ }
+            | Self::ConstFloat { ty: _, bits: _ }
+            | Self::ConstBool(_)
+            | Self::ConstStr { string_id: _ }
+            | Self::SlotAddr { slot: _ }
+            | Self::ErrTraceClear
+            | Self::ErrTracePush { is_origin: _ }
+            | Self::TraceEvent {
+                kind: _,
+                func_id: _,
+                block_id: _,
+            } => {}
+            Self::FieldAddr {
+                base_ptr,
+                struct_id: _,
+                field_idx: _,
+            } => {
+                f(*base_ptr);
+            }
+            Self::Load { ptr, ty: _ } => {
+                f(*ptr);
+            }
+            Self::Store { ptr, val, ty: _ } => {
+                f(*ptr);
+                f(*val);
+            }
+            Self::UnaryNeg { ty: _, operand } => {
+                f(*operand);
+            }
+            Self::UnaryNot { operand } => {
+                f(*operand);
+            }
+            Self::BinOp {
+                op: _,
+                ty: _,
+                overflow: _,
+                lhs,
+                rhs,
+            } => {
+                f(*lhs);
+                f(*rhs);
+            }
+            Self::Cmp {
+                op: _,
+                ty: _,
+                lhs,
+                rhs,
+            } => {
+                f(*lhs);
+                f(*rhs);
+            }
+            Self::Cast {
+                from: _,
+                to: _,
+                val,
+                signed: _,
+            } => {
+                f(*val);
+            }
+            Self::StructInit {
+                struct_id: _,
+                fields,
+            } => {
+                fields.iter().copied().for_each(&mut f);
+            }
+            Self::EnumInit {
+                enum_id: _,
+                variant: _,
+                fields,
+            } => {
+                fields.iter().copied().for_each(&mut f);
+            }
+            Self::EnumTag { val, enum_id: _ } => {
+                f(*val);
+            }
+            Self::EnumFieldGet {
+                val,
+                enum_id: _,
+                variant: _,
+                field_idx: _,
+            } => {
+                f(*val);
+            }
+            Self::FieldGet {
+                base,
+                struct_id: _,
+                field_idx: _,
+            } => {
+                f(*base);
+            }
+            Self::StrPtr { val } => {
+                f(*val);
+            }
+            Self::StrLen { val } => {
+                f(*val);
+            }
+            Self::Call { func_id: _, args } => {
+                args.iter().copied().for_each(&mut f);
+            }
+            Self::CallExtern { extern_id: _, args } => {
+                args.iter().copied().for_each(&mut f);
+            }
+            Self::DbgPrint {
+                label_id: _,
+                ty_name_id: _,
+                val,
+                val_ty: _,
+            } => {
+                f(*val);
+            }
+            Self::ResultOk { result_id: _, val } => {
+                val.iter().copied().for_each(&mut f);
+            }
+            Self::ResultErr { result_id: _, val } => {
+                val.iter().copied().for_each(&mut f);
+            }
+            Self::ResultTag { val, result_id: _ } => {
+                f(*val);
+            }
+            Self::ResultUnwrapOk { val, result_id: _ } => {
+                f(*val);
+            }
+            Self::ResultUnwrapErr { val, result_id: _ } => {
+                f(*val);
+            }
+            Self::SlicePtr { val } => {
+                f(*val);
+            }
+            Self::SliceLen { val } => {
+                f(*val);
+            }
+            Self::SliceIndex {
+                slice,
+                index,
+                elem_ty: _,
+            } => {
+                f(*slice);
+                f(*index);
+            }
+            Self::SliceRange {
+                base,
+                start,
+                end,
+                elem_ty: _,
+            } => {
+                f(*base);
+                start.iter().copied().for_each(&mut f);
+                end.iter().copied().for_each(&mut f);
+            }
+            Self::SliceIndexAddr {
+                slice,
+                index,
+                elem_ty: _,
+            } => {
+                f(*slice);
+                f(*index);
+            }
+            Self::SliceIndexStore {
+                slice,
+                index,
+                val,
+                elem_ty: _,
+            } => {
+                f(*slice);
+                f(*index);
+                f(*val);
+            }
+            Self::ArenaEnter {
+                region_id: _,
+                size,
+                zero_on_free: _,
+            } => {
+                f(*size);
+            }
+            Self::ArenaAlloc {
+                handle,
+                len,
+                elem_size: _,
+                elem_align: _,
+            } => {
+                f(*handle);
+                f(*len);
+            }
+            Self::ArenaConcat { handle, parts } => {
+                f(*handle);
+                parts.iter().for_each(|(_, v)| f(*v));
+            }
+            Self::ArenaCopyStr { handle, src } => {
+                f(*handle);
+                f(*src);
+            }
+            Self::ArenaExit {
+                handle,
+                region_id: _,
+                zero_on_free: _,
+            } => {
+                f(*handle);
+            }
+            Self::SlotMapNew {
+                cap,
+                elem_size: _,
+                elem_align: _,
+                zero_on_free: _,
+            } => {
+                f(*cap);
+            }
+            Self::SlotMapInsert {
+                map,
+                val,
+                elem_ty: _,
+            } => {
+                f(*map);
+                f(*val);
+            }
+            Self::SlotMapRemove { map, handle } => {
+                f(*map);
+                f(*handle);
+            }
+            Self::SlotMapGet {
+                map,
+                handle,
+                result_id: _,
+                elem_ty: _,
+            } => {
+                f(*map);
+                f(*handle);
+            }
+            Self::SlotMapLen { map } => {
+                f(*map);
+            }
+            Self::SlotMapFree { map } => {
+                f(*map);
+            }
+            Self::StrByteAt { val, index } => {
+                f(*val);
+                f(*index);
+            }
+            Self::TestFail { msg } => {
+                f(*msg);
+            }
+            Self::TestAssert { cond, msg } => {
+                f(*cond);
+                f(*msg);
+            }
+            Self::StdCall {
+                op: _,
+                args,
+                result_id: _,
+            } => {
+                args.iter().copied().for_each(&mut f);
+            }
+            Self::VecNew {
+                cap,
+                elem_size: _,
+                elem_align: _,
+            } => {
+                f(*cap);
+            }
+            Self::VecPush {
+                vec,
+                val,
+                elem_ty: _,
+            } => {
+                f(*vec);
+                f(*val);
+            }
+            Self::VecGet {
+                vec,
+                index,
+                result_id: _,
+                elem_ty: _,
+            } => {
+                f(*vec);
+                f(*index);
+            }
+            Self::VecLen { vec } => {
+                f(*vec);
+            }
+            Self::VecFree { vec } => {
+                f(*vec);
+            }
+            Self::MapNew {
+                cap,
+                key_is_str: _,
+                key_size: _,
+                val_size: _,
+                val_align: _,
+            } => {
+                f(*cap);
+            }
+            Self::MapInsert {
+                map,
+                key,
+                val,
+                key_ty: _,
+                val_ty: _,
+            } => {
+                f(*map);
+                f(*key);
+                f(*val);
+            }
+            Self::MapGet {
+                map,
+                key,
+                result_id: _,
+                key_ty: _,
+                val_ty: _,
+            } => {
+                f(*map);
+                f(*key);
+            }
+            Self::MapLen { map } => {
+                f(*map);
+            }
+            Self::MapFree { map } => {
+                f(*map);
+            }
+        }
+    }
+}
+
 /// คำสั่งปิดท้าย basic block (ต้องมีพอดี 1 ตัวต่อ block)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrTerminator {

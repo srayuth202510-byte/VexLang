@@ -8,9 +8,9 @@ use cranelift_codegen::ir::{
     AbiParam, Block as ClBlock, InstBuilder, MemFlags, Signature, SourceLoc, StackSlot,
     StackSlotData, StackSlotKind, TrapCode, Type as ClType, Value as ClValue, types,
 };
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, DataId, FuncId as ClFuncId, Linkage, Module};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use vex_diag::{Diagnostic, Severity, Span};
 use vex_ir::{
     BinOpKind, BlockId, CmpOp, EnumId, ExternId, FuncId, IrEnum, IrFunction, IrInst, IrInstKind,
@@ -428,6 +428,7 @@ where
                 builder: FunctionBuilder::new(&mut ctx.func, &mut fb_ctx),
                 blocks: BTreeMap::new(),
                 slots: BTreeMap::new(),
+                reg_locals: BTreeMap::new(),
                 values: BTreeMap::new(),
                 sret_ptr: None,
             };
@@ -993,6 +994,51 @@ fn intern_rodata<M: Module>(
 }
 
 /// สถานะตัวแปลงคำสั่ง Vex IR ของฟังก์ชันหนึ่งตัวเป็น Cranelift IR
+/// ตัวแปรที่อยู่ใน register; `str` และ slice ใช้คู่ `(ptr, len)`
+#[derive(Clone, Copy)]
+enum RegLocal {
+    Scalar(Variable),
+    Pair(Variable, Variable),
+}
+
+/// ผลของ `SlotAddr` ที่ใช้เป็นที่อยู่ของ `Load`/`Store` ชนิดเดียวกับตัวแปรเท่านั้น จับคู่กับตัวแปรของมัน
+///
+/// ตัวแปรที่ถูกส่งที่อยู่ไปที่อื่น เช่น `inout` หรือ `&x` ต้องอยู่บน stack
+fn register_slots(func: &IrFunction) -> BTreeMap<ValueId, SlotId> {
+    let types: BTreeMap<SlotId, IrType> = func.slots.iter().map(|s| (s.id, s.ty)).collect();
+    let insts = || func.blocks.iter().flat_map(|b| &b.insts);
+    let mut addrs: BTreeMap<ValueId, SlotId> = insts()
+        .filter_map(|inst| match (&inst.kind, inst.result) {
+            (IrInstKind::SlotAddr { slot }, Some(val)) => Some((val, *slot)),
+            _ => None,
+        })
+        .collect();
+
+    let mut in_memory: BTreeSet<SlotId> = BTreeSet::new();
+    let mut escape = |val: ValueId| in_memory.extend(addrs.get(&val));
+    for inst in insts() {
+        match &inst.kind {
+            IrInstKind::Load { ptr, ty } | IrInstKind::Store { ptr, ty, .. }
+                if addrs.get(ptr).and_then(|slot| types.get(slot)) == Some(ty) =>
+            {
+                if let IrInstKind::Store { val, .. } = &inst.kind {
+                    escape(*val);
+                }
+            }
+            kind => kind.for_each_operand(&mut escape),
+        }
+    }
+    for block in &func.blocks {
+        match &block.terminator {
+            Some(IrTerminator::CondBr { cond, .. }) => escape(*cond),
+            Some(IrTerminator::Ret { value, .. }) => value.iter().copied().for_each(&mut escape),
+            Some(IrTerminator::Br { .. } | IrTerminator::Panic { .. }) | None => {}
+        }
+    }
+    addrs.retain(|_, slot| !in_memory.contains(slot));
+    addrs
+}
+
 struct FnLowerer<'a, 'b, M: Module> {
     module: &'a mut M,
     ir: &'a IrModule<Verified>,
@@ -1007,6 +1053,8 @@ struct FnLowerer<'a, 'b, M: Module> {
     builder: FunctionBuilder<'b>,
     blocks: BTreeMap<BlockId, ClBlock>,
     slots: BTreeMap<SlotId, StackSlot>,
+    /// ที่อยู่จาก `SlotAddr` ของตัวแปรที่อยู่ใน register
+    reg_locals: BTreeMap<ValueId, RegLocal>,
     values: BTreeMap<ValueId, LoweredVal>,
     sret_ptr: Option<ClValue>,
 }
@@ -1099,8 +1147,12 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             self.blocks.insert(blk.id, cl_bb);
         }
 
-        // จอง stack slot สำหรับตัวแปรท้องถิ่นทั้งหมด
+        let in_regs = self.declare_reg_locals();
+        // จอง stack slot สำหรับตัวแปรที่เหลือ
         for slot in &self.func.slots {
+            if in_regs.contains(&slot.id) {
+                continue;
+            }
             let (size, align) =
                 slot.ty
                     .size_and_align_with(self.ir.structs(), self.ir.results(), self.ir.enums());
@@ -1169,6 +1221,40 @@ impl<M: Module> FnLowerer<'_, '_, M> {
 
         self.builder.seal_all_blocks();
         Ok(())
+    }
+
+    /// ประกาศตัวแปรที่เก็บใน register ได้ แล้วคืน slot ที่ไม่ต้องจองบน stack
+    fn declare_reg_locals(&mut self) -> BTreeSet<SlotId> {
+        let addrs = register_slots(self.func);
+        let used: BTreeSet<SlotId> = addrs.values().copied().collect();
+        let mut locals: BTreeMap<SlotId, RegLocal> = BTreeMap::new();
+        let mut next = 0;
+        let mut declare = |builder: &mut FunctionBuilder<'_>, ty| {
+            let var = Variable::from_u32(next);
+            next += 1;
+            builder.declare_var(var, ty);
+            var
+        };
+        for slot in &self.func.slots {
+            if !used.contains(&slot.id) {
+                continue;
+            }
+            let local = if matches!(slot.ty, IrType::Str | IrType::Slice) {
+                let ptr = declare(&mut self.builder, self.ptr_ty);
+                RegLocal::Pair(ptr, declare(&mut self.builder, self.ptr_ty))
+            } else if let Some(ty) = scalar_cl_type(slot.ty, self.ptr_ty) {
+                RegLocal::Scalar(declare(&mut self.builder, ty))
+            } else {
+                continue;
+            };
+            locals.insert(slot.id, local);
+        }
+        for (addr, slot) in addrs {
+            if let Some(local) = locals.get(&slot) {
+                self.reg_locals.insert(addr, *local);
+            }
+        }
+        locals.into_keys().collect()
     }
 
     /// คืน `(ptr, len)` ของข้อมูล rodata ที่ intern ไว้
@@ -1397,6 +1483,8 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         span: &Span,
     ) -> Result<(), Box<Diagnostic>> {
         let panic_bb = self.builder.create_block();
+        // วางโค้ดรายงานไว้นอกลูป
+        self.builder.set_cold_block(panic_bb);
         let cont_bb = self.builder.create_block();
         self.builder
             .ins()
@@ -1514,6 +1602,14 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 let len_val = self.builder.ins().iconst(self.ptr_ty, len as i64);
                 LoweredVal::Str(ptr, len_val)
             }
+            // ไม่มีที่อยู่จริง; ถ้ามีคำสั่งอื่นใช้ค่านี้ `val()` จะคืน error แทนการสร้างโค้ดผิด
+            IrInstKind::SlotAddr { .. }
+                if inst
+                    .result
+                    .is_some_and(|r| self.reg_locals.contains_key(&r)) =>
+            {
+                return Ok(());
+            }
             IrInstKind::SlotAddr { slot } => {
                 let Some(&ss) = self.slots.get(slot) else {
                     return Err(backend_err(
@@ -1543,10 +1639,41 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 LoweredVal::Scalar(addr)
             }
             IrInstKind::Load { ptr, ty } => {
+                if let Some(local) = self.reg_locals.get(ptr).copied() {
+                    let val = match local {
+                        RegLocal::Scalar(var) => LoweredVal::Scalar(self.builder.use_var(var)),
+                        RegLocal::Pair(p, l) => {
+                            LoweredVal::Str(self.builder.use_var(p), self.builder.use_var(l))
+                        }
+                    };
+                    if let Some(r) = inst.result {
+                        self.values.insert(r, val);
+                    }
+                    return Ok(());
+                }
                 let p = self.scalar(*ptr, &inst.span)?;
                 self.emit_load_ty(p, *ty, &inst.span)?
             }
             IrInstKind::Store { ptr, val, ty } => {
+                if let Some(local) = self.reg_locals.get(ptr).copied() {
+                    match (local, self.val(*val, &inst.span)?) {
+                        (RegLocal::Scalar(var), LoweredVal::Scalar(v)) => {
+                            self.builder.def_var(var, v);
+                        }
+                        (RegLocal::Pair(p, l), LoweredVal::Str(new_p, new_l)) => {
+                            self.builder.def_var(p, new_p);
+                            self.builder.def_var(l, new_l);
+                        }
+                        _ => {
+                            return Err(backend_err(
+                                &inst.span,
+                                format!("mismatched value for local of type `{ty:?}`"),
+                                format!("ชนิดของค่าไม่ตรงกับตัวแปรชนิด `{ty:?}`"),
+                            ));
+                        }
+                    }
+                    return Ok(());
+                }
                 let p = self.scalar(*ptr, &inst.span)?;
                 let v = self.val(*val, &inst.span)?;
                 self.emit_store_ty(p, v, *ty, &inst.span)?;
@@ -3888,5 +4015,50 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// เฉพาะตัวแปรที่ไม่มีใครถือที่อยู่จึงอยู่ใน register ได้
+    #[test]
+    fn locals_whose_address_is_used_stay_in_memory() {
+        let src = r#"package main
+type P struct {
+    x i64
+}
+func bump(inout n i64) {
+    n += 1
+}
+func main() i32 {
+    var count i64 = 0
+    var name str = "a"
+    var shared i64 = 0
+    var point P = P { x: 1 }
+    for count < 3 {
+        count += 1
+        name = "b"
+        bump(inout shared)
+        point.x += count
+    }
+    return i32(shared + point.x)
+}
+"#;
+        let tokens = vex_lexer::tokenize("regs.vex", src).unwrap();
+        let ast = vex_parser::parse("regs.vex", &tokens).unwrap();
+        let typed = vex_sema::check(ast).unwrap();
+        let ir = vex_ir::lower(typed).unwrap();
+        let main = ir.functions().iter().find(|f| f.name == "main").unwrap();
+        let kept: BTreeSet<SlotId> = register_slots(main).into_values().collect();
+        let in_register = |name: &str| {
+            let slot = main.slots.iter().find(|s| s.name == name).unwrap();
+            kept.contains(&slot.id)
+        };
+        assert!(in_register("count"));
+        assert!(in_register("name"));
+        assert!(!in_register("shared"));
+        assert!(!in_register("point"));
     }
 }

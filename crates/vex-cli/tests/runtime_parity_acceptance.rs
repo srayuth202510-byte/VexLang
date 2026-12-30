@@ -880,6 +880,115 @@ fn printing_keeps_order_with_c_functions() {
     assert_eq!(run.stdout, "1\n2\n3\n4\n5\n6\nfirst\n65\nsecond\n7\n");
 }
 
+/// ค่าของตัวแปรต้องถูกหลังผ่านลูป, สาขา, `defer`, `inout` และชื่อซ้ำ ไม่ว่าอยู่ใน register หรือบน stack
+#[test]
+fn locals_keep_their_values_across_control_flow() {
+    let dir = TempDir::new("locals");
+    let file = Path::new("locals.vex");
+    let src = r#"package main
+use std/io
+type P struct {
+    x i64
+    name str
+}
+func bump(inout n i64, by i64) bool {
+    n += by
+    return n > 5
+}
+func swap(inout a str, inout b str) {
+    t := a
+    a = b
+    b = t
+}
+func fib(n i64) i64 {
+    var a i64 = 0
+    var b i64 = 1
+    for var i i64 = 0; i < n; i += 1 {
+        next := a + b
+        a = b
+        b = next
+    }
+    return a
+}
+func pick(xs []i64, stop i64) i64 {
+    var last i64 = -1
+    for var i usize = 0; i < xs.len; i += 1 {
+        if xs[i] == 2 { continue }
+        if xs[i] == stop { break }
+        last = xs[i]
+    }
+    return last
+}
+func deferred() i64 {
+    var n i64 = 1
+    defer io.println("defer ", n)
+    n = 10
+    if n > 5 {
+        n += 1
+        return n
+    }
+    return 0
+}
+func main() i32 {
+    var n i64 = 3
+    var hits i64 = 0
+    if n > 100 && bump(inout n, 100) { hits += 1 }
+    if n == 3 || bump(inout n, 100) { hits += 10 }
+    for !bump(inout n, 1) { hits += 100 }
+    io.println(n, " ", hits)
+    var a str = "ก"
+    var b str = "ข"
+    swap(inout a, inout b)
+    for var i i32 = 0; i < 3; i += 1 {
+        c := a
+        a = b
+        b = c
+    }
+    io.println(a, b)
+    x := 1
+    if x == 1 {
+        x := 2.5
+        var half f32 = 0.5
+        for half < 3.0 { half = half * 2.0 }
+        io.println(x, " ", half)
+    }
+    io.println(x, " ", fib(50))
+    var p = P { x: 1, name: "p" }
+    var q = p
+    q.x += 41
+    p = q
+    q.x = 0
+    io.println(p.x, p.name, q.x)
+    var small u8 = 250
+    for small != 4 { small = small +% 1 }
+    @arena(1KB) {
+        var xs []i64 = arena_alloc(4)
+        for var i usize = 0; i < xs.len; i += 1 { xs[i] = i64(i) }
+        var view []i64 = xs
+        view = view[1:4]
+        view[0] = 9
+        io.println(small, " ", xs[1], view.len, " ", pick(xs, 3), pick(xs[2:4], 7))
+    }
+    io.println(deferred())
+    return 0
+}
+"#;
+    must(std::fs::write(dir.0.join(file), src), "write");
+    let (run, native) = both(&dir.0, file, case("locals", &[], ""));
+    assert_eq!(run, native);
+    let release = observe(
+        Command::new(env!("CARGO_BIN_EXE_vex"))
+            .args(["run", "--release", "locals.vex"])
+            .current_dir(&dir.0),
+        b"",
+    );
+    assert_eq!(run.stdout, release.stdout);
+    assert_eq!(
+        run.stdout, "6 210\nกข\n2.5 4.0\n1 12586269025\n42p0\n4 93 93\ndefer 11\n11\n",
+        "{run:?}"
+    );
+}
+
 /// `Map` ต้องหาเจอทุก key หลังขยายหลายรอบ และเวลาต้องไม่โตเป็นกำลังสองของจำนวน key (`BUG-034`)
 #[test]
 fn big_maps_find_every_key_quickly() {
