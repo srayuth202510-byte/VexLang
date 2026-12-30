@@ -310,7 +310,7 @@ fn p3_m3_graph_builds_module_and_call_graphs_and_rejects_cycles() {
     write_file(
         &dir.join("main.vex"),
         r#"package main
-import "math"
+use math
 extern "C" {
     func puts(s *const u8) i32
 }
@@ -353,8 +353,8 @@ pub func main() i32 {
 
     // Circular import fails closed with ok:false, E0230, and non-empty cycles
     let cdir = fresh_dir("graph_cycle");
-    write_file(&cdir.join("a.vex"), "package a\nimport \"b\"\n");
-    write_file(&cdir.join("b.vex"), "package b\nimport \"a\"\n");
+    write_file(&cdir.join("a.vex"), "package a\nuse b\n");
+    write_file(&cdir.join("b.vex"), "package b\nuse a\n");
     let g_cyc = run(&["graph", path_str(&cdir.join("a.vex")), "--json"]);
     assert_eq!(g_cyc.status.code(), Some(1));
     let cjson = String::from_utf8_lossy(&g_cyc.stdout);

@@ -41,7 +41,7 @@ pub struct ContractClause {
     pub span: Span,
 }
 
-/// คำสั่ง import ระดับไฟล์ (`import "path"`)
+/// คำสั่งใช้โมดูลระดับไฟล์ (`use path/name`, `D-027`)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportDecl {
     pub path: String,

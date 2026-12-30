@@ -121,8 +121,8 @@ pub func ตรวจสอบโทเคน(path str) Result[bool, str] {
 ```vex
 package billing_test
 
-import "billing"
-import "std/testing"
+use billing
+use std/testing
 
 func Testคำนวณยอดสุทธิ(inout t testing.T) {
     ตะกร้า := []billing.รายการสินค้า{

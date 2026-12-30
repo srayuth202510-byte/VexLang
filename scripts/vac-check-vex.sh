@@ -22,7 +22,7 @@ golden_repo() {
     git -C "$repo" init -q || return 1
     printf 'name = "golden"\nversion = "0.1.0"\ncapabilities = ["ffi", "unsafe"]\n' >"$repo/vex.toml"
     printf 'package calc\npub func add(a i64, b i64) i64 { return a + b }\n' >"$repo/calc.vex"
-    printf 'package calc_test\nimport "calc"\nimport "std/testing"\nfunc TestAdd(inout t testing.T) {\n    t.eq(calc.add(1, 2), 3)\n}\n' >"$repo/calc_test.vex"
+    printf 'package calc_test\nuse calc\nuse std/testing\nfunc TestAdd(inout t testing.T) {\n    t.eq(calc.add(1, 2), 3)\n}\n' >"$repo/calc_test.vex"
     golden_commit "$repo" base || return 1
     printf 'func TestAddNegative(inout t testing.T) {\n    t.eq(calc.add(-1, 1), 0)\n}\n' >>"$repo/calc_test.vex"
     golden_commit "$repo" head
@@ -69,7 +69,7 @@ isolation_repo() {
     cat >"$repo/box_test.vex" <<VEX
 package box_test
 
-import "std/testing"
+use std/testing
 
 extern "C" {
     func open(path *const u8, flags i32, ...) i32

@@ -849,8 +849,13 @@ mod tests {
         );
 
         assert_eq!(
-            kinds("import enum"),
-            vec![TokenKind::KwImport, TokenKind::KwEnum, TokenKind::Eof]
+            kinds("use import enum"),
+            vec![
+                TokenKind::KwUse,
+                TokenKind::KwImport,
+                TokenKind::KwEnum,
+                TokenKind::Eof
+            ]
         );
         for reserved in ["interface", "switch", "case", "default", "range"] {
             let err = tokenize("res.vex", reserved).unwrap_err();

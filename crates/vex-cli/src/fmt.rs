@@ -168,7 +168,7 @@ fn is_word_like(kind: &TokenKind) -> bool {
             | TokenKind::KwInout
             | TokenKind::KwMove
             | TokenKind::KwDefer
-            | TokenKind::KwImport
+            | TokenKind::KwUse
             | TokenKind::KwEnum
             | TokenKind::Ident(_)
             | TokenKind::IntLit(_)
@@ -413,6 +413,19 @@ pub fn format_source(path: &str, bytes: &[u8]) -> Result<String, Box<Diagnostic>
         }
     }
 
+    // `use a/b/c` ต้องติดกัน ต่างจาก `/` ที่เป็นการหาร (`D-027`)
+    let mut in_use_path = vec![false; real.len()];
+    let mut after_use = false;
+    for (idx, pair) in real.windows(2).enumerate() {
+        if pair[0].kind == TokenKind::KwUse {
+            after_use = true;
+        } else if after_use && pair[0].byte_end == pair[1].byte_start {
+            in_use_path[idx + 1] = pair[1].kind != TokenKind::Semi;
+        } else {
+            after_use = false;
+        }
+    }
+
     let mut out = String::with_capacity(src.len() + 64);
     let mut indent_level: usize = 0;
     let mut inline_brace_depth: usize = 0;
@@ -584,7 +597,7 @@ pub fn format_source(path: &str, bytes: &[u8]) -> Result<String, Box<Diagnostic>
         } else {
             prev_tok.is_some() && !out.ends_with('\n') && !out.ends_with(' ')
         };
-        if can_space && needs_space_before(&space_ctx) {
+        if can_space && !in_use_path[idx] && needs_space_before(&space_ctx) {
             out.push(' ');
         }
 
@@ -666,6 +679,17 @@ mod tests {
             Ok(s) => s,
             Err(e) => panic!("format failed: {}", e.message_en),
         }
+    }
+
+    #[test]
+    fn use_paths_stay_contiguous_while_division_is_spaced() {
+        let out = fmt(
+            "package main\nuse   std/io;use lib/ก/math // note\nfunc f(a i64) i64 { return a/2 }\n",
+        );
+        assert!(out.contains("use std/io;"), "{out}");
+        assert!(out.contains("use lib/ก/math // note\n"), "{out}");
+        assert!(out.contains("a / 2"), "{out}");
+        assert_eq!(fmt(&out), out);
     }
 
     #[test]

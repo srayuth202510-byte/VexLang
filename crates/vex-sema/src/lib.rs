@@ -241,7 +241,7 @@ impl Checker {
         }
     }
 
-    /// ตรวจ capability สำหรับ `import "std/..."` แบบ fail-closed (`D-019`, `D-022`)
+    /// ตรวจ capability สำหรับ `use std/...` แบบ fail-closed (`D-019`, `D-022`)
     fn check_imports(&mut self, imports: &[vex_parser::ImportDecl]) {
         for imp in imports {
             if let Some(std_name) = imp.path.strip_prefix("std/") {
@@ -2913,7 +2913,7 @@ impl Checker {
             return None;
         };
 
-        // built-in constructor `vec_new(cap)` / `map_new(cap)` เมื่อ `import "std/collections"`
+        // built-in constructor `vec_new(cap)` / `map_new(cap)` เมื่อ `use std/collections`
         if name == "vec_new" && self.imported_std.contains("collections") {
             return self.check_vec_new(args, expected, span);
         }
@@ -3706,8 +3706,8 @@ impl Checker {
                 "E0201",
                 "missing_std_import",
                 span.clone(),
-                format!("module `std/{module}` is not imported (add `import \"std/{module}\"`)"),
-                format!("ยังไม่ได้นำเข้า `std/{module}` (เพิ่ม `import \"std/{module}\"`)"),
+                format!("module `std/{module}` is not imported (add `use std/{module}`)"),
+                format!("ยังไม่ได้นำเข้า `std/{module}` (เพิ่ม `use std/{module}`)"),
             );
             return None;
         }

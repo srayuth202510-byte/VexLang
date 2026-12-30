@@ -117,7 +117,7 @@ fn vexctl_drives_a_real_project() {
     );
     project.write(
         "demo_test.vex",
-        "package demo_test\nimport \"std/testing\"\nfunc TestOk(inout t testing.T) { t.eq(1, 1) }\n",
+        "package demo_test\nuse std/testing\nfunc TestOk(inout t testing.T) { t.eq(1, 1) }\n",
     );
     let run = |args: &[&str]| {
         output(
@@ -149,7 +149,7 @@ fn vexctl_drives_a_real_project() {
     );
     project.write(
         "demo_test.vex",
-        "package demo_test\nimport \"std/testing\"\nfunc TestBad(inout t testing.T) { t.eq(1, 2) }\n",
+        "package demo_test\nuse std/testing\nfunc TestBad(inout t testing.T) { t.eq(1, 2) }\n",
     );
     assert_eq!(run(&["ci", p]).status.code(), Some(1));
     assert!(!project.0.join("target/demo").exists());

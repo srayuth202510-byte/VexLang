@@ -72,7 +72,7 @@ fn bug007_t_eq_enum_payload_and_nested() {
     write_file(
         &diff_int,
         r#"package eqdemo
-import "std/testing"
+use std/testing
 
 type Value enum {
     Int(i64)
@@ -99,7 +99,7 @@ func TestDiffInt(inout t testing.T) {
     write_file(
         &diff_str,
         r#"package eqdemo
-import "std/testing"
+use std/testing
 
 type Value enum {
     Int(i64)
@@ -126,7 +126,7 @@ func TestDiffText(inout t testing.T) {
     write_file(
         &equal_ok,
         r#"package eqdemo
-import "std/testing"
+use std/testing
 
 type Inner enum {
     Num(i64)
@@ -162,7 +162,7 @@ func TestNestedDiffFails(inout t testing.T) {
     write_file(
         &non_cmp,
         r#"package eqdemo
-import "std/testing"
+use std/testing
 
 type Point struct {
     x i64
@@ -338,8 +338,8 @@ fn bug009_os_exit_inside_vex_test_fails_closed_with_json() {
     write_file(
         &test_file,
         r#"package exitdemo
-import "std/os"
-import "std/testing"
+use std/os
+use std/testing
 
 func helper_exit() {
     os.exit(i32(0))
@@ -397,12 +397,13 @@ fn bug010_locked_rejects_target_hidden_and_parent_imports() {
     );
 
     let cases = [
-        ("target_dep", "import \"dep/target/evil\"\n"),
-        ("target_rel", "import \"dep/target/evil.vex\"\n"),
-        ("hidden_dep", "import \"dep/.hidden/secret\"\n"),
-        ("parent_esc", "import \"../outside\"\n"),
+        ("target_dep", "use dep/target/evil\n", "E0201"),
+        // สามแบบนี้เขียนด้วย `use` ไม่ได้ตั้งแต่ไวยากรณ์ (`D-027`)
+        ("target_rel", "use dep/target/evil.vex\n", "E0151"),
+        ("hidden_dep", "use dep/.hidden/secret\n", "E0151"),
+        ("parent_esc", "use ../outside\n", "E0151"),
     ];
-    for (name, imp) in cases {
+    for (name, imp, code) in cases {
         let entry = dir.join(format!("{name}.vex"));
         write_file(
             &entry,
@@ -411,7 +412,7 @@ fn bug010_locked_rejects_target_hidden_and_parent_imports() {
         let out = run(&["check", path_str(&entry)]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{name}: {stderr}");
-        assert!(stderr.contains("E0201"), "{name}: {stderr}");
+        assert!(stderr.contains(code), "{name}: {stderr}");
     }
 
     // Direct local target/ import also forbidden
@@ -422,7 +423,7 @@ fn bug010_locked_rejects_target_hidden_and_parent_imports() {
     let local_target = dir.join("local_target.vex");
     write_file(
         &local_target,
-        "package main\nimport \"target/local_evil\"\npub func main() i32 { return 0 }\n",
+        "package main\nuse target/local_evil\npub func main() i32 { return 0 }\n",
     );
     let out = run(&["check", path_str(&local_target)]);
     assert_eq!(out.status.code(), Some(1));
@@ -436,7 +437,7 @@ fn bug010_locked_rejects_target_hidden_and_parent_imports() {
         let sym_entry = dir.join("sym_entry.vex");
         write_file(
             &sym_entry,
-            "package main\nimport \"dep/escape_link\"\npub func main() i32 { return 0 }\n",
+            "package main\nuse dep/escape_link\npub func main() i32 { return 0 }\n",
         );
         let out = run(&["check", path_str(&sym_entry)]);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -454,7 +455,7 @@ fn bug011_vec_map_slotmap_return_move_and_reassign_no_double_free() {
     write_file(
         &src,
         r#"package main
-import "std/collections"
+use std/collections
 
 func make_vec(seed i64) Vec[i64] {
     var v Vec[i64] = vec_new(usize(4))
@@ -572,8 +573,8 @@ fn bug012_aot_and_jit_io_read_line_long_thai_utf8_and_eof() {
     write_file(
         &src,
         r#"package main
-import "std/io"
-import "std/text"
+use std/io
+use std/text
 
 func read_and_echo() Result[i32, str] {
     s := io.read_line()?
@@ -659,7 +660,7 @@ fn bug013_imported_module_cannot_access_root_private_symbols() {
     );
     write_file(
         &sub1.join("main.vex"),
-        "package main\nimport \"helper\"\nfunc root_secret() i64 { return 99 }\npub func main() i32 { _ = helper.run(); return 0 }\n",
+        "package main\nuse helper\nfunc root_secret() i64 { return 99 }\npub func main() i32 { _ = helper.run(); return 0 }\n",
     );
     let out = run(&["check", path_str(&sub1.join("main.vex"))]);
     assert_eq!(out.status.code(), Some(1));
@@ -677,7 +678,7 @@ fn bug013_imported_module_cannot_access_root_private_symbols() {
     );
     write_file(
         &sub2.join("main.vex"),
-        "package main\nimport \"helper\"\ntype SecretBox struct { v i64 }\npub func main() i32 { _ = helper.run(); return 0 }\n",
+        "package main\nuse helper\ntype SecretBox struct { v i64 }\npub func main() i32 { _ = helper.run(); return 0 }\n",
     );
     let out = run(&["check", path_str(&sub2.join("main.vex"))]);
     assert_eq!(out.status.code(), Some(1));
@@ -695,7 +696,7 @@ fn bug013_imported_module_cannot_access_root_private_symbols() {
     );
     write_file(
         &sub3.join("main.vex"),
-        "package main\nimport \"helper\"\ntype SecretKind enum { A; B }\npub func main() i32 { _ = helper.run(); return 0 }\n",
+        "package main\nuse helper\ntype SecretKind enum { A; B }\npub func main() i32 { _ = helper.run(); return 0 }\n",
     );
     let out = run(&["check", path_str(&sub3.join("main.vex"))]);
     assert_eq!(out.status.code(), Some(1));
@@ -713,7 +714,7 @@ fn bug013_imported_module_cannot_access_root_private_symbols() {
     );
     write_file(
         &sub4.join("main.vex"),
-        "package main\nimport \"helper\"\nextern \"C\" { func abs(x i32) i32 }\npub func main() i32 { return helper.run() }\n",
+        "package main\nuse helper\nextern \"C\" { func abs(x i32) i32 }\npub func main() i32 { return helper.run() }\n",
     );
     let out = run(&["check", path_str(&sub4.join("main.vex"))]);
     assert_eq!(out.status.code(), Some(1));
@@ -739,7 +740,7 @@ fn bug014_vex_graph_preserves_same_basename_files_in_different_dirs() {
     );
     write_file(
         &dir.join("main.vex"),
-        "package main\nimport \"a/util\"\npub func main() i32 { _ = util.val(); return 0 }\n",
+        "package main\nuse a/util\npub func main() i32 { _ = util.val(); return 0 }\n",
     );
 
     let out = run(&["graph", path_str(&dir), "--format=json"]);
@@ -765,7 +766,7 @@ fn bug022_imported_module_must_be_a_vex_file() {
     let entry = dir.join("main.vex");
     write_file(
         &entry,
-        "package main\nimport \"calc\"\npub func main() i32 {\n    _ = calc.one()\n    return 0\n}\n",
+        "package main\nuse calc\npub func main() i32 {\n    _ = calc.one()\n    return 0\n}\n",
     );
     let manifest = |dep: &str| {
         write_file(

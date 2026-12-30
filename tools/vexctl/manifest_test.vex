@@ -1,7 +1,7 @@
 package manifest_test
 
-import "manifest"
-import "std/testing"
+use manifest
+use std/testing
 
 func fill(inout dst []u8, s str) {
     for var i usize = 0; i < s.len; i = i + usize(1) {

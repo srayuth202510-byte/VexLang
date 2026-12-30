@@ -1239,7 +1239,7 @@ pub func id[T](v T) T { return v }
             0,
             "main.vex",
             r#"package main
-import "math"
+use math
 func helper() i64 { return 99 }
 pub func main() i32 {
     p := math.Point { x: 1, y: 2 }
@@ -1278,7 +1278,7 @@ func internal() i64 { return 1 }
         let call_priv = parse_unit(
             0,
             "main.vex",
-            "package main\nimport \"lib\"\nfunc main() i32 { return i32(lib.internal()) }\n",
+            "package main\nuse lib\nfunc main() i32 { return i32(lib.internal()) }\n",
             &[("lib", 1)],
         );
         let errs = merge_modules(&[call_priv, lib.clone()]).unwrap_err();
@@ -1288,7 +1288,7 @@ func internal() i64 { return 1 }
         let type_priv = parse_unit(
             0,
             "main.vex",
-            "package main\nimport \"lib\"\nfunc f(h lib.Hidden) i64 { return h.x }\n",
+            "package main\nuse lib\nfunc f(h lib.Hidden) i64 { return h.x }\n",
             &[("lib", 1)],
         );
         let errs = merge_modules(&[type_priv, lib.clone()]).unwrap_err();
@@ -1298,7 +1298,7 @@ func internal() i64 { return 1 }
         let enum_priv = parse_unit(
             0,
             "main.vex",
-            "package main\nimport \"lib\"\nfunc main() i32 { s := lib.Secret.A; return i32(s.tag) }\n",
+            "package main\nuse lib\nfunc main() i32 { s := lib.Secret.A; return i32(s.tag) }\n",
             &[("lib", 1)],
         );
         let errs = merge_modules(&[enum_priv, lib.clone()]).unwrap_err();
@@ -1308,7 +1308,7 @@ func internal() i64 { return 1 }
         let field_priv = parse_unit(
             0,
             "main.vex",
-            "package main\nimport \"lib\"\nfunc f(a lib.Account) i64 { return a.secret }\n",
+            "package main\nuse lib\nfunc f(a lib.Account) i64 { return a.secret }\n",
             &[("lib", 1)],
         );
         let merged = merge_modules(&[field_priv, lib]).unwrap();
@@ -1328,19 +1328,19 @@ func internal() i64 { return 1 }
         let a = parse_unit(
             1,
             "a.vex",
-            "package a\nimport \"common\"\npub func make(v i64) common.Item { return common.Item { v: v } }\n",
+            "package a\nuse common\npub func make(v i64) common.Item { return common.Item { v: v } }\n",
             &[("common", 3)],
         );
         let b = parse_unit(
             2,
             "b.vex",
-            "package b\nimport \"common\"\npub func read(it common.Item) i64 { return it.v }\n",
+            "package b\nuse common\npub func read(it common.Item) i64 { return it.v }\n",
             &[("common", 3)],
         );
         let root = parse_unit(
             0,
             "main.vex",
-            "package main\nimport \"a\"\nimport \"b\"\npub func main() i32 { return i32(b.read(a.make(0))) }\n",
+            "package main\nuse a\nuse b\npub func main() i32 { return i32(b.read(a.make(0))) }\n",
             &[("a", 1), ("b", 2)],
         );
         let merged = merge_modules(&[root, a, b, common]).unwrap();
@@ -1352,13 +1352,13 @@ func internal() i64 { return 1 }
         let helper = parse_unit(
             1,
             "helper.vex",
-            "package helper\nimport \"std/os\"\npub func ping() i32 { return 0 }\n",
+            "package helper\nuse std/os\npub func ping() i32 { return 0 }\n",
             &[],
         );
         let root = parse_unit(
             0,
             "main.vex",
-            "package main\nimport \"helper\"\npub func main() i32 { return helper.ping() }\n",
+            "package main\nuse helper\npub func main() i32 { return helper.ping() }\n",
             &[("helper", 1)],
         );
         let merged = merge_modules(&[root, helper]).unwrap();

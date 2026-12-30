@@ -658,7 +658,7 @@ func main() i32 {
     #[test]
     fn verifier_rejects_std_call_with_wrong_argument_types_or_count() {
         let src = r#"package main
-import "std/text"
+use std/text
 func main() i32 {
     _ = text.grapheme_next("ab", 0)
     return 0

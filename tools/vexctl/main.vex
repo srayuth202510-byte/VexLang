@@ -1,8 +1,8 @@
 package main
 
-import "manifest"
-import "std/io"
-import "std/os"
+use manifest
+use std/io
+use std/os
 
 extern "C" {
     func chdir(path *const u8) i32

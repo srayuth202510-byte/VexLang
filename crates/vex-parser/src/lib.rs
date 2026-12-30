@@ -14,7 +14,7 @@ pub use ast::{
 };
 
 use std::marker::PhantomData;
-use vex_diag::{Diagnostic, Severity, Span};
+use vex_diag::{Diagnostic, Severity, Span, SuggestedEdit};
 use vex_lexer::{Token, TokenKind};
 
 /// สถานะของ AST ที่ยังไม่ผ่านการตรวจ type และ ownership
@@ -134,6 +134,16 @@ fn parse_error(
         message_th: message_th.into(),
         suggested_edits: Vec::new(),
     })
+}
+
+/// ตรวจด้วย lexer/parser จริงว่า `use <path>` อ่านกลับได้ path เดิม
+fn is_use_path(path: &str) -> bool {
+    let file = "use-path";
+    vex_lexer::tokenize(file, &format!("package p\nuse {path}\n"))
+        .and_then(|tokens| parse(file, &tokens))
+        .is_ok_and(|ast| {
+            ast.decls.is_empty() && matches!(ast.imports.as_slice(), [only] if only.path == path)
+        })
 }
 
 /// แปลง token stream เป็น `Ast<Unchecked>` (fail-closed เมื่อ stream ว่าง, ไม่มี `Eof`, หรือ syntax ผิด)
@@ -282,26 +292,14 @@ impl<'a> Parser<'a> {
         self.expect_term()?;
 
         let mut imports = Vec::new();
-        while self.check(&TokenKind::KwImport) {
-            let kw = self.bump();
-            let tok = self.current();
-            let TokenKind::StrLit(path) = &tok.kind else {
-                return Err(parse_error(
-                    "E0151",
-                    "syntax_error",
-                    tok.span.clone(),
-                    "expected string literal after `import`",
-                    "คาดว่าจะพบสตริง path หลัง `import`",
-                ));
-            };
-            let path = path.clone();
-            let end = tok.span.clone();
-            let _ = self.bump();
-            self.expect_term()?;
-            imports.push(ImportDecl {
-                path,
-                span: merge_span(&kw.span, &end),
-            });
+        loop {
+            if self.check(&TokenKind::KwImport) {
+                return Err(self.legacy_import_error());
+            }
+            if !self.check(&TokenKind::KwUse) {
+                break;
+            }
+            imports.push(self.parse_use()?);
         }
 
         let mut decls = Vec::new();
@@ -322,6 +320,59 @@ impl<'a> Parser<'a> {
             span: file_span,
             _state: PhantomData,
         })
+    }
+
+    /// อ่าน `use IDENT ('/' IDENT)*` (`D-027`) · ทุกส่วนต้องติดกัน จึงแยกจากการหารได้ชัดเจน
+    fn parse_use(&mut self) -> Result<ImportDecl, Box<Diagnostic>> {
+        let kw = self.bump();
+        let (mut path, mut end) = self.expect_ident("module name after `use`")?;
+        while self.check(&TokenKind::Slash) {
+            let slash = self.bump();
+            let (name, span) = self.expect_ident("module name after `/`")?;
+            if end.byte_end != slash.span.byte_start || slash.span.byte_end != span.byte_start {
+                return Err(parse_error(
+                    "E0151",
+                    "syntax_error",
+                    slash.span.clone(),
+                    "module path must not contain spaces",
+                    "ห้ามเว้นวรรคใน path ของโมดูล",
+                ));
+            }
+            path.push('/');
+            path.push_str(&name);
+            end = span;
+        }
+        self.expect_term()?;
+        Ok(ImportDecl {
+            path,
+            span: merge_span(&kw.span, &end),
+        })
+    }
+
+    /// `import "path"` ถูกแทนด้วย `use path` (`D-027`) · เสนอการแก้เมื่อ path เขียนแบบใหม่ได้จริง
+    fn legacy_import_error(&mut self) -> Box<Diagnostic> {
+        let kw = self.bump();
+        let tok = self.current();
+        let mut diag = parse_error(
+            "E0151",
+            "legacy_import",
+            kw.span.clone(),
+            "`import \"path\"` was replaced by `use path` (without quotes)",
+            "`import \"path\"` เปลี่ยนเป็น `use path` แล้ว (ไม่มีเครื่องหมายคำพูด)",
+        );
+        if let TokenKind::StrLit(raw) = &tok.kind {
+            let path = raw.strip_suffix(".vex").unwrap_or(raw);
+            let span = merge_span(&kw.span, &tok.span);
+            if is_use_path(path) {
+                diag.suggested_edits.push(SuggestedEdit {
+                    span: span.clone(),
+                    replacement: format!("use {path}"),
+                    description: "replace `import` with `use`".to_string(),
+                });
+            }
+            diag.span = Some(span);
+        }
+        diag
     }
 
     /// อ่านประกาศระดับบนสุด: `pub? func`, `pub? type ... struct`, หรือ `extern "..." { ... }`
@@ -1997,7 +2048,7 @@ func work(xs []u8, m SlotMap[u64], h Handle[u64]) Result[u64, str] {
     #[test]
     fn parses_user_defined_generics_enums_imports_and_contracts() {
         let src = r#"package main
-import "std/text"
+use std/text
 type Box[T] struct { val T }
 type Shape enum {
     Unit
@@ -2227,5 +2278,69 @@ func main() Result[i64, str] {
         };
         assert!(matches!(callee.kind, ExprKind::Field { .. }));
         assert_eq!(args.len(), 1);
+    }
+
+    #[test]
+    fn use_paths_are_contiguous_identifiers() {
+        let ast = parse_src("package main\nuse std/io // note\nuse ภาษี/อัตรา; use calc\n").unwrap();
+        let paths: Vec<&str> = ast.imports().iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, ["std/io", "ภาษี/อัตรา", "calc"]);
+        assert_eq!(ast.imports()[0].span.byte_start, 13);
+        assert_eq!(ast.imports()[0].span.byte_end, 23);
+
+        for bad in [
+            "use",
+            "use \"std/io\"",
+            "use /etc/x",
+            "use ../x",
+            "use ./x",
+            "use a/../b",
+            "use a/.hidden/b",
+            "use a//b/",
+            "use a/",
+            "use a / b",
+            "use a/ b",
+            "use a /b",
+            "use a/*c*//b",
+            "use a.vex",
+            "use a-b",
+            "use a/move",
+            "use a b",
+        ] {
+            let res = parse_src(&format!("package main\n{bad}\nfunc f() {{}}\n"));
+            if bad == "use a//b/" {
+                // `//` เริ่มคอมเมนต์ จึงเหลือแค่ `use a`
+                assert_eq!(res.unwrap().imports()[0].path, "a");
+            } else {
+                assert_eq!(res.unwrap_err().code, "E0151", "{bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_import_is_rejected_with_a_working_edit() {
+        for (path, edit) in [
+            ("std/io", Some("use std/io")),
+            ("lib/math.vex", Some("use lib/math")),
+            ("../x", None),
+            ("a-b", None),
+            ("a // b", None),
+            ("a\\nuse b", None),
+            ("", None),
+        ] {
+            let src = format!("package main\nimport \"{path}\"\n");
+            let err = parse_src(&src).unwrap_err();
+            assert_eq!((err.code, err.kind), ("E0151", "legacy_import"), "{path}");
+            assert_eq!(
+                err.suggested_edits.first().map(|e| e.replacement.as_str()),
+                edit,
+                "{path}"
+            );
+            if let Some(e) = err.suggested_edits.first() {
+                let mut fixed = src.clone();
+                fixed.replace_range(e.span.byte_start..e.span.byte_end, &e.replacement);
+                assert_eq!(parse_src(&fixed).unwrap().imports().len(), 1, "{fixed}");
+            }
+        }
     }
 }

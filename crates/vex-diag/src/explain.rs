@@ -317,8 +317,8 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         title_th: "พบการ import โมดูลเป็นวงจร (circular dependency)",
         summary_en: "Vex forbids circular dependencies between modules (`D-018`). Break the cycle by extracting shared types or helpers into a third module.",
         summary_th: "Vex ห้าม circular dependency ระหว่างโมดูล (`D-018`) ให้แยกชนิดหรือฟังก์ชันที่ใช้ร่วมกันไปไว้ในโมดูลที่สาม",
-        bad_example: "// a.vex\nimport \"b\"\n// b.vex\nimport \"a\"",
-        good_example: "// a.vex\nimport \"common\"\n// b.vex\nimport \"common\"",
+        bad_example: "// a.vex\nuse b\n// b.vex\nuse a",
+        good_example: "// a.vex\nuse common\n// b.vex\nuse common",
     },
     ErrorExplanation {
         code: "E0240",

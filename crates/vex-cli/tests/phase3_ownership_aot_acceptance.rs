@@ -67,8 +67,8 @@ fn stdout(out: &Output) -> String {
 }
 
 const PRELUDE: &str = r#"package main
-import "std/collections"
-import "std/text"
+use std/collections
+use std/text
 
 type Holder struct {
     v Vec[i64]
@@ -187,7 +187,7 @@ fn bug016_region_and_taint_through_qualified_std_calls_and_must() {
     let must = dir.write(
         "must_test.vex",
         r#"package demo
-import "std/testing"
+use std/testing
 
 func wrap(s str) Result[str, str] {
     return Ok(s)
@@ -214,7 +214,7 @@ func TestEscape(inout t testing.T) {
 fn bug017_containers_inside_aggregates_are_freed_exactly_once() {
     let dir = TempDir::new("bug017");
     let src = r#"package main
-import "std/collections"
+use std/collections
 
 type Holder struct {
     v Vec[i64]
@@ -314,7 +314,7 @@ fn d026_field_moves_and_temporaries_are_freed_exactly_once() {
 }
 
 const TEMPS_SRC: &str = r#"package main
-import "std/collections"
+use std/collections
 
 type Holder struct {
     v Vec[i64]
@@ -435,8 +435,8 @@ pub func main() i32 {
 fn bug018_aot_text_matches_jit() {
     let dir = TempDir::new("bug018");
     let src = r#"package main
-import "std/text"
-import "std/io"
+use std/text
+use std/io
 
 func show(s str) {
     io.println(text.nfc(s))
@@ -476,9 +476,9 @@ fn bug019_aot_os_args_and_clock_are_real() {
     let bin = dir.build(
         "env.vex",
         r#"package main
-import "std/os"
-import "std/io"
-import "std/clock"
+use std/os
+use std/io
+use std/clock
 
 pub func main() i32 {
     args := os.args()
@@ -520,7 +520,7 @@ fn bug020_aot_allocation_failure_and_overflow_fail_closed() {
         let bin = dir.build(
             &format!("{name}.vex"),
             &format!(
-                "package main\nimport \"std/collections\"\npub func main() i32 {{\n{body}\n    return 0\n}}\n"
+                "package main\nuse std/collections\npub func main() i32 {{\n{body}\n    return 0\n}}\n"
             ),
         );
         let out = Command::new("sh")
@@ -591,7 +591,7 @@ fn bug023_std_call_literals_take_the_parameter_type() {
     for (name, body, code) in cases {
         let file = format!("{name}.vex");
         let src = format!(
-            "package main\nimport \"std/os\"\nimport \"std/text\"\npub func main() i32 {{\n    {body}\n    return 99\n}}\n"
+            "package main\nuse std/os\nuse std/text\npub func main() i32 {{\n    {body}\n    return 99\n}}\n"
         );
         let bin = dir.build(&file, &src);
         let aot = must(Command::new(&bin).output(), "run built binary");

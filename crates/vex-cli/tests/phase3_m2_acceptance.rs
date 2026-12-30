@@ -75,7 +75,7 @@ pub func id[T](v T) T { return v }
     write_file(
         &dir.join("main.vex"),
         r#"package main
-import "math"
+use math
 func helper() i64 { return 99 }
 pub func main() i32 {
     p := math.Point { x: 1, y: 2 }
@@ -128,7 +128,7 @@ pub func main() i32 {
     write_file(
         &dir.join("billing_test.vex"),
         r#"package billing_test
-import "billing"
+use billing
 func TestTotal(inout t testing.T) {
     t.Assert(billing.total(65, 2) == 130, "expected 130")
 }
@@ -157,15 +157,15 @@ func TestTotal(inout t testing.T) {
     );
     write_file(
         &ddir.join("a.vex"),
-        "package a\nimport \"common\"\npub func make(v i64) common.Item { return common.Item { v: v } }\n",
+        "package a\nuse common\npub func make(v i64) common.Item { return common.Item { v: v } }\n",
     );
     write_file(
         &ddir.join("b.vex"),
-        "package b\nimport \"common\"\npub func read(it common.Item) i64 { return it.v }\n",
+        "package b\nuse common\npub func read(it common.Item) i64 { return it.v }\n",
     );
     write_file(
         &ddir.join("main.vex"),
-        "package main\nimport \"a\"\nimport \"b\"\npub func main() i32 { return i32(b.read(a.make(0))) }\n",
+        "package main\nuse a\nuse b\npub func main() i32 { return i32(b.read(a.make(0))) }\n",
     );
     let djit = run(&["run", path_str(&ddir.join("main.vex"))]);
     assert_eq!(
@@ -196,7 +196,7 @@ func secret() i64 { return 7 }
 
     write_file(
         &dir.join("call_priv.vex"),
-        "package main\nimport \"math\"\npub func main() i32 { return i32(math.secret()) }\n",
+        "package main\nuse math\npub func main() i32 { return i32(math.secret()) }\n",
     );
     let out = run(&["check", path_str(&dir.join("call_priv.vex"))]);
     assert_eq!(out.status.code(), Some(1));
@@ -204,7 +204,7 @@ func secret() i64 { return 7 }
 
     write_file(
         &dir.join("type_priv.vex"),
-        "package main\nimport \"math\"\nfunc f(h math.Hidden) i64 { return h.x }\n",
+        "package main\nuse math\nfunc f(h math.Hidden) i64 { return h.x }\n",
     );
     let out = run(&["check", path_str(&dir.join("type_priv.vex"))]);
     assert_eq!(out.status.code(), Some(1));
@@ -212,7 +212,7 @@ func secret() i64 { return 7 }
 
     write_file(
         &dir.join("field_priv.vex"),
-        "package main\nimport \"math\"\nfunc f(a math.Account) i64 { return a.hidden }\n",
+        "package main\nuse math\nfunc f(a math.Account) i64 { return a.hidden }\n",
     );
     let out = run(&["check", path_str(&dir.join("field_priv.vex"))]);
     assert_eq!(out.status.code(), Some(1));
@@ -225,8 +225,8 @@ func secret() i64 { return 7 }
 fn p3_m2_circular_imports_rejected_with_e0230() {
     // Direct 2-way cycle
     let dir2 = fresh_dir("cycle2");
-    write_file(&dir2.join("a.vex"), "package a\nimport \"b\"\n");
-    write_file(&dir2.join("b.vex"), "package b\nimport \"a\"\n");
+    write_file(&dir2.join("a.vex"), "package a\nuse b\n");
+    write_file(&dir2.join("b.vex"), "package b\nuse a\n");
     let out = run(&[
         "check",
         path_str(&dir2.join("a.vex")),
@@ -241,16 +241,16 @@ fn p3_m2_circular_imports_rejected_with_e0230() {
 
     // 3-way cycle
     let dir3 = fresh_dir("cycle3");
-    write_file(&dir3.join("a.vex"), "package a\nimport \"b\"\n");
-    write_file(&dir3.join("b.vex"), "package b\nimport \"c\"\n");
-    write_file(&dir3.join("c.vex"), "package c\nimport \"a\"\n");
+    write_file(&dir3.join("a.vex"), "package a\nuse b\n");
+    write_file(&dir3.join("b.vex"), "package b\nuse c\n");
+    write_file(&dir3.join("c.vex"), "package c\nuse a\n");
     let out = run(&["check", path_str(&dir3.join("a.vex"))]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("E0230"));
 
     // Self-import
     let dir1 = fresh_dir("cycle1");
-    write_file(&dir1.join("a.vex"), "package a\nimport \"a\"\n");
+    write_file(&dir1.join("a.vex"), "package a\nuse a\n");
     let out = run(&["check", path_str(&dir1.join("a.vex"))]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("E0230"));
@@ -275,7 +275,7 @@ fn p3_m2_manifest_lockfile_and_locked_fail_closed() {
     );
     write_file(
         &app.join("main.vex"),
-        "package main\nimport \"util\"\npub func main() i32 { return util.answer() }\n",
+        "package main\nuse util\npub func main() i32 { return util.answer() }\n",
     );
 
     let main_path = app.join("main.vex");
@@ -367,7 +367,7 @@ fn p3_m2_capabilities_enforced_including_transitive() {
     for std_mod in ["std/os", "std/net", "std/clock"] {
         write_file(
             &dir.join("s.vex"),
-            &format!("package main\nimport \"{std_mod}\"\npub func main() i32 {{ return 0 }}\n"),
+            &format!("package main\nuse {std_mod}\npub func main() i32 {{ return 0 }}\n"),
         );
         let out = run(&["check", path_str(&dir.join("s.vex"))]);
         assert_eq!(out.status.code(), Some(1), "expected E0242 for {std_mod}");
@@ -377,11 +377,11 @@ fn p3_m2_capabilities_enforced_including_transitive() {
     // Transitive std/os inside imported local module denied
     write_file(
         &dir.join("helper.vex"),
-        "package helper\nimport \"std/os\"\npub func ok() i32 { return 0 }\n",
+        "package helper\nuse std/os\npub func ok() i32 { return 0 }\n",
     );
     write_file(
         &dir.join("t.vex"),
-        "package main\nimport \"helper\"\npub func main() i32 { return helper.ok() }\n",
+        "package main\nuse helper\npub func main() i32 { return helper.ok() }\n",
     );
     let out = run(&["check", path_str(&dir.join("t.vex"))]);
     assert_eq!(out.status.code(), Some(1));
@@ -395,9 +395,9 @@ fn p3_m2_capabilities_enforced_including_transitive() {
     write_file(
         &dir.join("all.vex"),
         r#"package main
-import "helper"
-import "std/net"
-import "std/clock"
+use helper
+use std/net
+use std/clock
 extern "C" { func puts(s *const u8) i32 }
 pub func main() i32 {
     unsafe { return helper.ok() }

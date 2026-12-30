@@ -112,7 +112,7 @@
 - **ตัดสินใจ:**
   1. **User Generics (`[T]`):** รองรับ generic `type Name[T] struct`, `type Name[T] enum` และ `func name[T](...)` โดยใช้ **monomorphization** ที่ระดับ `vex-sema` ก่อนส่ง AST ที่เป็น concrete ให้ Stage 2 Ownership และ `vex-ir`; ชื่อ specialization ภายในเป็น deterministic (`Name$u64`) ไม่เปิดเป็น symbol ที่ผู้ใช้ตั้งเอง; generic function ต้องอนุมาน type argument ได้จากอาร์กิวเมนต์อย่างชัดเจน มิฉะนั้น fail-closed (`E0212`)
   2. **Tagged Unions (`enum`):** `type Name enum { Unit Variant(T1, T2) }` มี layout `{ tag: u8, payload: union สูงสุด }` ใน IR (`IrEnum`) สร้างด้วย `Name.Variant(args)` และอ่านแท็กด้วย `.tag` (`u32`); ทุก variant ต้องไม่ตั้งชื่อซ้ำและไม่มี type parameter ค้างหลัง monomorphization (`E0202`)
-  3. **Module System:** `import "path"` (relative `.vex` หรือ `std/<name>`) โหลดเฉพาะ `pub` symbols ออกนอกโมดูล และ **ปฏิเสธ circular dependency** ทุกกรณีด้วย `E0230` พร้อม `Span` ของ import ที่ทำให้เกิดวงจร; ไม่มี mutable global state (คง `KL-003`, ไม่เพิ่ม `var` ระดับบนสุด)
+  3. **Module System** (รูปแบบการเขียนแทนด้วย `use path` ใน `D-027`)**:** `import "path"` (relative `.vex` หรือ `std/<name>`) โหลดเฉพาะ `pub` symbols ออกนอกโมดูล และ **ปฏิเสธ circular dependency** ทุกกรณีด้วย `E0230` พร้อม `Span` ของ import ที่ทำให้เกิดวงจร; ไม่มี mutable global state (คง `KL-003`, ไม่เพิ่ม `var` ระดับบนสุด)
   4. **Dev Function Contracts (`D-015`):** ฟังก์ชันระบุ `requires <expr>` และ `ensures <expr>` หลังชนิดคืนค่าได้หลายบรรทัด ตรวจเป็น runtime assertion ใน dev build ด้วย `E0214` และเก็บรายการสัญญาไว้ใน `vex inspect --json`; `--release` ไม่ตรวจ contract (ตาม `D-015` "dev build") แต่ยังคงตรวจ type ของ expression เสมอ
   5. **Pointer Cast (`KL-005`):** รองรับ explicit cast `(*const T)(*mut_expr)` และ `(*mut T)(*const_expr)` ผ่าน syntax ชนิดในวงเล็บOnly นอกเหนือจาก cast ชนิดพื้นฐาน; ต้องอยู่ใน `unsafe { ... }` เพราะเป็นการแตะ raw pointer
 
@@ -175,3 +175,16 @@
   1. **ย้ายออกจากฟิลด์:** `w := h.v`, `return h.v`, `f(move h.v)` ทำได้เมื่อ `h` เป็นตัวแปรท้องถิ่นหรือพารามิเตอร์ `move` หลังย้ายแล้ว `h` ทั้งตัวเป็น `Moved` (กำหนดค่าใหม่ทั้งตัวได้) และฟิลด์ที่เหลือยังถูกคืนตามปกติ
   2. **ยังคงเป็น `E0204`:** การย้ายผ่าน pointer/index, จากพารามิเตอร์ `let`/`inout` (`D-017`) และฟิลด์ที่มี `Result`/`enum` ถือ container อยู่ เพราะแทนสถานะ "ย้ายออกแล้ว" ด้วย null ไม่ได้
   3. **ค่าชั่วคราว:** ค่า owned ที่ใช้เป็น receiver, อ่านฟิลด์ หรืออาร์กิวเมนต์ `let` ถูกคืนเมื่อจบ statement; เงื่อนไขของ `if`/`for` และฝั่งขวาของ `&&`/`||` คืนทันทีหลังคำนวณ; ตัวแปรที่ห่อในค่าชั่วคราว เช่น `f(Ok(v))` ถือว่าถูกโอน
+
+## D-027 — ใช้ `use path/name` แทน `import "path"`
+- **สถานะ:** Accepted (แทนเฉพาะรูปแบบการเขียนใน `D-018` ข้อ 3)
+- **เหตุผล:** ให้ Vex มีเอกลักษณ์ของตัวเอง และสื่อว่าเป็นการใช้โมดูล ไม่ใช่แปะไฟล์แบบ `#include`; เปลี่ยนตอนที่โค้ดที่ต้องย้ายยังน้อย
+- **ตัดสินใจ:**
+  1. **รูปแบบ:** `use std/io`, `use calc`, `use lib/math` บรรทัดละหนึ่งโมดูล อยู่หลัง `package` และก่อนประกาศอื่น ไม่มีเครื่องหมายคำพูดและไม่ใส่ `.vex`
+  2. **ชื่อใน path:** แต่ละส่วนเป็น identifier คั่นด้วย `/` และต้องติดกัน จึงเขียน `..`, `.`, absolute path หรือโฟลเดอร์ซ่อนไม่ได้ตั้งแต่ไวยากรณ์; การตรวจ `target/` และ symlink ใน loader คงเดิม
+  3. **ความหมายไม่เปลี่ยน:** เรียกผ่านชื่อท้าย, เห็นเฉพาะ `pub`, หา dependency ใน `vex.toml` ก่อน และใช้ `E0201`/`E0230` เดิม
+  4. **คำสงวน:** เพิ่ม `use` และคง `import` เป็นคำสงวน
+  5. **โค้ดเก่า:** `import "path"` เป็น `E0151` (`legacy_import`) พร้อม `suggested_edits` เมื่อ path เขียนแบบใหม่ได้; ไม่รองรับสองแบบพร้อมกัน
+  6. **JSON คงเดิม:** `vex graph --json` ยังใช้ `kind: "import"`
+- **ยังไม่ทำ:** ชื่อย่อ (`as`), เลือกบางชื่อ, หลายโมดูลในบรรทัดเดียว
+- **ผลเสียที่ยอมรับ:** โฟลเดอร์/ไฟล์/dependency ที่ชื่อมี `-` หรือตรงกับคำสงวน `use` ไม่ได้

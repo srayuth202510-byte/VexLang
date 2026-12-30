@@ -654,3 +654,30 @@ pub fn collect_module_graph(
 
     collector.data
 }
+
+#[cfg(test)]
+mod tests {
+    use super::validate_import_path;
+
+    /// parser กัน path เหล่านี้แล้ว (`D-027`) แต่ตัวโหลดต้องปฏิเสธเองได้ ถ้า AST มาจากทางอื่น (`BUG-010`)
+    #[test]
+    fn loader_rejects_unsafe_paths_independently_of_the_parser() {
+        for ok in ["calc", "std/io", "lib/ภาษี"] {
+            assert!(validate_import_path(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "/etc/x",
+            "../x",
+            "a/../b",
+            "./a",
+            "a//b",
+            "a\\b",
+            "a\0b",
+            "dep/.hidden/x",
+            "dep/target/x",
+        ] {
+            assert!(validate_import_path(bad).is_err(), "{bad:?}");
+        }
+    }
+}

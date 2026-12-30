@@ -49,8 +49,8 @@ fn p3_m5_std_text_thai_grapheme_and_nfc_pass_and_require_import() {
     write_file(
         &test_file,
         r#"package textdemo
-import "std/text"
-import "std/testing"
+use std/text
+use std/testing
 
 func TestThaiText(inout t testing.T) {
     t.eq(text.utf8_grapheme_count("ผู้"), usize(1))
@@ -79,7 +79,7 @@ func TestThaiText(inout t testing.T) {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("\"ok\":true"));
 
-    // Using text.* without import "std/text" fails closed with E0201
+    // Using text.* without use std/text fails closed with E0201
     let no_imp = dir.join("no_import.vex");
     write_file(
         &no_imp,
@@ -99,7 +99,7 @@ fn p3_m5_std_io_prints_thai_stdout_and_stderr() {
     write_file(
         &file,
         r#"package main
-import "std/io"
+use std/io
 pub func main() i32 {
     io.print("สวัสดี ")
     io.println("VexLang")
@@ -127,7 +127,7 @@ fn p3_m5_std_testing_eq_and_must_pass_and_fail_honestly() {
     write_file(
         &pass_file,
         r#"package tdemo
-import "std/testing"
+use std/testing
 
 func ok_val() Result[i64, str] {
     return Ok(42)
@@ -153,7 +153,7 @@ func TestEqAndMust(inout t testing.T) {
     write_file(
         &fail_file,
         r#"package tdemo
-import "std/testing"
+use std/testing
 
 func bad_val() Result[i64, str] {
     return Err("boom")
@@ -184,8 +184,8 @@ fn p3_m5_std_collections_vec_map_and_arena_escape_guard() {
     write_file(
         &test_file,
         r#"package col
-import "std/collections"
-import "std/testing"
+use std/collections
+use std/testing
 
 func TestVecAndMap(inout t testing.T) {
     var v Vec[i64] = vec_new(2)
@@ -229,7 +229,7 @@ func TestVecAndMap(inout t testing.T) {
     write_file(
         &esc_file,
         r#"package main
-import "std/collections"
+use std/collections
 pub func main() i32 {
     var outer Vec[str] = vec_new(2)
     @arena(4KB) {
@@ -259,10 +259,10 @@ fn p3_m5_std_clock_os_and_net_respect_capabilities() {
     write_file(
         &test_file,
         r#"package sysdemo
-import "std/clock"
-import "std/os"
-import "std/net"
-import "std/testing"
+use std/clock
+use std/os
+use std/net
+use std/testing
 
 func TestClockOsNet(inout t testing.T) {
     t.eq(clock.now_ms(), u64(0))

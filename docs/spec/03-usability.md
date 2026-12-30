@@ -36,8 +36,9 @@ func main() i32 {
 - layout: reluctant tag `u8` ที่ offset 0, payload เริ่มที่ offset ที่จัดแนวแล้ว; ขนาด/aligned ตาม C layout.
 - `.tag` อ่านค่า `u32` (0 ตามลำดับ variant).
 
-### 1.3 Imports & Modules — `D-018`
-- `import "foo"` (ไฟล์ `foo.vex` เทียบ relative กับไฟล์ที่ import) และ `import "std/text"` (built-in/in-repo std).
+### 1.3 Modules (`use`) — `D-018`/`D-027`
+- `use foo` (ไฟล์ `foo.vex` เทียบ relative กับไฟล์ที่ import) และ `use std/text` (built-in/in-repo std).
+- ไวยากรณ์: `use IDENT ('/' IDENT)*` บรรทัดละหนึ่งโมดูล หลัง `package` และก่อนประกาศอื่น ห้ามเว้นวรรคกลาง path และไม่ใส่ `.vex`; ผิดรูปแบบหรือใช้ `import "path"` แบบเก่า = `E0151` (แบบเก่ามี `suggested_edits`).
 - โหลดเฉพาะ declaration ที่ `pub`; symbol ภายนอกอ้างด้วย `foo.Name`.
 - ตรวจ dependency graph แบบ deterministic; cycle ใดๆ คืน `E0230` พร้อม span ของ import ที่ปิดวงจร.
 - ไม่มี mutable global (`KL-003`).
