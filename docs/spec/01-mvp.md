@@ -66,8 +66,9 @@
 
 ### 2.5 Literals & Punctuation
 - **Integer Literals:**
-  - ฐานสิบ: `[0-9][0-9_]*`
+  - ฐานสิบ: `0` หรือ `[1-9][0-9_]*`; ขึ้นต้นด้วย `0` เช่น `0755` คืน `E0104` (`D-038`)
   - ฐานสิบหก: `0x[0-9a-fA-F_]+`
+  - ฐานแปด: `0o[0-7_]+` (`D-038`)
   - ฐานสอง: `0b[01_]+`
   - หาก overflow เกิน `u64::MAX` คืน `E0104`
 - **Float Literals:** `[0-9][0-9_]*\.[0-9][0-9_]*` (ต้องมีเลขทั้งหน้าและหลังจุดเพื่อไม่ชนกับ `.` field access)
@@ -77,16 +78,19 @@
 - **String Literals (`"..."`):**
   - UTF-8 valid literal, ไม่อนุญาตขึ้นบรรทัดใหม่ดิบใน `"..."` (คืน `E0103`)
   - Escape sequences: `\n`, `\r`, `\t`, `\\`, `\"`, `\0`, `\u{X..XXXXXX}` (ต้องเป็น valid Unicode scalar value; ห้าม surrogate)
+- **Byte Literals (`'a'`, `D-038`):**
+  - หนึ่งไบต์ชนิด `u8`: ASCII หนึ่งตัว หรือ escape `\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `\xNN`; ผิดรูปแบบหรือไม่ปิดในบรรทัดเดียวกันคืน `E0103`
 - **Operators & Punctuation:**
   - 1 ตัวอักษร: `+`, `-`, `*`, `/`, `%`, `=`, `!`, `<`, `>`, `&`, `|`, `^`, `(`, `)`, `{`, `}`, `[`, `]`, `,`, `.`, `:`, `;`, `@`
   - 2 ตัวอักษร: `:=`, `==`, `!=`, `<=`, `>=`, `&&`, `||`, `+%`, `-%`, `*%`, `<<`, `>>`
+  - ตามด้วย `=` (`D-038`): `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `+%=`, `-%=`, `*%=`
 - **Unknown character:** คืน `E0105` ทันที
 
 ### 2.6 Automatic Semicolon Insertion (ASI — Go-style)
 เพื่อให้ grammar เป็น `LL(1)`/`LL(2)` โดยไม่ต้องเขียน `;` ท้ายบรรทัด:
 - รักษา stack ความลึกของ `( )` และ `[ ]`
 - เมื่อเจอ `'\n'` **และอยู่นอก `( )` / `[ ]`** (ความลึก = 0) ถ้า token ล่าสุดก่อน `'\n'` เป็นหนึ่งในกลุ่มนี้ ให้ lexer แทรก token `Semi` เสมือน:
-  - `Ident`, `IntLit`, `FloatLit`, `UnitLit`, `StrLit`, `true`, `false`
+  - `Ident`, `IntLit`, `FloatLit`, `UnitLit`, `StrLit`, `ByteLit`, `true`, `false`
   - `return`, `break`, `continue`
   - `)`, `]`, `}`
 - กรณีเจอ `}` และยังไม่มี `Semi` คั่นก่อนหน้า parser ยอมให้ปิด block ได้ (optional trailing `Semi`)
@@ -138,7 +142,7 @@ Stmt        := ShortVarDecl Term
 
 ShortVarDecl := IDENT ":=" Expr
 VarDecl      := "var" IDENT TypeExpr? ("=" Expr)?
-AssignStmt   := PlaceExpr "=" Expr
+AssignStmt   := PlaceExpr ("=" | OP_EQ) Expr            (* OP_EQ: §2.5; ตำแหน่งถูกหาครั้งเดียว ก่อนฝั่งขวา *)
 PlaceExpr    := IDENT ("." IDENT)* | "*" Expr
 
 IfStmt      := "if" Expr Block ("else" (IfStmt | Block))? Term

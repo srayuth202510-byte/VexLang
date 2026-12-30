@@ -108,6 +108,7 @@ fn is_binary_op(kind: &TokenKind) -> bool {
             | TokenKind::Caret
             | TokenKind::Shl
             | TokenKind::Shr
+            | TokenKind::OpEq(_)
     )
 }
 
@@ -176,6 +177,7 @@ fn is_word_like(kind: &TokenKind) -> bool {
             | TokenKind::UnitLit { .. }
             | TokenKind::FloatLit(_)
             | TokenKind::StrLit(_)
+            | TokenKind::ByteLit(_)
             | TokenKind::Ellipsis
     )
 }

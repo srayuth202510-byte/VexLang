@@ -207,9 +207,13 @@ pub enum Stmt {
         span: Span,
     },
     /// การกำหนดค่าใหม่ให้ตำแหน่งที่แก้ไขได้ (`place = expr`)
+    ///
+    /// `compound` คือ `place op= y`: `value` เป็น `Binary` ที่ `lhs` คือสำเนาของ `target`
+    /// ทุกการตรวจจึงเหมือน `place = place op y` แต่ `vex-ir` หาตำแหน่งครั้งเดียว (`D-038`)
     Assign {
         target: Expr,
         value: Expr,
+        compound: bool,
         span: Span,
     },
     /// คำสั่งเงื่อนไข `if` / `else if` / `else`
@@ -324,6 +328,8 @@ pub enum ExprKind {
     },
     FloatLit(String),
     StrLit(String),
+    /// ไบต์เดียวชนิด `u8` (`D-038`)
+    ByteLit(u8),
     BoolLit(bool),
     Ident(String),
     /// นิพจน์ unary (`-x`, `!x`, `*p`, `&x`)

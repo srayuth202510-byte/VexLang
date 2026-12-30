@@ -76,6 +76,7 @@ fn substitute_expr(expr: &Expr, subst: &BTreeMap<String, TypeExpr>) -> Expr {
         | ExprKind::UnitLit { .. }
         | ExprKind::FloatLit(_)
         | ExprKind::StrLit(_)
+        | ExprKind::ByteLit(_)
         | ExprKind::BoolLit(_) => expr.kind.clone(),
         ExprKind::Unary { op, operand } => ExprKind::Unary {
             op: *op,
@@ -204,10 +205,12 @@ fn substitute_stmt(stmt: &Stmt, subst: &BTreeMap<String, TypeExpr>) -> Stmt {
         Stmt::Assign {
             target,
             value,
+            compound,
             span,
         } => Stmt::Assign {
             target: substitute_expr(target, subst),
             value: substitute_expr(value, subst),
+            compound: *compound,
             span: span.clone(),
         },
         Stmt::If(if_stmt) => Stmt::If(substitute_if(if_stmt, subst)),
@@ -571,10 +574,12 @@ fn rewrite_stmt(stmt: Stmt, rw: &Rewrites) -> Stmt {
         Stmt::Assign {
             target,
             value,
+            compound,
             span,
         } => Stmt::Assign {
             target: rewrite_expr(target, rw),
             value: rewrite_expr(value, rw),
+            compound,
             span,
         },
         Stmt::If(if_stmt) => Stmt::If(rewrite_if(if_stmt, rw)),

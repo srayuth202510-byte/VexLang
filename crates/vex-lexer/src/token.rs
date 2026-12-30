@@ -76,6 +76,8 @@ pub enum TokenKind {
     },
     FloatLit(String),
     StrLit(String),
+    /// ไบต์เดียวแบบ `'a'` ชนิด `u8` (`D-038`)
+    ByteLit(u8),
 
     // ตัวดำเนินการและเครื่องหมายวรรคตอน 1 ตัวอักษร
     Plus,
@@ -116,6 +118,9 @@ pub enum TokenKind {
     StarPercent,
     Shl,
     Shr,
+
+    /// ตัวดำเนินการที่ตามด้วย `=` เช่น `+=`, `<<=`, `+%=` เก็บตัวดำเนินการข้างใน (`D-038`)
+    OpEq(Box<TokenKind>),
 
     // เครื่องหมายวรรคตอน 3 ตัวอักษร (`...`)
     Ellipsis,
@@ -191,6 +196,7 @@ pub fn triggers_asi(kind: &TokenKind) -> bool {
             | TokenKind::FloatLit(_)
             | TokenKind::UnitLit { .. }
             | TokenKind::StrLit(_)
+            | TokenKind::ByteLit(_)
             | TokenKind::KwTrue
             | TokenKind::KwFalse
             | TokenKind::KwReturn

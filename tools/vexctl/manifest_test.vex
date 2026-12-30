@@ -4,7 +4,7 @@ use manifest
 use std/testing
 
 func fill(inout dst []u8, s str) {
-    for var i usize = 0; i < s.len; i = i + usize(1) {
+    for var i usize = 0; i < s.len; i += 1 {
         dst[i] = s[i]
     }
 }
@@ -28,13 +28,13 @@ func safe(name str) bool {
 
 func TestFindsKeyAfterCommentsAndSpaces(inout t testing.T) {
     r := t.must(lookup("# name = \"no\"\n  name  =  \"demo\" # tail\nversion = \"1\"\n", "name"))
-    t.eq(r.start, usize(26))
-    t.eq(r.end, usize(30))
+    t.eq(r.start, 26)
+    t.eq(r.end, 30)
 }
 
 func TestLongerKeyIsNotAMatch(inout t testing.T) {
     r := t.must(lookup("names = \"x\"\nname = \"y\"", "name"))
-    t.eq(r.start, usize(20))
+    t.eq(r.start, 20)
 }
 
 func TestKeyInsideSectionIsIgnored(inout t testing.T) {

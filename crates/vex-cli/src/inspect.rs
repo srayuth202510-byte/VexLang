@@ -179,8 +179,16 @@ fn walk_stmt(stmt: &Stmt, meta: &mut AstMetadata) {
                 walk_expr(v, meta);
             }
         }
-        Stmt::Assign { target, value, .. } => {
-            walk_expr(target, meta);
+        Stmt::Assign {
+            target,
+            value,
+            compound,
+            ..
+        } => {
+            // `op=` มีสำเนาของ `target` อยู่ใน `value` แล้ว
+            if !compound {
+                walk_expr(target, meta);
+            }
             walk_expr(value, meta);
         }
         Stmt::If(if_stmt) => {
@@ -273,6 +281,7 @@ fn walk_expr(expr: &Expr, meta: &mut AstMetadata) {
         | ExprKind::UnitLit { .. }
         | ExprKind::FloatLit(_)
         | ExprKind::StrLit(_)
+        | ExprKind::ByteLit(_)
         | ExprKind::BoolLit(_)
         | ExprKind::Ident(_) => {}
         ExprKind::Unary { operand, .. } => walk_expr(operand, meta),

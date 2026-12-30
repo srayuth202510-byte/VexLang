@@ -118,8 +118,8 @@ pub type ผู้ใช้ struct {
 pub func main() i32 {
     var u = ผู้ใช้ { ชื่อ: "สมชาย", คะแนน: 10 }
     buf_cap := 64KB
-    for var i u64 = 0; i < 3; i = i + 1 {
-        u.คะแนน = u.คะแนน + i
+    for var i u64 = 0; i < 3; i += 1 {
+        u.คะแนน += i
     }
     if u.คะแนน == 13 && buf_cap == 65536 {
         return 0
@@ -138,6 +138,8 @@ pub func main() i32 {
             "Primitives: `i8..i64`, `isize`, `u8..u64`, `usize`, `f32`, `f64`, `bool`, `str`, `void`, `*const T`, `*mut T`.",
             "Always cast explicitly with `T(expr)` when mixing numeric widths or signedness (E0202).",
             "`+`, `-`, `*` check overflow in dev builds; use `+%`, `-%`, `*%` for intentional wrapping.",
+            "`x += y` means `x = x + y` and works with every arithmetic and bit operator (`-=`, `<<=`, `+%=`); the place is evaluated once. There is no `i++`.",
+            "`'a'` is one ASCII byte of type `u8`, so `s[i] == '-'` works. Integers may be `0xFF`, `0o755` or `0b101`; a leading zero such as `0755` is E0104.",
             "Built-in parameterized types: `Result[T, E]`, `[]T`, `SlotMap[T]`, `Handle[T]`, `Vec[T]`, `Map[K, V]`.",
             "Generics: declare `type Box[T] struct`, `type Maybe[T] enum` and `func id[T](x T) T`. Function type arguments are inferred from the call arguments, never written (`id(1)`, not `id[i64](1)`); if they cannot be inferred it is E0212. Generic struct literals name them: `Box[i64] { val: 1 }`.",
             "Enums: `type Shape enum { Unit; Circle(i64) }`, build with `Shape.Circle(7)`, read with `match` (see `errors`) or the `u32` field `.tag`.",
@@ -146,6 +148,8 @@ pub func main() i32 {
             "ชนิดพื้นฐาน: `i8..i64`, `isize`, `u8..u64`, `usize`, `f32`, `f64`, `bool`, `str`, `void`, `*const T`, `*mut T`",
             "ต้องแปลงชนิดตัวเลขอย่างชัดเจนด้วย `T(expr)` เสมอ (`E0202`)",
             "`+`, `-`, `*` ตรวจ overflow ใน dev build; ใช้ `+%`, `-%`, `*%` เมื่อต้องการ wrap-around",
+            "`x += y` คือ `x = x + y` ใช้กับตัวดำเนินการเลขคณิตและบิตได้ทุกตัว (`-=`, `<<=`, `+%=`) โดยหาตำแหน่งครั้งเดียว ไม่มี `i++`",
+            "`'a'` คือ ASCII หนึ่งไบต์ชนิด `u8` จึงเขียน `s[i] == '-'` ได้ ส่วนจำนวนเต็มเขียนเป็น `0xFF`, `0o755` หรือ `0b101` ได้ แต่ขึ้นต้นด้วยศูนย์เฉยๆ เช่น `0755` เป็น `E0104`",
             "ชนิดพารามิเตอร์ built-in: `Result[T, E]`, `[]T`, `SlotMap[T]`, `Handle[T]`, `Vec[T]`, `Map[K, V]`",
             "Generics: ประกาศ `type Box[T] struct`, `type Maybe[T] enum` และ `func id[T](x T) T` ได้ โดยฟังก์ชันอนุมานชนิดจากอาร์กิวเมนต์เสมอ (`id(1)` ไม่ใช่ `id[i64](1)`) ถ้าอนุมานไม่ได้คือ `E0212` ส่วน struct literal ต้องระบุชนิด: `Box[i64] { val: 1 }`",
             "Enum: `type Shape enum { Unit; Circle(i64) }` สร้างด้วย `Shape.Circle(7)` และอ่านด้วย `match` (ดูหัวข้อ `errors`) หรือฟิลด์ `.tag` (`u32`)",

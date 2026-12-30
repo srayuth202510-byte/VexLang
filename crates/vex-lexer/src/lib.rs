@@ -212,6 +212,7 @@ impl<'a> Lexer<'a> {
                     self.skip_block_comment()?;
                 }
                 '"' => self.lex_string()?,
+                '\'' => self.lex_byte()?,
                 c if is_ident_start(c) => self.lex_ident_or_keyword()?,
                 c if c.is_ascii_digit() => self.lex_number()?,
                 _ => self.lex_symbol()?,
@@ -321,7 +322,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// อ่านตัวเลขฐาน 10 / ฐาน 16 (`0x`) / ฐาน 2 (`0b`), float และ unit literal (`B`/`KB`/`MB`/`GB`)
+    /// อ่านตัวเลขฐาน 10 / ฐาน 16 (`0x`) / ฐาน 8 (`0o`) / ฐาน 2 (`0b`), float และ unit literal (`B`/`KB`/`MB`/`GB`)
     fn lex_number(&mut self) -> Result<(), Box<Diagnostic>> {
         let start_line = self.line;
         let start_col = self.col;
@@ -331,6 +332,9 @@ impl<'a> Lexer<'a> {
             match self.peek_second() {
                 Some('x') => {
                     return self.lex_prefixed_int(16, "hex", start_line, start_col, start_pos);
+                }
+                Some('o') => {
+                    return self.lex_prefixed_int(8, "octal", start_line, start_col, start_pos);
                 }
                 Some('b') => {
                     return self.lex_prefixed_int(2, "binary", start_line, start_col, start_pos);
@@ -383,6 +387,26 @@ impl<'a> Lexer<'a> {
             let span = self.span_from(start_line, start_col, start_pos);
             self.push_token(TokenKind::FloatLit(float_text), span);
             return Ok(());
+        }
+
+        // `0755` เป็นฐานแปดใน C แต่ไม่ใช่ใน Vex จึงไม่เดาให้ (`D-038`)
+        if digits.len() > 1 && digits.starts_with('0') {
+            let decimal = match digits.trim_start_matches('0') {
+                "" => "0",
+                rest => rest,
+            };
+            let (mut en, mut th) = (format!("`{decimal}`"), format!("`{decimal}`"));
+            if decimal != "0" && decimal.chars().all(|c| c.is_digit(8)) {
+                en.push_str(&format!(", or `0o{decimal}` for octal"));
+                th.push_str(&format!(" หรือ `0o{decimal}` ถ้าหมายถึงเลขฐานแปด"));
+            }
+            return Err(lex_error(
+                "E0104",
+                "leading_zero",
+                self.span_from(start_line, start_col, start_pos),
+                format!("integer literal cannot start with `0`; write {en}"),
+                format!("จำนวนเต็มขึ้นต้นด้วย `0` ไม่ได้ ให้เขียน {th}"),
+            ));
         }
 
         let base = digits.parse::<u64>().map_err(|_| {
@@ -442,7 +466,7 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// อ่านจำนวนเต็มที่มี prefix ฐาน 16 หรือฐาน 2 พร้อมเช็ก digit ว่าง, suffix ผิด และ u64 overflow
+    /// อ่านจำนวนเต็มที่มี prefix ฐาน 16, ฐาน 8 หรือฐาน 2 พร้อมเช็ก digit ว่าง, suffix ผิด และ u64 overflow
     fn lex_prefixed_int(
         &mut self,
         radix: u32,
@@ -452,7 +476,7 @@ impl<'a> Lexer<'a> {
         start_pos: usize,
     ) -> Result<(), Box<Diagnostic>> {
         let _ = self.bump(); // '0'
-        let _ = self.bump(); // 'x' / 'b'
+        let _ = self.bump(); // 'x' / 'o' / 'b'
         let mut digits = String::new();
         while let Some(ch) = self.peek() {
             if ch == '_' {
@@ -509,6 +533,88 @@ impl<'a> Lexer<'a> {
         })?;
         self.push_token(TokenKind::IntLit(value), span);
         Ok(())
+    }
+
+    /// อ่านไบต์เดียว `'a'` (ASCII หนึ่งตัวหรือ escape) เป็นค่าชนิด `u8` (`D-038`)
+    fn lex_byte(&mut self) -> Result<(), Box<Diagnostic>> {
+        let start_line = self.line;
+        let start_col = self.col;
+        let start_pos = self.pos;
+        let _ = self.bump(); // เครื่องหมาย `'` เปิด
+
+        // อ่านให้ถึงเครื่องหมายปิดก่อน เพื่อให้ span ของ error คลุมทั้ง literal
+        let body_pos = self.pos;
+        loop {
+            match self.peek() {
+                None | Some('\n' | '\r') => {
+                    return Err(lex_error(
+                        "E0103",
+                        "unclosed_byte_literal",
+                        self.span_from(start_line, start_col, start_pos),
+                        "unclosed byte literal; write one ASCII character as `'a'`",
+                        "ไบต์ยังไม่ถูกปิดด้วย `'` ให้เขียนอักขระ ASCII หนึ่งตัว เช่น `'a'`",
+                    ));
+                }
+                Some('\'') => break,
+                Some('\\') => {
+                    let _ = self.bump();
+                    // ตัวที่ตามหลัง `\` ไม่ใช่เครื่องหมายปิด แต่ห้ามข้ามบรรทัด
+                    if !matches!(self.peek(), None | Some('\n' | '\r')) {
+                        let _ = self.bump();
+                    }
+                }
+                Some(_) => {
+                    let _ = self.bump();
+                }
+            }
+        }
+        let body = &self.src[body_pos..self.pos];
+        let _ = self.bump(); // เครื่องหมาย `'` ปิด
+        let span = self.span_from(start_line, start_col, start_pos);
+
+        let value = match body.as_bytes() {
+            [b'\\', b'n'] => Some(b'\n'),
+            [b'\\', b'r'] => Some(b'\r'),
+            [b'\\', b't'] => Some(b'\t'),
+            [b'\\', b'0'] => Some(0),
+            [b'\\', c @ (b'\\' | b'\'')] => Some(*c),
+            [b'\\', b'x', hex @ ..] if hex.len() == 2 && hex.iter().all(u8::is_ascii_hexdigit) => {
+                u8::from_str_radix(&body[2..], 16).ok()
+            }
+            [c] if c.is_ascii() && *c != b'\\' => Some(*c),
+            _ => None,
+        };
+        if let Some(byte) = value {
+            self.push_token(TokenKind::ByteLit(byte), span);
+            return Ok(());
+        }
+        let (en, th) = if body.is_empty() {
+            (
+                "empty byte literal; write one ASCII character as `'a'`".to_string(),
+                "ไบต์ว่างเปล่า ให้เขียนอักขระ ASCII หนึ่งตัว เช่น `'a'`".to_string(),
+            )
+        } else if body.starts_with('\\') {
+            (
+                format!(
+                    "invalid byte escape `{body}`; use `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\'` or `\\xNN`"
+                ),
+                format!(
+                    "ไม่รู้จัก escape `{body}` ของไบต์ ใช้ได้เฉพาะ `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\'` และ `\\xNN`"
+                ),
+            )
+        } else {
+            (
+                format!(
+                    "`'{body}'` is {} bytes, but `'...'` holds exactly one; use the `str` literal `\"{body}\"`",
+                    body.len()
+                ),
+                format!(
+                    "`'{body}'` ยาว {} ไบต์ แต่ `'...'` เก็บได้ไบต์เดียว ให้ใช้ข้อความ `\"{body}\"`",
+                    body.len()
+                ),
+            )
+        };
+        Err(lex_error("E0103", "invalid_byte_literal", span, en, th))
     }
 
     /// อ่านสตริง `"..."` พร้อม escape sequences และปฏิเสธการขึ้นบรรทัดใหม่ดิบในสตริง
@@ -682,6 +788,34 @@ impl<'a> Lexer<'a> {
             let _ = self.bump();
             self.push_token(
                 TokenKind::Ellipsis,
+                self.span_from(start_line, start_col, start_pos),
+            );
+            return Ok(());
+        }
+
+        // ตัวดำเนินการที่ตามด้วย `=` (ต้องดูก่อน เพราะ `<<=` ขึ้นต้นด้วย `<<`)
+        const OP_EQ: [(&str, TokenKind); 13] = [
+            ("<<=", TokenKind::Shl),
+            (">>=", TokenKind::Shr),
+            ("+%=", TokenKind::PlusPercent),
+            ("-%=", TokenKind::MinusPercent),
+            ("*%=", TokenKind::StarPercent),
+            ("+=", TokenKind::Plus),
+            ("-=", TokenKind::Minus),
+            ("*=", TokenKind::Star),
+            ("/=", TokenKind::Slash),
+            ("%=", TokenKind::Percent),
+            ("&=", TokenKind::Amp),
+            ("|=", TokenKind::Pipe),
+            ("^=", TokenKind::Caret),
+        ];
+        let rest = &self.src[self.pos..];
+        if let Some((text, op)) = OP_EQ.into_iter().find(|(t, _)| rest.starts_with(t)) {
+            for _ in 0..text.len() {
+                let _ = self.bump();
+            }
+            self.push_token(
+                TokenKind::OpEq(Box::new(op)),
                 self.span_from(start_line, start_col, start_pos),
             );
             return Ok(());

@@ -388,6 +388,7 @@ impl OwnershipVerifier {
             Stmt::Assign {
                 target,
                 value,
+                compound,
                 span,
             } => {
                 if matches!(&target.kind, ExprKind::Ident(n) if n == "_") {
@@ -438,7 +439,11 @@ impl OwnershipVerifier {
                 }
                 // การกำหนดค่าให้ฟิลด์หรือผ่าน pointer ต้องมี place ต้นทางที่ยัง Live
                 self.check_place_read(target);
-                self.check_expr(value);
+                match &value.kind {
+                    // ตำแหน่งของ `op=` ถูกหาครั้งเดียวและตรวจไปแล้วข้างบน (`D-038`)
+                    ExprKind::Binary { rhs, .. } if *compound => self.check_expr(rhs),
+                    _ => self.check_expr(value),
+                }
                 let value_tainted = self.expr_zero_on_free_tainted(value);
                 if matches!(target.kind, ExprKind::Index { .. }) && self.expr_owns_container(value)
                 {
@@ -1345,6 +1350,7 @@ impl OwnershipVerifier {
             | ExprKind::UnitLit { .. }
             | ExprKind::FloatLit(_)
             | ExprKind::StrLit(_)
+            | ExprKind::ByteLit(_)
             | ExprKind::BoolLit(_) => {}
             ExprKind::Ident(name) => self.check_var_live(name, &expr.span),
             ExprKind::Unary { operand, .. } => self.check_expr(operand),
@@ -2072,6 +2078,7 @@ impl OwnershipVerifier {
             | ExprKind::UnitLit { .. }
             | ExprKind::FloatLit(_)
             | ExprKind::StrLit(_)
+            | ExprKind::ByteLit(_)
             | ExprKind::BoolLit(_)
             | ExprKind::Ident(_)
             | ExprKind::UnsafeBlock(_) => {}
@@ -2212,6 +2219,7 @@ impl OwnershipVerifier {
             | ExprKind::UnitLit { .. }
             | ExprKind::FloatLit(_)
             | ExprKind::StrLit(_)
+            | ExprKind::ByteLit(_)
             | ExprKind::BoolLit(_) => {}
         }
     }
@@ -2290,6 +2298,7 @@ impl OwnershipVerifier {
             ExprKind::IntLit(_) | ExprKind::UnitLit { .. } => Some(Type::I64),
             ExprKind::FloatLit(_) => Some(Type::F64),
             ExprKind::StrLit(_) => Some(Type::Str),
+            ExprKind::ByteLit(_) => Some(Type::U8),
             ExprKind::BoolLit(_) => Some(Type::Bool),
             ExprKind::Ident(name) => self.lookup_var(name).and_then(|v| v.ty.clone()),
             ExprKind::StructLit { name, fields } => {

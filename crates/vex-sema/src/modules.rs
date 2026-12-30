@@ -570,10 +570,12 @@ impl<'a> Merger<'a> {
             Stmt::Assign {
                 target,
                 value,
+                compound,
                 span,
             } => Stmt::Assign {
                 target: self.rewrite_expr(unit, target, generic_params, locals),
                 value: self.rewrite_expr(unit, value, generic_params, locals),
+                compound: *compound,
                 span: span.clone(),
             },
             Stmt::If(if_stmt) => Stmt::If(self.rewrite_if(unit, if_stmt, generic_params, locals)),
@@ -724,6 +726,7 @@ impl<'a> Merger<'a> {
             | ExprKind::UnitLit { .. }
             | ExprKind::FloatLit(_)
             | ExprKind::StrLit(_)
+            | ExprKind::ByteLit(_)
             | ExprKind::BoolLit(_)
             | ExprKind::Ident(_) => expr.kind.clone(),
             ExprKind::Unary { op, operand } => ExprKind::Unary {

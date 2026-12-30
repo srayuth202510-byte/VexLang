@@ -1415,8 +1415,29 @@ impl<'m> FnLowerer<'m> {
             }
             Stmt::Assign {
                 target,
+                value:
+                    Expr {
+                        kind: ExprKind::Binary { op, rhs, .. },
+                        ..
+                    },
+                compound: true,
+                span,
+            } => {
+                // หาตำแหน่งครั้งเดียว อ่านค่าเดิม แล้วจึงคำนวณฝั่งขวา (`D-038`)
+                if let Some((ptr, sema, ty)) = self.lower_place_addr(target) {
+                    let old = self.emit_val(ty, IrInstKind::Load { ptr, ty }, span.clone());
+                    if let Some((rval, _, _)) = self.lower_expr(rhs, Some(&sema))
+                        && let Some(val) = self.emit_arith(*op, ty, old, rval, span)
+                    {
+                        self.emit_void(IrInstKind::Store { ptr, val, ty }, span.clone());
+                    }
+                }
+            }
+            Stmt::Assign {
+                target,
                 value,
                 span,
+                ..
             } => {
                 if matches!(&target.kind, ExprKind::Ident(n) if n == "_") {
                     self.lower_discard(value, None, span);
@@ -2235,6 +2256,12 @@ impl<'m> FnLowerer<'m> {
                 );
                 Some((val, Type::Str, IrType::Str))
             }
+            ExprKind::ByteLit(b) => {
+                let ty = IrType::U8;
+                let bits = u64::from(*b);
+                let val = self.emit_val(ty, IrInstKind::ConstInt { ty, bits }, expr.span.clone());
+                Some((val, Type::U8, ty))
+            }
             ExprKind::BoolLit(b) => {
                 let val = self.emit_val(IrType::Bool, IrInstKind::ConstBool(*b), expr.span.clone());
                 Some((val, Type::Bool, IrType::Bool))
@@ -2861,6 +2888,19 @@ impl<'m> FnLowerer<'m> {
             return Some((val, Type::Bool, IrType::Bool));
         }
 
+        let val = self.emit_arith(op, lir, lval, rval, span)?;
+        Some((val, lsema, lir))
+    }
+
+    /// คำนวณ `lhs op rhs` ที่ไม่ใช่การเปรียบเทียบหรือตรรกะ
+    fn emit_arith(
+        &mut self,
+        op: BinaryOp,
+        ty: IrType,
+        lhs: ValueId,
+        rhs: ValueId,
+        span: &Span,
+    ) -> Option<ValueId> {
         let (kind, overflow) = match op {
             BinaryOp::Add => (BinOpKind::Add, OverflowMode::Checked),
             BinaryOp::Sub => (BinOpKind::Sub, OverflowMode::Checked),
@@ -2878,18 +2918,17 @@ impl<'m> FnLowerer<'m> {
             _ => return None,
         };
 
-        let val = self.emit_val(
-            lir,
+        Some(self.emit_val(
+            ty,
             IrInstKind::BinOp {
                 op: kind,
-                ty: lir,
+                ty,
                 overflow,
-                lhs: lval,
-                rhs: rval,
+                lhs,
+                rhs,
             },
             span.clone(),
-        );
-        Some((val, lsema, lir))
+        ))
     }
 
     fn lower_call(
@@ -3653,6 +3692,8 @@ fn format_expr_label(expr: &Expr) -> String {
         }
         ExprKind::FloatLit(raw) => raw.clone(),
         ExprKind::StrLit(s) => format!("{s:?}"),
+        ExprKind::ByteLit(b'"') => "'\"'".to_string(),
+        ExprKind::ByteLit(b) => format!("'{}'", b.escape_ascii()),
         ExprKind::BoolLit(b) => b.to_string(),
         ExprKind::Ident(name) => name.clone(),
         ExprKind::Unary { op, operand } => {

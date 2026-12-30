@@ -64,7 +64,7 @@ func read_file(path str, inout buf []u8) Result[usize, str] {
             if n <= 0 {
                 break
             }
-            used = used + usize(n)
+            used += usize(n)
         }
         unsafe {
             _ = close(fd)
@@ -114,10 +114,10 @@ func run_vex(opts Options, sub str, target str, output str) i32 {
         argv[1] = arena_str(sub).ptr
         argv[2] = arena_str(target).ptr
         var n usize = 3
-        if output.len > usize(0) {
+        if output.len > 0 {
             argv[n] = arena_str("-o").ptr
-            argv[n + usize(1)] = arena_str(output).ptr
-            n = n + usize(2)
+            argv[n + 1] = arena_str(output).ptr
+            n += 2
         }
         if opts.locked {
             argv[n] = arena_str("--locked").ptr
@@ -130,7 +130,7 @@ func build(opts Options, name str) i32 {
     @arena(65536) {
         unsafe {
             // มีโฟลเดอร์อยู่แล้วไม่ใช่ปัญหา; ถ้าสร้างไม่ได้จริง `vex build` จะรายงานเอง
-            _ = mkdir("target", 493)
+            _ = mkdir("target", 0o755)
         }
         return run_vex(opts, "build", "main.vex", arena_str("target/", name))
     }
@@ -192,7 +192,7 @@ func change_dir(dir str) bool {
 
 pub func main() i32 {
     args := os.args()
-    if args.len < usize(2) {
+    if args.len < 2 {
         usage()
         return 64
     }
@@ -209,10 +209,10 @@ pub func main() i32 {
     var dir str = "."
     var seen_dir bool = false
     var locked bool = false
-    for var i usize = 2; i < args.len; i = i + usize(1) {
+    for var i usize = 2; i < args.len; i += 1 {
         if args[i] == "--locked" {
             locked = true
-        } else if seen_dir || args[i].len == usize(0) || args[i][0] == 45 {
+        } else if seen_dir || args[i].len == 0 || args[i][0] == '-' {
             fail("unexpected argument (see `vexctl help`)")
             return 64
         } else {

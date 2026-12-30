@@ -7,21 +7,21 @@ pub type Range struct {
 }
 
 func is_space(b u8) bool {
-    return b == 32 || b == 9 || b == 13
+    return b == ' ' || b == '\t' || b == '\r'
 }
 
 func skip_space(src []u8, from usize) usize {
     var i usize = from
     for i < src.len && is_space(src[i]) {
-        i = i + usize(1)
+        i += 1
     }
     return i
 }
 
 func line_end(src []u8, from usize) usize {
     var i usize = from
-    for i < src.len && src[i] != 10 {
-        i = i + usize(1)
+    for i < src.len && src[i] != '\n' {
+        i += 1
     }
     return i
 }
@@ -30,7 +30,7 @@ func matches_at(src []u8, at usize, want str) bool {
     if at + want.len > src.len {
         return false
     }
-    for var i usize = 0; i < want.len; i = i + usize(1) {
+    for var i usize = 0; i < want.len; i += 1 {
         if src[at + i] != want[i] {
             return false
         }
@@ -44,25 +44,25 @@ pub func find_string(src []u8, key str) Result[Range, str] {
     for pos < src.len {
         end := line_end(src, pos)
         begin := skip_space(src, pos)
-        pos = end + usize(1)
-        if begin < end && src[begin] == 91 {
+        pos = end + 1
+        if begin < end && src[begin] == '[' {
             break
         }
         if !matches_at(src, begin, key) {
             continue
         }
         eq := skip_space(src, begin + key.len)
-        if eq >= end || src[eq] != 61 {
+        if eq >= end || src[eq] != '=' {
             continue
         }
-        quote := skip_space(src, eq + usize(1))
-        if quote >= end || src[quote] != 34 {
+        quote := skip_space(src, eq + 1)
+        if quote >= end || src[quote] != '"' {
             return Err("value must be a double-quoted string")
         }
-        start := quote + usize(1)
+        start := quote + 1
         var close usize = start
-        for close < end && src[close] != 34 {
-            close = close + usize(1)
+        for close < end && src[close] != '"' {
+            close += 1
         }
         if close >= end {
             return Err("unterminated string")
@@ -74,14 +74,14 @@ pub func find_string(src []u8, key str) Result[Range, str] {
 
 // ชื่อ package ถูกใช้เป็นชื่อไฟล์ผลลัพธ์ จึงยอมเฉพาะ [A-Za-z0-9_-] และห้ามขึ้นต้นด้วย `-`
 pub func is_safe_name(src []u8, r Range) bool {
-    if r.start >= r.end || r.end > src.len || src[r.start] == 45 {
+    if r.start >= r.end || r.end > src.len || src[r.start] == '-' {
         return false
     }
-    for var i usize = r.start; i < r.end; i = i + usize(1) {
+    for var i usize = r.start; i < r.end; i += 1 {
         b := src[i]
-        letter := (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-        digit := b >= 48 && b <= 57
-        if !letter && !digit && b != 95 && b != 45 {
+        letter := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        digit := b >= '0' && b <= '9'
+        if !letter && !digit && b != '_' && b != '-' {
             return false
         }
     }

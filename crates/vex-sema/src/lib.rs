@@ -1549,7 +1549,13 @@ impl Checker {
                 }
                 false
             }
-            Stmt::Assign { target, value, .. } => {
+            Stmt::Assign {
+                target,
+                value,
+                compound,
+                ..
+            } => {
+                let before = self.diagnostics.len();
                 // รองรับการทิ้งค่าด้วย `_ = expr`
                 if matches!(&target.kind, ExprKind::Ident(n) if n == "_") {
                     let _ = self.check_expr(value, None);
@@ -1559,6 +1565,15 @@ impl Checker {
                     let _ = self.check_expr(value, Some(&target_ty));
                 } else {
                     let _ = self.check_expr(value, None);
+                }
+                if *compound {
+                    // `op=` ตรวจ `target` ทั้งในฐานะที่เขียนและค่าที่อ่าน จึงรายงานปัญหาเดียวกันครั้งเดียว
+                    let mut seen = BTreeSet::new();
+                    let added = self.diagnostics.split_off(before);
+                    self.diagnostics.extend(added.into_iter().filter(|d| {
+                        let at = d.span.as_ref().map(|s| (s.byte_start, s.byte_end));
+                        seen.insert((d.code, at))
+                    }));
                 }
                 false
             }
@@ -2254,6 +2269,7 @@ impl Checker {
                 _ => Type::F64,
             },
             ExprKind::StrLit(_) => Type::Str,
+            ExprKind::ByteLit(_) => Type::U8,
             ExprKind::BoolLit(_) => Type::Bool,
             ExprKind::Ident(name) => {
                 let Some(binding) = self.lookup_var(name) else {

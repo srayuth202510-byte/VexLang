@@ -961,17 +961,9 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let expr = self.parse_expr(true)?;
-                if self.check(&TokenKind::Eq) {
-                    let _ = self.bump();
-                    let value = self.parse_expr(true)?;
-                    let stmt = Self::build_assign(expr, value)?;
-                    self.expect_term()?;
-                    Ok(stmt)
-                } else {
-                    let span = expr.span.clone();
-                    self.expect_term()?;
-                    Ok(Stmt::Expr { expr, span })
-                }
+                let stmt = self.parse_assign_tail(expr, true)?;
+                self.expect_term()?;
+                Ok(stmt)
             }
         }
     }
@@ -1072,8 +1064,47 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// อ่าน `= y` หรือ `op= y` ต่อจาก `expr`; ถ้าไม่มีทั้งคู่คือคำสั่งที่เป็นนิพจน์
+    fn parse_assign_tail(
+        &mut self,
+        expr: Expr,
+        allow_struct_lit: bool,
+    ) -> Result<Stmt, Box<Diagnostic>> {
+        let op = match &self.current().kind {
+            TokenKind::Eq => None,
+            TokenKind::OpEq(op) => Self::infix_op(op).map(|(op, _, _)| op),
+            _ => {
+                let span = expr.span.clone();
+                return Ok(Stmt::Expr { expr, span });
+            }
+        };
+        let _ = self.bump();
+        let rhs = self.parse_expr(allow_struct_lit)?;
+        let Some(op) = op else {
+            return Self::build_assign(expr, rhs, false);
+        };
+        if matches!(&expr.kind, ExprKind::Ident(n) if n == "_") {
+            return Err(parse_error(
+                "E0151",
+                "invalid_assign_target",
+                expr.span.clone(),
+                "`_` has no value to update; use `_ = expr` to discard a value",
+                "`_` ไม่มีค่าเดิมให้คำนวณต่อ ถ้าต้องการทิ้งค่าให้ใช้ `_ = expr`",
+            ));
+        }
+        let value = Expr {
+            span: merge_span(&expr.span, &rhs.span),
+            kind: ExprKind::Binary {
+                op,
+                lhs: Box::new(expr.clone()),
+                rhs: Box::new(rhs),
+            },
+        };
+        Self::build_assign(expr, value, true)
+    }
+
     /// ตรวจว่าฝั่งซ้ายของ `=` เป็น `PlaceExpr` ที่แก้ไขได้จริง (`x`, `a.b`, `*p`, `s[i]`)
-    fn build_assign(target: Expr, value: Expr) -> Result<Stmt, Box<Diagnostic>> {
+    fn build_assign(target: Expr, value: Expr, compound: bool) -> Result<Stmt, Box<Diagnostic>> {
         let is_place = matches!(
             target.kind,
             ExprKind::Ident(_)
@@ -1097,6 +1128,7 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Assign {
             target,
             value,
+            compound,
             span,
         })
     }
@@ -1229,23 +1261,15 @@ impl<'a> Parser<'a> {
             Some(self.parse_short_var_decl(false)?)
         } else {
             let expr = self.parse_expr(false)?;
-            if self.check(&TokenKind::Eq) {
-                let _ = self.bump();
-                let value = self.parse_expr(false)?;
-                Some(Self::build_assign(expr, value)?)
-            } else if self.check(&TokenKind::Semi) {
-                let span = expr.span.clone();
-                Some(Stmt::Expr { expr, span })
-            } else {
+            match self.parse_assign_tail(expr, false)? {
                 // รูปแบบที่ 2: `for cond { ... }`
-                let body = self.parse_block()?;
-                self.expect_term()?;
-                let span = merge_span(&kw.span, &body.span);
-                return Ok(Stmt::For(ForStmt::While {
-                    cond: expr,
-                    body,
-                    span,
-                }));
+                Stmt::Expr { expr: cond, .. } if !self.check(&TokenKind::Semi) => {
+                    let body = self.parse_block()?;
+                    self.expect_term()?;
+                    let span = merge_span(&kw.span, &body.span);
+                    return Ok(Stmt::For(ForStmt::While { cond, body, span }));
+                }
+                stmt => Some(stmt),
             }
         };
 
@@ -1261,14 +1285,7 @@ impl<'a> Parser<'a> {
             None
         } else {
             let expr = self.parse_expr(false)?;
-            if self.check(&TokenKind::Eq) {
-                let _ = self.bump();
-                let value = self.parse_expr(false)?;
-                Some(Box::new(Self::build_assign(expr, value)?))
-            } else {
-                let span = expr.span.clone();
-                Some(Box::new(Stmt::Expr { expr, span }))
-            }
+            Some(Box::new(self.parse_assign_tail(expr, false)?))
         };
         let body = self.parse_block()?;
         self.expect_term()?;
@@ -1392,6 +1409,14 @@ impl<'a> Parser<'a> {
             TokenKind::IntLit(v) => {
                 let expr = Expr {
                     kind: ExprKind::IntLit(*v),
+                    span: tok.span.clone(),
+                };
+                let _ = self.bump();
+                Ok(expr)
+            }
+            TokenKind::ByteLit(b) => {
+                let expr = Expr {
+                    kind: ExprKind::ByteLit(*b),
                     span: tok.span.clone(),
                 };
                 let _ = self.bump();
