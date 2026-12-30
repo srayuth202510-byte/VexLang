@@ -53,9 +53,9 @@ impl ErrorExplanation {
 const KNOWN_CODES: &[&str] = &[
     "E0001", "E0002", "E0003", "E0101", "E0102", "E0103", "E0104", "E0105", "E0106", "E0150",
     "E0151", "E0200", "E0201", "E0202", "E0203", "E0204", "E0205", "E0206", "E0207", "E0208",
-    "E0209", "E0210", "E0211", "E0212", "E0213", "E0214", "E0220", "E0221", "E0230", "E0240",
-    "E0241", "E0242", "E0300", "E0301", "E0401", "E0402", "E0900", "E0910", "E0911", "E0920",
-    "E0921",
+    "E0209", "E0210", "E0211", "E0212", "E0213", "E0214", "E0215", "E0220", "E0221", "E0230",
+    "E0240", "E0241", "E0242", "E0300", "E0301", "E0401", "E0402", "E0900", "E0910", "E0911",
+    "E0920", "E0921",
 ];
 
 const EXPLANATIONS: &[ErrorExplanation] = &[
@@ -292,6 +292,15 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         summary_th: "เงื่อนไข `requires` หรือ `ensures` ของฟังก์ชันมีค่าเป็นเท็จใน dev build (`D-015`, `D-018`) ส่วน `--release` จะตรวจเฉพาะชนิดข้อมูลโดยไม่ฝัง assertion ตอนรัน",
         bad_example: "func ratio(x i64, d i64) i64 requires d > 0 { return x / d }\n_ = ratio(10, 0)",
         good_example: "func ratio(x i64, d i64) i64 requires d > 0 { return x / d }\n_ = ratio(10, 2)",
+    },
+    ErrorExplanation {
+        code: "E0215",
+        title_en: "`match` does not handle every case exactly once",
+        title_th: "`match` ไม่ครบทุกกรณี หรือมีแขนที่ไม่มีทางถูกใช้",
+        summary_en: "Every variant of an `enum`, or both `Ok` and `Err` of a `Result`, needs exactly one arm (`D-028`). `else` handles the remaining variants, must come last, and is rejected when nothing remains.",
+        summary_th: "ทุก variant ของ `enum` หรือทั้ง `Ok` และ `Err` ของ `Result` ต้องมีแขนรับหนึ่งแขนพอดี (`D-028`) ส่วน `else` รับ variant ที่เหลือ ต้องอยู่ท้ายสุด และห้ามมีเมื่อไม่เหลืออะไรให้รับ",
+        bad_example: "match r {\n    Ok(n) { use(n) }\n}",
+        good_example: "match r {\n    Ok(n) { use(n) }\n    Err(msg) { io.eprint(msg) }\n}",
     },
     ErrorExplanation {
         code: "E0220",

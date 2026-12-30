@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use vex_diag::{Diagnostic, Severity, Span, SuggestedEdit};
 use vex_parser::{
     BinaryOp, Block, CallArg, DeferBody, ElseBranch, Expr, ExprKind, ForStmt, FuncDecl, IfStmt,
-    ParamMode, Stmt, TopDecl, TypeExpr, TypeKind, UnaryOp,
+    MatchStmt, ParamMode, Stmt, TopDecl, TypeExpr, TypeKind, UnaryOp,
 };
 
 use crate::types::{FuncSig, StructInfo, Type, is_place_expr};
@@ -67,6 +67,8 @@ struct OwnVar {
     ty: Option<Type>,
     is_inout_param: bool,
     is_let_param: bool,
+    /// ชื่อที่ `match` แกะออกมา: container ข้างในยังเป็นของค่าต้นทาง จึงอ่านได้อย่างเดียว (`D-028`)
+    is_match_payload: bool,
     state: MoveState,
     local_ref_origin: Option<LocalRefOrigin>,
     declared_loop_depth: usize,
@@ -110,6 +112,13 @@ struct ArgAccess {
     span: Span,
 }
 
+/// ตัวแปรต้นทางที่ `match` กำลังแกะ container ออกมาอ่านอยู่ (ห้ามแก้หรือย้ายจนกว่าจะจบ `match`)
+#[derive(Debug, Clone)]
+struct MatchSource {
+    path: AccessPath,
+    scope_depth: usize,
+}
+
 type ScopeSnapshot = Vec<BTreeMap<String, OwnVar>>;
 
 /// เฟรมติดตามสถานะ `continue` และ `break` ของลูป `for` ที่ครอบอยู่
@@ -136,6 +145,7 @@ pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<
         loop_frames: Vec::new(),
         next_region_id: 0,
         region_stack: Vec::new(),
+        match_sources: Vec::new(),
         diagnostics: Vec::new(),
     };
 
@@ -169,6 +179,7 @@ struct OwnershipVerifier {
     loop_frames: Vec<LoopFrame>,
     next_region_id: u32,
     region_stack: Vec<RegionTag>,
+    match_sources: Vec<MatchSource>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -225,6 +236,7 @@ impl OwnershipVerifier {
                     ty,
                     is_inout_param: param_mode == Some(ParamMode::Inout),
                     is_let_param: param_mode == Some(ParamMode::Let),
+                    is_match_payload: false,
                     state: MoveState::Live,
                     local_ref_origin: origin,
                     declared_loop_depth: self.loop_depth,
@@ -261,6 +273,7 @@ impl OwnershipVerifier {
         self.loop_depth = 0;
         self.loop_frames.clear();
         self.region_stack.clear();
+        self.match_sources.clear();
         self.push_scope();
 
         let sig = self.functions.get(&func.name).cloned();
@@ -349,6 +362,7 @@ impl OwnershipVerifier {
                     self.consume_into_binding("_", value);
                     return false;
                 }
+                self.check_match_source_unchanged(target, span);
                 if let ExprKind::Ident(name) = &target.kind {
                     // ตรวจ RHS ก่อนเสมอเพื่อให้ `x = use(x)` หลัง `move` ยังถูกจับ E0208
                     self.check_expr(value);
@@ -462,6 +476,7 @@ impl OwnershipVerifier {
                 false
             }
             Stmt::If(if_stmt) => self.check_if(if_stmt),
+            Stmt::Match(m) => self.check_match(m),
             Stmt::For(for_stmt) => {
                 self.check_for(for_stmt);
                 false
@@ -646,6 +661,11 @@ impl OwnershipVerifier {
                     self.emit_move_out_of_borrowed_param(name, var.is_inout_param, &expr.span);
                     return;
                 }
+                if var.is_match_payload {
+                    self.emit_move_out_of_match_payload(name, &expr.span);
+                    return;
+                }
+                self.check_match_source_unchanged(expr, &expr.span);
                 // จับการโอนตัวแปรเดียวกันซ้ำในนิพจน์เดียว เช่น `Pair { a: v, b: v }`
                 self.check_var_live(name, &expr.span);
                 if let Some(var) = self.lookup_var_mut(name) {
@@ -660,6 +680,11 @@ impl OwnershipVerifier {
                 if !self.expr_owns_container(expr) {
                     return;
                 }
+                if let Some(root) = self.match_payload_root(expr) {
+                    self.emit_move_out_of_match_payload(&root, &expr.span);
+                    return;
+                }
+                self.check_match_source_unchanged(expr, &expr.span);
                 let Some(root) = self.movable_field_root(expr).map(str::to_string) else {
                     self.emit_partial_move(expr);
                     return;
@@ -710,6 +735,65 @@ impl OwnershipVerifier {
                 span: span.clone(),
                 replacement: name.to_string(),
                 description: format!("เปลี่ยนหัวฟังก์ชันของพารามิเตอร์ `{name}` เป็น `move {name} ...`"),
+            },
+        );
+    }
+
+    /// คืนชื่อตัวแปรราก เมื่อ `expr` อ่านผ่านชื่อที่ `match` แกะออกมาและตัวแปรนั้นถือ container อยู่
+    fn match_payload_root(&self, expr: &Expr) -> Option<String> {
+        let root = Self::extract_place_path(expr)?.root;
+        self.lookup_var(&root)
+            .is_some_and(|v| {
+                v.is_match_payload && v.ty.as_ref().is_none_or(|t| self.type_owns_container(t))
+            })
+            .then_some(root)
+    }
+
+    fn emit_move_out_of_match_payload(&mut self, name: &str, span: &Span) {
+        self.emit_with_edit(
+            "E0204",
+            "cannot_move_match_payload",
+            span.clone(),
+            format!(
+                "cannot move an owned container out of `{name}`: the matched value still owns it"
+            ),
+            format!("ห้ามย้าย container ออกจาก `{name}` เพราะค่าที่ `match` อยู่ยังเป็นเจ้าของ"),
+            SuggestedEdit {
+                span: span.clone(),
+                replacement: name.to_string(),
+                description: format!("อ่าน `{name}` ภายในแขนนี้ หรือใช้ `?` เพื่อย้ายค่าออกจาก `Result`"),
+            },
+        );
+    }
+
+    /// ห้ามแก้หรือย้ายตัวแปรต้นทางระหว่างที่แขนของ `match` ยังอ่าน container ข้างในอยู่ (`D-028` ข้อ 6)
+    fn check_match_source_unchanged(&mut self, place: &Expr, span: &Span) {
+        let Some(path) = Self::extract_place_path(place) else {
+            return;
+        };
+        let Some(depth) = self.lookup_var(&path.root).map(|v| v.declared_scope_depth) else {
+            return;
+        };
+        if !self
+            .match_sources
+            .iter()
+            .any(|s| s.scope_depth == depth && s.path.overlaps(&path))
+        {
+            return;
+        }
+        let name = path.display();
+        self.emit_with_edit(
+            "E0204",
+            "match_source_in_use",
+            span.clone(),
+            format!(
+                "cannot change or move `{name}` while `match` is reading the container inside it"
+            ),
+            format!("ห้ามแก้หรือย้าย `{name}` ระหว่างที่ `match` ยังอ่าน container ข้างในอยู่"),
+            SuggestedEdit {
+                span: span.clone(),
+                replacement: name.clone(),
+                description: format!("ย้ายการแก้ไข `{name}` ไปไว้หลังจบ `match`"),
             },
         );
     }
@@ -840,6 +924,98 @@ impl OwnershipVerifier {
                 self.scopes = Self::join_snapshots(&[then_after, else_after]);
                 false
             }
+        }
+    }
+
+    fn check_match(&mut self, m: &MatchStmt) -> bool {
+        let value = &m.scrutinee;
+        self.check_expr(value);
+        let ty = self.infer_expr_type(value);
+        let origin = self.expr_local_ref_origin(value);
+        let region = self.expr_escape_region(value);
+        let tainted = self.expr_zero_on_free_tainted(value);
+        let owns = ty.as_ref().is_none_or(|t| self.type_owns_container(t));
+        // ค่าชั่วคราวถูกคืนเมื่อจบ `match` จึงโอนตัวแปรที่ห่ออยู่ไปด้วย (คู่กับ `lower_match`)
+        self.consume_temporary(value);
+        let sources_before = self.match_sources.len();
+        if owns && is_place_expr(value) {
+            let mut place = value;
+            while let ExprKind::Dbg { expr: inner } = &place.kind {
+                place = inner;
+            }
+            let source = Self::extract_place_path(place).and_then(|path| {
+                let scope_depth = self.lookup_var(&path.root)?.declared_scope_depth;
+                Some(MatchSource { path, scope_depth })
+            });
+            match source {
+                Some(s) => self.match_sources.push(s),
+                // หาตัวแปรต้นทางไม่ได้ จึงคุ้มครอง container ข้างในไม่ได้ (`P1`)
+                None => self.emit_partial_move(value),
+            }
+        }
+
+        let before = self.scopes.clone();
+        let mut open_ends = Vec::new();
+        for arm in &m.arms {
+            self.scopes.clone_from(&before);
+            self.push_scope();
+            for (i, (name, _)) in arm.bindings.iter().enumerate() {
+                let field_ty = self.variant_field_type(ty.as_ref(), &arm.variant, i);
+                let holds_ref = field_ty
+                    .as_ref()
+                    .is_none_or(|t| t.can_hold_region_ref(&self.structs));
+                self.bind_var(
+                    name.clone(),
+                    field_ty,
+                    None,
+                    origin.filter(|_| holds_ref),
+                    region.filter(|_| holds_ref),
+                    tainted,
+                );
+                if let Some(var) = self.scopes.last_mut().and_then(|s| s.get_mut(name)) {
+                    var.is_match_payload = true;
+                }
+            }
+            let terminated = self.check_block(&arm.body, false);
+            if !terminated {
+                let top_idx = self.defer_reads.len().saturating_sub(1);
+                self.check_defer_reads_down_to(top_idx);
+                self.apply_defer_moves_down_to(top_idx);
+            }
+            self.pop_scope();
+            if !terminated {
+                open_ends.push(self.scopes.clone());
+            }
+        }
+        if let Some(block) = &m.else_block {
+            self.scopes.clone_from(&before);
+            if !self.check_block(block, true) {
+                open_ends.push(self.scopes.clone());
+            }
+        }
+        self.match_sources.truncate(sources_before);
+        if open_ends.is_empty() {
+            return true;
+        }
+        self.scopes = Self::join_snapshots(&open_ends);
+        false
+    }
+
+    /// ชนิดของ field ลำดับ `idx` ใน variant ที่ `match` แกะออกมา
+    fn variant_field_type(&self, ty: Option<&Type>, variant: &str, idx: usize) -> Option<Type> {
+        match ty? {
+            Type::Result { ok, .. } if variant == "Ok" => Some((**ok).clone()),
+            Type::Result { err, .. } if variant == "Err" => Some((**err).clone()),
+            Type::Enum(name) => self
+                .enums
+                .get(name)?
+                .variants
+                .iter()
+                .find(|v| v.name == variant)?
+                .fields
+                .get(idx)
+                .cloned(),
+            _ => None,
         }
     }
 
@@ -1352,6 +1528,9 @@ impl OwnershipVerifier {
                 );
             }
 
+            if arg.mode != ParamMode::Let {
+                self.check_match_source_unchanged(&arg.expr, &arg.span);
+            }
             if arg.mode == ParamMode::Move {
                 if let ExprKind::Ident(var_name) = &arg.expr.kind {
                     if self.lookup_var(var_name).is_some_and(|v| v.is_inout_param) {
@@ -1391,6 +1570,8 @@ impl OwnershipVerifier {
                                 ),
                             },
                         );
+                    } else if self.match_payload_root(&arg.expr).is_some() {
+                        self.emit_move_out_of_match_payload(var_name, &arg.span);
                     }
                 } else if matches!(
                     arg.expr.kind,
@@ -1762,6 +1943,19 @@ impl OwnershipVerifier {
                             }
                             ElseBranch::Block(b) => Self::collect_block_reads(b, out),
                         }
+                    }
+                }
+                Stmt::Match(m) => {
+                    Self::collect_expr_reads(&m.scrutinee, out);
+                    for arm in &m.arms {
+                        let mut reads = Vec::new();
+                        Self::collect_block_reads(&arm.body, &mut reads);
+                        // ชื่อที่แขนนี้รับค่าเองไม่ใช่ตัวแปรภายนอก
+                        reads.retain(|(n, _)| arm.bindings.iter().all(|(b, _)| b != n));
+                        out.append(&mut reads);
+                    }
+                    if let Some(b) = &m.else_block {
+                        Self::collect_block_reads(b, out);
                     }
                 }
                 Stmt::For(for_stmt) => match for_stmt {

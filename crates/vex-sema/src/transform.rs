@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use vex_diag::Span;
 use vex_parser::{
     Block, CallArg, ContractKind, DeferBody, ElseBranch, Expr, ExprKind, FieldInit, ForStmt,
-    FuncDecl, IfStmt, Param, Stmt, TypeExpr, TypeKind,
+    FuncDecl, IfStmt, MatchArm, MatchStmt, Param, Stmt, TypeExpr, TypeKind,
 };
 
 /// เปรียบเทียบ span แบบเต็ม (ใช้เป็น key สำหรับ rewrite table)
@@ -204,6 +204,13 @@ fn substitute_stmt(stmt: &Stmt, subst: &BTreeMap<String, TypeExpr>) -> Stmt {
             span: span.clone(),
         },
         Stmt::If(if_stmt) => Stmt::If(substitute_if(if_stmt, subst)),
+        Stmt::Match(m) => Stmt::Match(map_match_blocks(
+            MatchStmt {
+                scrutinee: substitute_expr(&m.scrutinee, subst),
+                ..m.clone()
+            },
+            |b| substitute_block(&b, subst),
+        )),
         Stmt::For(for_stmt) => Stmt::For(match for_stmt {
             ForStmt::Infinite { body, span } => ForStmt::Infinite {
                 body: substitute_block(body, subst),
@@ -265,6 +272,23 @@ fn substitute_stmt(stmt: &Stmt, subst: &BTreeMap<String, TypeExpr>) -> Stmt {
             expr: substitute_expr(expr, subst),
             span: span.clone(),
         },
+    }
+}
+
+/// แปลงบล็อกของทุกแขนใน `match` รวม `else` (จุดเดียวที่ทุก pass ใช้ จึงไม่มีแขนใดถูกข้าม)
+fn map_match_blocks(m: MatchStmt, f: impl Fn(Block) -> Block) -> MatchStmt {
+    MatchStmt {
+        scrutinee: m.scrutinee,
+        arms: m
+            .arms
+            .into_iter()
+            .map(|arm| MatchArm {
+                body: f(arm.body),
+                ..arm
+            })
+            .collect(),
+        else_block: m.else_block.map(f),
+        span: m.span,
     }
 }
 
@@ -536,6 +560,10 @@ fn rewrite_stmt(stmt: Stmt, rw: &Rewrites) -> Stmt {
             span,
         },
         Stmt::If(if_stmt) => Stmt::If(rewrite_if(if_stmt, rw)),
+        Stmt::Match(mut m) => {
+            m.scrutinee = rewrite_expr(m.scrutinee, rw);
+            Stmt::Match(map_match_blocks(m, |b| rewrite_block(b, rw)))
+        }
         Stmt::For(for_stmt) => Stmt::For(match for_stmt {
             ForStmt::Infinite { body, span } => ForStmt::Infinite {
                 body: rewrite_block(body, rw),
@@ -700,6 +728,9 @@ fn inject_ensures_block(mut block: Block, ensures: &[(ContractKind, Expr, Span)]
                     span: if_stmt.span,
                 }));
             }
+            Stmt::Match(m) => stmts.push(Stmt::Match(map_match_blocks(m, |b| {
+                inject_ensures_block(b, ensures)
+            }))),
             Stmt::For(for_stmt) => {
                 let transformed = match for_stmt {
                     ForStmt::Infinite { body, span } => ForStmt::Infinite {

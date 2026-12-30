@@ -44,8 +44,8 @@
   - เขียนทับ aggregate ผ่าน raw pointer (`*p = ...`) ไม่คืนค่าเดิม เพราะพิสูจน์ไม่ได้ว่ายังมีชีวิต
 - **แผนแก้ไข:** Phase 4 เพิ่ม element drop glue ใน runtime
 
-## KL-007 — อ่าน Payload ของ `Result`/`enum` โดยไม่ผ่าน `?` ไม่ได้
-- **ตำแหน่งที่เกี่ยวข้อง:** [tools/vexctl/main.vex](../../tools/vexctl/main.vex), [crates/vex-sema/src/lib.rs](../../crates/vex-sema/src/lib.rs)
-- **ข้อจำกัด:** พบตอนเขียน `vexctl`: มีเพียง `.is_ok`/`.is_err`/`.tag`, `?` และ `t.must` จึงพิมพ์ข้อความใน `Err` หรืออ่านค่าใน variant ของ `enum` ไม่ได้ และแปลง `[]u8` เป็น `str` ไม่ได้
-- **ทางเลี่ยง:** พิมพ์ข้อความตรงจุดที่พบ error แล้วส่งผลกลับผ่าน `inout`
-- **แผนแก้ไข:** เสนอ `match`/`switch` บน `enum` และ `Result` เป็น decision ใหม่ใน Phase 4
+## KL-007 — แปลง `[]u8` เป็น `str` ไม่ได้
+- **ตำแหน่งที่เกี่ยวข้อง:** [tools/vexctl/main.vex](../../tools/vexctl/main.vex)
+- **ข้อจำกัด:** พบตอนเขียน `vexctl`: ไม่มีทางแปลงไบต์ที่อ่านจากไฟล์เป็น `str` จึงต้องพิมพ์ผ่าน `write` ของ libc
+- **ปิดแล้วบางส่วน:** เดิมอ่าน payload ของ `Result`/`enum` โดยไม่ผ่าน `?` ไม่ได้ ปัจจุบันใช้ `match` (`D-028`); ยังย้าย container ออกจาก payload ไม่ได้ (`KL-006`)
+- **แผนแก้ไข:** เสนอฟังก์ชันแปลงที่ตรวจ UTF-8 ใน `std/text` เป็น decision ใหม่

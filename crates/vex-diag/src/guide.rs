@@ -257,6 +257,7 @@ func main() i32 {
             "`defer { ... }` and `defer expr` run LIFO on normal exit, `return`, `?`, `break`, and `continue`.",
             "`return`, `?`, `break`, and `continue` may not escape a `defer` block (E0213).",
             "`func main()` may return `void`, `i32`, or `Result[void|i32, E]`.",
+            "Read a `Result` or `enum` with `match v { Ok(n) { ... } Err(msg) { ... } }`: bare variant names, `_` skips a field, `else` takes the rest; every case must be handled (E0215). `match` is a statement, not a value.",
         ],
         rules_th: &[
             "`Ok(...)` และ `Err(...)` ต้องมีบริบทชนิด `Result[T, E]` ชัดเจน (`E0202`) และ `E` ห้ามเป็น `void`",
@@ -264,6 +265,7 @@ func main() i32 {
             "`defer { ... }` และ `defer expr` รันแบบ LIFO ทุกเส้นทางออก (`return`, `?`, `break`, `continue`)",
             "ห้ามใช้ `return`, `?`, `break`, `continue` ข้ามออกจาก `defer` (`E0213`)",
             "`func main()` คืน `void`, `i32` หรือ `Result[void|i32, E]` ได้",
+            "อ่านค่าใน `Result` หรือ `enum` ด้วย `match v { Ok(n) { ... } Err(msg) { ... } }`: เขียนเฉพาะชื่อ variant, `_` ข้าม field, `else` รับที่เหลือ และต้องครบทุกกรณี (`E0215`) โดย `match` เป็นคำสั่ง ไม่ใช่ค่า",
         ],
         example: r#"package main
 
@@ -279,6 +281,14 @@ func main() Result[i32, str] {
     v := leaf(true)?
     if v != 42 {
         return Err("bad value")
+    }
+    match leaf(false) {
+        Ok(_) { return Err("expected a failure") }
+        Err(msg) {
+            if msg != "failed" {
+                return Err(msg)
+            }
+        }
     }
     return Ok(0)
 }

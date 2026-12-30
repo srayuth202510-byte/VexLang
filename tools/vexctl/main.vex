@@ -87,10 +87,10 @@ func read_file(path str, inout buf []u8) Result[usize, str] {
             _ = close(fd)
         }
         if failed {
-            return Err("cannot read vex.toml")
+            return Err("cannot read vex.toml in the project directory")
         }
         if used == buf.len {
-            return Err("vex.toml is too large")
+            return Err("vex.toml is over 64 KB")
         }
         return Ok(used)
     }
@@ -161,33 +161,29 @@ func build(opts Options, src []u8, name manifest.Range) i32 {
     }
 }
 
-// อ่าน payload ของ `Err` ตรงๆ ไม่ได้นอกจาก `?` (`KL-007`) จึงพิมพ์ข้อความตรงจุดที่พบ แล้วคืนผลผ่าน `code`
-func run_command(cmd str, opts Options, inout code i32) Result[void, str] {
+// คืน exit code ของคำสั่ง หรือข้อความบอกว่าทำไมเริ่มคำสั่งไม่ได้
+func run_command(cmd str, opts Options) Result[i32, str] {
     @arena(65536) {
         var buf []u8 = arena_alloc(65536)
-        loaded := read_file("vex.toml", inout buf)
-        if loaded.is_err {
-            fail("cannot read vex.toml in the project directory (missing, unreadable or over 64 KB)")
-        }
-        _ = loaded?
+        _ = read_file("vex.toml", inout buf)?
         name_range := manifest.find_string(buf, "name")
         version_range := manifest.find_string(buf, "version")
         if name_range.is_err || version_range.is_err {
-            fail("vex.toml needs double-quoted `name` and `version` before any section")
+            return Err("vex.toml needs double-quoted `name` and `version` before any section")
         }
         name := name_range?
         version := version_range?
         if !manifest.is_safe_name(buf, name) {
-            fail("package name must use only A-Z, a-z, 0-9, `_` and `-`")
-            return Err("unsafe package name")
+            return Err("package name must use only A-Z, a-z, 0-9, `_` and `-`")
         }
         if cmd == "info" {
             print_range(buf, name)
             io.print(" ")
             print_range(buf, version)
             io.println("")
-            return Ok()
+            return Ok(0)
         }
+        var code i32 = 0
         var none []u8 = arena_alloc(0)
         all := cmd == "ci"
         if all || cmd == "check" {
@@ -199,7 +195,7 @@ func run_command(cmd str, opts Options, inout code i32) Result[void, str] {
         if code == 0 && (all || cmd == "build") {
             code = build(opts, buf, name)
         }
-        return Ok()
+        return Ok(code)
     }
 }
 
@@ -213,11 +209,6 @@ func change_dir(dir str) bool {
             return chdir(arena_str(dir).ptr) == 0
         }
     }
-}
-
-func read_env(key str, inout out str) Result[void, str] {
-    out = os.getenv(key)?
-    return Ok()
 }
 
 pub func main() i32 {
@@ -253,14 +244,19 @@ pub func main() i32 {
 
     var bin str = "vex"
     // ไม่ได้ตั้ง VEX_BIN ให้ใช้ `vex` จาก PATH
-    _ = read_env("VEX_BIN", inout bin)
+    match os.getenv("VEX_BIN") {
+        Ok(path) { bin = path }
+        Err(_) {}
+    }
     if !change_dir(dir) {
         fail("cannot enter project directory")
         return 66
     }
-    var code i32 = 0
-    if run_command(cmd, Options { vex: bin, locked: locked }, inout code).is_err {
-        return 1
+    match run_command(cmd, Options { vex: bin, locked: locked }) {
+        Ok(code) { return code }
+        Err(msg) {
+            fail(msg)
+            return 1
+        }
     }
-    return code
 }

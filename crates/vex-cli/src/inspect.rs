@@ -193,6 +193,15 @@ fn walk_stmt(stmt: &Stmt, meta: &mut AstMetadata) {
                 }
             }
         }
+        Stmt::Match(m) => {
+            walk_expr(&m.scrutinee, meta);
+            for arm in &m.arms {
+                walk_block(&arm.body, meta);
+            }
+            if let Some(b) = &m.else_block {
+                walk_block(b, meta);
+            }
+        }
         Stmt::For(for_stmt) => match for_stmt {
             ForStmt::Infinite { body, .. } => walk_block(body, meta),
             ForStmt::While { cond, body, .. } => {

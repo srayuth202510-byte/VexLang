@@ -170,6 +170,7 @@ fn is_word_like(kind: &TokenKind) -> bool {
             | TokenKind::KwDefer
             | TokenKind::KwUse
             | TokenKind::KwEnum
+            | TokenKind::KwMatch
             | TokenKind::Ident(_)
             | TokenKind::IntLit(_)
             | TokenKind::UnitLit { .. }

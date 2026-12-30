@@ -214,6 +214,8 @@ pub enum Stmt {
     },
     /// คำสั่งเงื่อนไข `if` / `else if` / `else`
     If(IfStmt),
+    /// คำสั่งแยกกรณีของ `enum`/`Result` (`D-028`)
+    Match(MatchStmt),
     /// คำสั่งวนลูป `for` (3 รูปแบบตาม Go)
     For(ForStmt),
     /// การคืนค่าจากฟังก์ชัน (`return [expr]`)
@@ -266,6 +268,26 @@ pub enum ElseBranch {
     If(Box<IfStmt>),
     /// `else { ... }`
     Block(Block),
+}
+
+/// โครงสร้างคำสั่ง `match` (`D-028`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchStmt {
+    pub scrutinee: Expr,
+    pub arms: Vec<MatchArm>,
+    /// แขน `else` ที่รับ variant ที่เหลือ (อยู่ท้ายสุดเสมอ)
+    pub else_block: Option<Block>,
+    pub span: Span,
+}
+
+/// แขนหนึ่งแขนของ `match`: `Variant(a, _) { ... }`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchArm {
+    pub variant: String,
+    pub variant_span: Span,
+    /// ชื่อที่รับค่าแต่ละ field ตามลำดับ (`_` คือข้าม)
+    pub bindings: Vec<(String, Span)>,
+    pub body: Block,
 }
 
 /// รูปแบบของคำสั่งวนลูป `for` ทั้ง 3 แบบ

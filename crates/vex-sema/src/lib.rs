@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use vex_diag::{Diagnostic, Severity, Span, SuggestedEdit};
 use vex_parser::{
     Ast, BinaryOp, Block, CallArg, DeferBody, ElseBranch, EnumDecl, Expr, ExprKind, ExternBlock,
-    ForStmt, FuncDecl, IfStmt, ParamMode, Stmt, StructDecl, TopDecl, TypeExpr, TypeKind, UnaryOp,
-    Unchecked,
+    ForStmt, FuncDecl, IfStmt, MatchStmt, ParamMode, Stmt, StructDecl, TopDecl, TypeExpr, TypeKind,
+    UnaryOp, Unchecked,
 };
 
 /// ชื่อ alias ที่ชัดเจนสำหรับ AST ซึ่งผ่านทั้ง Type-Check และ Ownership/Exclusivity (`D-013`)
@@ -1562,6 +1562,7 @@ impl Checker {
                 false
             }
             Stmt::If(if_stmt) => self.check_if_stmt(if_stmt),
+            Stmt::Match(m) => self.check_match_stmt(m),
             Stmt::For(for_stmt) => {
                 self.check_for_stmt(for_stmt);
                 false
@@ -1857,6 +1858,16 @@ impl Checker {
                                 "ไม่สามารถกำหนดค่าใหม่ให้พารามิเตอร์ immutable `{name}` (ประกาศเป็น `inout` หากต้องการแก้ไข)"
                             ),
                         )
+                    } else if root_binding
+                        .as_ref()
+                        .is_some_and(|(_, b)| b.short_decl_span.is_none())
+                    {
+                        (
+                            format!(
+                                "cannot assign to `{name}`: names bound by `match` are immutable"
+                            ),
+                            format!("กำหนดค่าใหม่ให้ `{name}` ไม่ได้ เพราะชื่อที่ `match` แกะออกมาแก้ค่าไม่ได้"),
+                        )
                     } else {
                         (
                             format!(
@@ -1925,6 +1936,11 @@ impl Checker {
                         description: format!("เปลี่ยนพารามิเตอร์ `{root}` เป็น `inout` เพื่อให้แก้ไขค่าได้"),
                     }]
                 }
+                Some((root, _)) => vec![SuggestedEdit {
+                    span: target.span.clone(),
+                    replacement: format!("var {root}_new = {root}"),
+                    description: format!("คัดลอก `{root}` ลงตัวแปร `var` ใหม่ก่อนแก้ไขค่า"),
+                }],
                 _ => vec![SuggestedEdit {
                     span: target.span.clone(),
                     replacement: "/* use *mut pointer instead of *const */".to_string(),
@@ -1959,6 +1975,162 @@ impl Checker {
             None => false,
         };
         then_returns && else_returns
+    }
+
+    /// ตรวจ `match` (`D-028`): ชนิดของค่า, ชื่อ variant, จำนวนชื่อที่รับค่า และความครบของทุกกรณี (`E0215`)
+    fn check_match_stmt(&mut self, m: &MatchStmt) -> bool {
+        let variants = match self.check_expr(&m.scrutinee, None) {
+            Some(Type::Result { ok, err }) => {
+                let payload = |ty: Type| match ty {
+                    Type::Void => Vec::new(),
+                    other => vec![other],
+                };
+                Some(vec![
+                    ("Ok".to_string(), payload(*ok)),
+                    ("Err".to_string(), payload(*err)),
+                ])
+            }
+            Some(Type::Enum(name)) => self.enums.get(&name).map(|info| {
+                info.variants
+                    .iter()
+                    .map(|v| (v.name.clone(), v.fields.clone()))
+                    .collect()
+            }),
+            Some(other) => {
+                self.emit(
+                    "E0202",
+                    "match_type_mismatch",
+                    m.scrutinee.span.clone(),
+                    format!(
+                        "`match` needs an `enum` or `Result` value, found `{}`",
+                        other.display_name()
+                    ),
+                    format!(
+                        "`match` ใช้ได้กับค่าชนิด `enum` หรือ `Result` เท่านั้น แต่พบ `{}`",
+                        other.display_name()
+                    ),
+                );
+                None
+            }
+            None => None,
+        };
+        // นิพจน์ที่ผิดต้องมี diagnostic แล้ว แต่ยืนยันซ้ำเพื่อไม่ให้ `match` ที่ไม่ได้ตรวจหลุดไป (`P1`)
+        let Some(variants) = variants else {
+            if self.diagnostics.is_empty() {
+                self.emit(
+                    "E0202",
+                    "match_type_mismatch",
+                    m.scrutinee.span.clone(),
+                    "cannot determine the type of this `match` value",
+                    "ระบุชนิดของค่าที่ `match` ไม่ได้",
+                );
+            }
+            return false;
+        };
+
+        let mut seen = BTreeSet::new();
+        let mut all_return = true;
+        for arm in &m.arms {
+            let fields = variants.iter().find(|(n, _)| *n == arm.variant);
+            if fields.is_none() {
+                let known = Self::quoted_list(variants.iter().map(|(n, _)| n.as_str()));
+                self.emit(
+                    "E0201",
+                    "unknown_variant",
+                    arm.variant_span.clone(),
+                    format!("no variant `{}` here (expected {known})", arm.variant),
+                    format!("ไม่มี variant `{}` (มีเฉพาะ {known})", arm.variant),
+                );
+            } else if !seen.insert(arm.variant.as_str()) {
+                self.emit(
+                    "E0215",
+                    "duplicate_match_arm",
+                    arm.variant_span.clone(),
+                    format!("variant `{}` is already handled above", arm.variant),
+                    format!("variant `{}` มีแขนรับไปแล้วก่อนหน้านี้", arm.variant),
+                );
+            }
+            if let Some((_, fields)) = fields
+                && fields.len() != arm.bindings.len()
+            {
+                self.emit(
+                    "E0202",
+                    "wrong_arity",
+                    arm.variant_span.clone(),
+                    format!(
+                        "variant `{}` has {} field(s), but {} name(s) are bound (use `_` to skip a field)",
+                        arm.variant,
+                        fields.len(),
+                        arm.bindings.len()
+                    ),
+                    format!(
+                        "variant `{}` มี {} field แต่เขียนชื่อรับไว้ {} ชื่อ (ใช้ `_` ข้าม field ได้)",
+                        arm.variant,
+                        fields.len(),
+                        arm.bindings.len()
+                    ),
+                );
+            }
+            self.push_scope();
+            for (i, (name, span)) in arm.bindings.iter().enumerate() {
+                if name == "_" {
+                    continue;
+                }
+                if self.scopes.last().is_some_and(|s| s.contains_key(name)) {
+                    self.emit(
+                        "E0201",
+                        "redeclared_variable",
+                        span.clone(),
+                        format!("name `{name}` is bound twice in this arm"),
+                        format!("ชื่อ `{name}` ถูกใช้รับค่าซ้ำในแขนเดียวกัน"),
+                    );
+                }
+                if let Some(ty) = fields.and_then(|(_, f)| f.get(i)) {
+                    self.bind_var_with_span(name.clone(), ty.clone(), false, None);
+                }
+            }
+            all_return &= self.check_block(&arm.body, false);
+            self.pop_scope();
+        }
+
+        let missing: Vec<&str> = variants
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .filter(|n| !seen.contains(n))
+            .collect();
+        match &m.else_block {
+            Some(block) => {
+                if missing.is_empty() {
+                    self.emit(
+                        "E0215",
+                        "unreachable_match_else",
+                        block.span.clone(),
+                        "`else` has nothing left to handle: every variant already has an arm",
+                        "`else` ไม่มีอะไรเหลือให้รับ เพราะทุก variant มีแขนของตัวเองแล้ว",
+                    );
+                }
+                all_return &= self.check_block(block, true);
+            }
+            None if !missing.is_empty() => {
+                let list = Self::quoted_list(missing.into_iter());
+                self.emit(
+                    "E0215",
+                    "non_exhaustive_match",
+                    m.scrutinee.span.clone(),
+                    format!("`match` does not handle {list}; add the missing arm(s) or `else`"),
+                    format!("`match` ยังไม่ครบทุกกรณี ขาด {list} ให้เพิ่มแขนที่ขาดหรือ `else`"),
+                );
+            }
+            None => {}
+        }
+        all_return
+    }
+
+    fn quoted_list<'n>(names: impl Iterator<Item = &'n str>) -> String {
+        names
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     fn check_for_stmt(&mut self, for_stmt: &ForStmt) {

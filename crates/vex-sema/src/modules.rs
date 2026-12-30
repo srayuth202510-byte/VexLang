@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use vex_diag::{Diagnostic, Severity, Span};
 use vex_parser::{
     Ast, Block, CallArg, ContractClause, DeferBody, ElseBranch, EnumDecl, EnumVariantDecl, Expr,
-    ExprKind, ExternBlock, ExternFn, FieldDecl, FieldInit, ForStmt, FuncDecl, IfStmt, Param, Stmt,
-    StructDecl, TopDecl, TypeExpr, TypeKind,
+    ExprKind, ExternBlock, ExternFn, FieldDecl, FieldInit, ForStmt, FuncDecl, IfStmt, MatchArm,
+    MatchStmt, Param, Stmt, StructDecl, TopDecl, TypeExpr, TypeKind,
 };
 
 /// รายชื่อ built-in standard library modules ที่รู้จักใน Phase 3 (`D-022`)
@@ -577,6 +577,27 @@ impl<'a> Merger<'a> {
                 span: span.clone(),
             },
             Stmt::If(if_stmt) => Stmt::If(self.rewrite_if(unit, if_stmt, generic_params, locals)),
+            Stmt::Match(m) => Stmt::Match(MatchStmt {
+                scrutinee: self.rewrite_expr(unit, &m.scrutinee, generic_params, locals),
+                arms: m
+                    .arms
+                    .iter()
+                    .map(|arm| {
+                        locals.push(arm.bindings.iter().map(|(n, _)| n.clone()).collect());
+                        let body = self.rewrite_block(unit, &arm.body, generic_params, locals);
+                        let _ = locals.pop();
+                        MatchArm {
+                            body,
+                            ..arm.clone()
+                        }
+                    })
+                    .collect(),
+                else_block: m
+                    .else_block
+                    .as_ref()
+                    .map(|b| self.rewrite_block(unit, b, generic_params, locals)),
+                span: m.span.clone(),
+            }),
             Stmt::For(for_stmt) => match for_stmt {
                 ForStmt::Infinite { body, span } => Stmt::For(ForStmt::Infinite {
                     body: self.rewrite_block(unit, body, generic_params, locals),

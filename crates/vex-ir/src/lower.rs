@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use vex_diag::{Diagnostic, Severity, Span};
 use vex_parser::{
     BinaryOp, Block, CallArg, DeferBody, ElseBranch, Expr, ExprKind, ForStmt, FuncDecl, IfStmt,
-    ParamMode, Stmt, TopDecl, UnaryOp,
+    MatchArm, MatchStmt, ParamMode, Stmt, TopDecl, UnaryOp,
 };
 use vex_sema::{FuncSig, Type, TypedAst, is_place_expr};
 
@@ -1468,6 +1468,7 @@ impl<'m> FnLowerer<'m> {
                 }
             }
             Stmt::If(if_stmt) => self.lower_if(if_stmt),
+            Stmt::Match(m) => self.lower_match(m),
             Stmt::For(for_stmt) => self.lower_for(for_stmt),
             Stmt::Return { value, span } => {
                 if let Some(expr) = value {
@@ -1635,6 +1636,194 @@ impl<'m> FnLowerer<'m> {
             }
             self.cur_bb = merge_bb;
         }
+    }
+
+    /// แตก `match` เป็นสายของการเทียบ tag โดยคำนวณค่าที่ match ครั้งเดียว (`D-028`)
+    fn lower_match(&mut self, m: &MatchStmt) {
+        let span = &m.scrutinee.span;
+        // scope นี้เป็นเจ้าของค่าชั่วคราวที่ match จึงคืนหลัง `defer` ในแขนเสมอ แม้ออกด้วย `return`/`break`
+        self.push_scope();
+        let mark = self.temps.len();
+        let lowered = self.lower_expr(&m.scrutinee, None);
+        if let Some((val, sema_ty, ir_ty)) = &lowered
+            && !is_place_expr(&m.scrutinee)
+            && self.owns_container(sema_ty)
+        {
+            self.mark_moved(&m.scrutinee, span);
+            let slot = self.new_slot("$match", *ir_ty, span);
+            let ptr = self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
+            self.emit_void(
+                IrInstKind::Store {
+                    ptr,
+                    val: *val,
+                    ty: *ir_ty,
+                },
+                span.clone(),
+            );
+            let _ = self.register_owned(slot, sema_ty, *ir_ty, span);
+        }
+        self.finish_temps(mark);
+        if let Some((val, sema_ty, ir_ty)) = lowered {
+            self.lower_match_arms(m, val, &sema_ty, ir_ty);
+        }
+        if !self.is_terminated() {
+            self.emit_top_scope_defers();
+        }
+        self.pop_scope();
+    }
+
+    fn lower_match_arms(&mut self, m: &MatchStmt, val: ValueId, sema_ty: &Type, ir_ty: IrType) {
+        let span = &m.scrutinee.span;
+        let (tag_ty, tag_kind) = match ir_ty {
+            IrType::Result(result_id) => (IrType::U8, IrInstKind::ResultTag { val, result_id }),
+            IrType::Enum(enum_id) => (IrType::U32, IrInstKind::EnumTag { val, enum_id }),
+            _ => {
+                self.module.emit(
+                    span,
+                    "`match` value is not an `enum` or `Result`",
+                    "ค่าที่ `match` ไม่ใช่ `enum` หรือ `Result`",
+                );
+                return;
+            }
+        };
+        let tag = self.emit_val(tag_ty, tag_kind, span.clone());
+        let mut open_ends = Vec::new();
+        for (idx, arm) in m.arms.iter().enumerate() {
+            let Some((variant, payload)) = self.match_arm_payload(arm, val, sema_ty, ir_ty) else {
+                self.module.emit(
+                    &arm.variant_span,
+                    "unknown variant in `match` arm",
+                    "ไม่รู้จัก variant ในแขนของ `match`",
+                );
+                return;
+            };
+            // `vex-sema` ยืนยันแล้วว่าครบทุก variant (`E0215`) แขนสุดท้ายจึงไม่ต้องเทียบ tag
+            let is_last = m.else_block.is_none() && idx + 1 == m.arms.len();
+            let next_bb = if is_last {
+                None
+            } else {
+                let cond = self.emit_tag_eq(tag, tag_ty, variant, &arm.variant_span);
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                self.terminate(IrTerminator::CondBr {
+                    cond,
+                    then_bb,
+                    else_bb,
+                    span: arm.variant_span.clone(),
+                });
+                self.cur_bb = then_bb;
+                Some(else_bb)
+            };
+            self.push_scope();
+            for ((name, name_span), (kind, field_ty)) in arm.bindings.iter().zip(payload) {
+                if name != "_" {
+                    self.bind_match_payload(name, kind, field_ty, name_span);
+                }
+            }
+            self.lower_block(&arm.body, false);
+            if !self.is_terminated() {
+                self.emit_top_scope_defers();
+            }
+            self.pop_scope();
+            if !self.is_terminated() {
+                open_ends.push((self.cur_bb, arm.body.span.clone()));
+            }
+            if let Some(next_bb) = next_bb {
+                self.cur_bb = next_bb;
+            }
+        }
+        if let Some(block) = &m.else_block {
+            self.lower_block(block, true);
+            if !self.is_terminated() {
+                open_ends.push((self.cur_bb, block.span.clone()));
+            }
+        }
+        if open_ends.is_empty() {
+            return;
+        }
+        let merge_bb = self.new_block();
+        for (end_bb, end_span) in open_ends {
+            self.cur_bb = end_bb;
+            self.terminate(IrTerminator::Br {
+                target: merge_bb,
+                span: end_span,
+            });
+        }
+        self.cur_bb = merge_bb;
+    }
+
+    /// คืนเลข tag ของ variant พร้อมคำสั่งอ่าน field แต่ละตัวและชนิดของมัน
+    fn match_arm_payload(
+        &self,
+        arm: &MatchArm,
+        val: ValueId,
+        sema_ty: &Type,
+        ir_ty: IrType,
+    ) -> Option<(u32, Vec<(IrInstKind, Type)>)> {
+        match (sema_ty, ir_ty) {
+            (Type::Result { ok, err }, IrType::Result(result_id)) => {
+                let (tag, kind, ty) = match arm.variant.as_str() {
+                    "Ok" => (0, IrInstKind::ResultUnwrapOk { val, result_id }, ok),
+                    "Err" => (1, IrInstKind::ResultUnwrapErr { val, result_id }, err),
+                    _ => return None,
+                };
+                let payload = if **ty == Type::Void {
+                    Vec::new()
+                } else {
+                    vec![(kind, (**ty).clone())]
+                };
+                Some((tag, payload))
+            }
+            (Type::Enum(name), IrType::Enum(enum_id)) => {
+                let info = self.module.ast_enums.get(name)?;
+                let idx = info.variants.iter().position(|v| v.name == arm.variant)?;
+                let variant = idx as u32;
+                let payload = info.variants[idx]
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(f, ty)| {
+                        let kind = IrInstKind::EnumFieldGet {
+                            val,
+                            enum_id,
+                            variant,
+                            field_idx: f as u32,
+                        };
+                        (kind, ty.clone())
+                    })
+                    .collect();
+                Some((variant, payload))
+            }
+            _ => None,
+        }
+    }
+
+    /// ผูกชื่อกับ field ที่แกะออกมา โดยไม่ลงทะเบียน drop เพราะค่าที่ match ยังเป็นเจ้าของ container
+    fn bind_match_payload(&mut self, name: &str, kind: IrInstKind, sema_ty: Type, span: &Span) {
+        let Some(ir_ty) = self.module.sema_to_ir(&sema_ty, span) else {
+            return;
+        };
+        let val = self.emit_val(ir_ty, kind, span.clone());
+        let slot = self.new_slot(name, ir_ty, span);
+        let ptr = self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
+        self.emit_void(
+            IrInstKind::Store {
+                ptr,
+                val,
+                ty: ir_ty,
+            },
+            span.clone(),
+        );
+        self.bind_var(
+            name.to_string(),
+            LocalVar {
+                slot,
+                sema_ty,
+                ir_ty,
+                is_indirect: false,
+                drop_flag: None,
+            },
+        );
     }
 
     fn lower_for(&mut self, for_stmt: &ForStmt) {

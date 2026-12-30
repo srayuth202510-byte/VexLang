@@ -9,8 +9,8 @@ mod ast;
 pub use ast::{
     BinaryOp, Block, CallArg, ContractClause, ContractKind, DeferBody, ElseBranch, EnumDecl,
     EnumVariantDecl, Expr, ExprKind, ExternBlock, ExternFn, FieldDecl, FieldInit, ForStmt,
-    FuncDecl, GenericParam, IfStmt, ImportDecl, Param, ParamMode, Stmt, StructDecl, TopDecl,
-    TypeExpr, TypeKind, UnaryOp,
+    FuncDecl, GenericParam, IfStmt, ImportDecl, MatchArm, MatchStmt, Param, ParamMode, Stmt,
+    StructDecl, TopDecl, TypeExpr, TypeKind, UnaryOp,
 };
 
 use std::marker::PhantomData;
@@ -892,6 +892,7 @@ impl<'a> Parser<'a> {
                 Ok(stmt)
             }
             TokenKind::KwIf => self.parse_if_stmt(true),
+            TokenKind::KwMatch => self.parse_match_stmt(),
             TokenKind::KwFor => self.parse_for_stmt(),
             TokenKind::KwReturn => {
                 let kw = self.bump();
@@ -1132,6 +1133,74 @@ impl<'a> Parser<'a> {
             then_block,
             else_branch,
             span: merge_span(&kw.span, &end_span),
+        })
+    }
+
+    /// อ่าน `match value { Variant(a, _) { ... } ... [else { ... }] }` (`D-028`)
+    fn parse_match_stmt(&mut self) -> Result<Stmt, Box<Diagnostic>> {
+        let kw = self.expect(&TokenKind::KwMatch, "`match`")?;
+        let scrutinee = self.parse_expr(false)?;
+        let _ = self.expect(&TokenKind::LBrace, "`{` after `match` value")?;
+        let mut arms = Vec::new();
+        let mut else_block = None;
+        self.skip_semis();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            if else_block.is_some() {
+                return Err(parse_error(
+                    "E0151",
+                    "match_else_not_last",
+                    self.current().span.clone(),
+                    "`else` must be the last arm of `match`",
+                    "`else` ต้องเป็นแขนสุดท้ายของ `match`",
+                ));
+            }
+            if self.check(&TokenKind::KwElse) {
+                let _ = self.bump();
+                else_block = Some(self.parse_block()?);
+            } else {
+                arms.push(self.parse_match_arm()?);
+            }
+            self.skip_semis();
+        }
+        let close = self.expect(&TokenKind::RBrace, "`}`")?;
+        self.expect_term()?;
+        Ok(Stmt::Match(MatchStmt {
+            scrutinee,
+            arms,
+            else_block,
+            span: merge_span(&kw.span, &close.span),
+        }))
+    }
+
+    fn parse_match_arm(&mut self) -> Result<MatchArm, Box<Diagnostic>> {
+        let (variant, variant_span) = self.expect_ident("variant name or `else` in `match`")?;
+        if self.check(&TokenKind::Dot) {
+            return Err(parse_error(
+                "E0151",
+                "qualified_match_variant",
+                variant_span,
+                "write only the variant name in a `match` arm, without the type name",
+                "แขนของ `match` เขียนเฉพาะชื่อ variant ไม่ต้องมีชื่อชนิดนำหน้า",
+            ));
+        }
+        let mut bindings = Vec::new();
+        if self.check(&TokenKind::LParen) {
+            let _ = self.bump();
+            loop {
+                bindings.push(self.expect_ident("name or `_` for each variant field")?);
+                if !self.check(&TokenKind::Comma) {
+                    break;
+                }
+                let _ = self.bump();
+            }
+            let _ = self.expect(&TokenKind::RParen, "`)` after variant fields")?;
+        }
+        let body = self.parse_block()?;
+        Ok(MatchArm {
+            variant,
+            variant_span,
+            bindings,
+            body,
         })
     }
 
@@ -1447,6 +1516,13 @@ impl<'a> Parser<'a> {
                 let _ = self.expect(&TokenKind::RParen, "`)`")?;
                 Ok(inner)
             }
+            TokenKind::KwMatch => Err(parse_error(
+                "E0151",
+                "match_as_value",
+                tok.span.clone(),
+                "`match` is a statement and cannot be used as a value",
+                "`match` เป็นคำสั่ง ใช้เป็นค่าไม่ได้",
+            )),
             _ => Err(parse_error(
                 "E0151",
                 "syntax_error",

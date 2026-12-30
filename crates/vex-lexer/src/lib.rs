@@ -849,11 +849,12 @@ mod tests {
         );
 
         assert_eq!(
-            kinds("use import enum"),
+            kinds("use import enum match"),
             vec![
                 TokenKind::KwUse,
                 TokenKind::KwImport,
                 TokenKind::KwEnum,
+                TokenKind::KwMatch,
                 TokenKind::Eof
             ]
         );

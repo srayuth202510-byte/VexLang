@@ -165,7 +165,22 @@ fn vexctl_drives_a_real_project() {
     );
 
     project.write("vex.toml", "name = \"../evil\"\nversion = \"1\"\n");
-    assert_eq!(run(&["build", p]).status.code(), Some(1));
+    let unsafe_name = run(&["build", p]);
+    assert_eq!(unsafe_name.status.code(), Some(1));
+    assert_eq!(
+        text(&unsafe_name.stderr),
+        "vexctl: package name must use only A-Z, a-z, 0-9, `_` and `-`\n"
+    );
+    must(
+        std::fs::remove_file(project.0.join("vex.toml")),
+        "remove manifest",
+    );
+    let no_manifest = run(&["info", p]);
+    assert_eq!(no_manifest.status.code(), Some(1));
+    assert_eq!(
+        text(&no_manifest.stderr),
+        "vexctl: cannot open vex.toml in the project directory\n"
+    );
     assert_eq!(run(&["frobnicate", p]).status.code(), Some(64));
     assert_eq!(run(&[]).status.code(), Some(64));
 

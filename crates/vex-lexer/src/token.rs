@@ -65,6 +65,7 @@ pub enum TokenKind {
     /// รูปแบบเก่าที่ parser ปฏิเสธพร้อมวิธีแก้ (`D-027`)
     KwImport,
     KwEnum,
+    KwMatch,
 
     // ชื่อตัวแปร/ฟังก์ชัน (identifier) และค่าคงที่ (literal)
     Ident(String),
@@ -167,6 +168,7 @@ pub fn lookup_keyword(ident: &str) -> KeywordLookup {
         "use" => KeywordLookup::Active(TokenKind::KwUse),
         "import" => KeywordLookup::Active(TokenKind::KwImport),
         "enum" => KeywordLookup::Active(TokenKind::KwEnum),
+        "match" => KeywordLookup::Active(TokenKind::KwMatch),
 
         // คำสงวนที่จองไว้สำหรับ Phase 3 ถัดไป (5 คำ)
         "interface" => KeywordLookup::Reserved("interface"),

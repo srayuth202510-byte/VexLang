@@ -36,6 +36,20 @@ func main() i32 {
 - layout: reluctant tag `u8` ที่ offset 0, payload เริ่มที่ offset ที่จัดแนวแล้ว; ขนาด/aligned ตาม C layout.
 - `.tag` อ่านค่า `u32` (0 ตามลำดับ variant).
 
+#### `match` — `D-028`
+```vex
+match shape {
+    Circle(r) { area = r * r * 3 }
+    Rect(w, _) { area = w }
+    else { area = 0 }
+}
+```
+- ใช้กับ `enum` และ `Result` (`Ok`/`Err`) เท่านั้น ชนิดอื่นเป็น `E0202`; เป็นคำสั่ง ใช้เป็นค่าไม่ได้ (`E0151`).
+- แขน: `Variant [ '(' name {',' name} ')' ] block`; จำนวนชื่อเท่ากับ field (`E0202`), `_` คือข้าม; variant ที่ไม่มี field และ `Ok` ของ `Result[void, E]` เขียนแค่ชื่อ.
+- ต้องครบทุก variant พอดี: ขาด, ซ้ำ หรือ `else` ที่ไม่เหลืออะไรให้รับ = `E0215`; `else` ต้องอยู่ท้ายสุด (`E0151`).
+- ค่าที่ match ถูกคำนวณครั้งเดียว; ชื่อที่รับค่าแก้ไม่ได้ (`E0205`) และสืบทอด region/taint จากค่าเดิม (`E0209`/`E0221`).
+- เมื่อค่าถือ container: ในแขนอ่านได้อย่างเดียว และห้ามแก้หรือย้ายตัวแปรต้นทางจนจบ `match` (`E0204`); ค่าชั่วคราวถูกคืนเมื่อออกจาก `match` ทุกเส้นทาง หลัง `defer` ในแขน.
+
 ### 1.3 Modules (`use`) — `D-018`/`D-027`
 - `use foo` (ไฟล์ `foo.vex` เทียบ relative กับไฟล์ที่ import) และ `use std/text` (built-in/in-repo std).
 - ไวยากรณ์: `use IDENT ('/' IDENT)*` บรรทัดละหนึ่งโมดูล หลัง `package` และก่อนประกาศอื่น ห้ามเว้นวรรคกลาง path และไม่ใส่ `.vex`; ผิดรูปแบบหรือใช้ `import "path"` แบบเก่า = `E0151` (แบบเก่ามี `suggested_edits`).
