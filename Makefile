@@ -52,6 +52,7 @@ vac-check:
 scripts-self-test:
 	bash scripts/vac-check-vex.sh --self-test
 	bash scripts/bench-compile.sh --self-test
+	bash scripts/ci-vac-check.sh --self-test
 
 vex-vac-check:
 	cargo build --locked -p vex-cli

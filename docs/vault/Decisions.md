@@ -214,3 +214,17 @@
   7. **ความปลอดภัย:** ผลลัพธ์ผูกกับ arena ที่ครอบอยู่ (`E0209`) และติด taint จากทั้ง arena นั้นและ `buf` (`E0221`)
 - **ยังไม่ทำ:** พิมพ์ `f32`/`f64` (ต้องตกลงรูปแบบทศนิยมก่อน), จัดรูปแบบ, แปลงตัวเลขเป็น `str`, ต่อ `str` ด้วย `+`, ตัด slice แบบ `buf[a:b]`
 - **ผลเสียที่ยอมรับ:** `from_utf8` ใช้พื้นที่ arena เพิ่มเท่าจำนวนไบต์ที่แปลงบวก NUL หนึ่งไบต์; ผู้ที่คุ้นกับ Go อาจคาดว่า `println` เติมช่องว่างระหว่างค่า; ข้อความใน `Err` ถูกนับว่าผูกกับ arena ด้วย จึงส่งต่อออกนอก `@arena` ด้วย `?` ได้ แต่ `Err(msg) { return Err(msg) }` เป็น `E0209`
+
+## D-030 — รัน `vac-check` ใน GitHub CI ด้วยไบนารีที่ตรึงไว้
+- **สถานะ:** Accepted (เสริม `D-011`)
+- **เหตุผล:** `vac-check` รันแค่ในเครื่อง ถ้าลืมก็ไม่มีอะไรจับ; TesWayAiHa เป็น repo ส่วนตัวแต่ VexLang เป็นสาธารณะ จึงแจกเฉพาะไบนารี ไม่ต้องมี secret และ PR จาก fork รันได้
+- **ตัดสินใจ:**
+  1. **job แยก:** job `vac-check` ใน `verify.yml` รันคู่กับ `verify` ผ่าน `scripts/ci-vac-check.sh`
+  2. **ที่มา:** ไบนารี static (`x86_64-unknown-linux-musl`) อยู่ใน GitHub Release ของ VexLang ใต้ tag `vac-check-<commit ของ TesWayAiHa>` พร้อม `LICENSE` (MIT)
+  3. **ตรึงเวอร์ชัน:** tag และ sha256 อยู่ใน `scripts/ci-vac-check.sh`; ดาวน์โหลดไม่ได้หรือ sha256 ไม่ตรงคือไม่ผ่าน
+  4. **commit ที่ใช้เทียบ:** PR ใช้ parent แรกของ merge commit; push เข้า `main` ใช้ `main` ก่อน push; branch อื่นใช้จุดที่แยกจาก `main`; หาไม่ได้หรือ `main` ถูก force push คือไม่ผ่าน
+  5. **ผ่านเฉพาะ `PASS`:** `DENY` และ `NEEDS_HUMAN` คือไม่ผ่าน; ref ที่ไม่มี commit ใหม่เทียบกับ `main` ไม่มีอะไรให้ตรวจ จึงผ่านพร้อมข้อความบอก
+  6. **คงเดิม:** ยังต้องรัน `make vac-check` ในเครื่องตาม `D-011` และ `make verify` ไม่ดาวน์โหลดอะไร
+- **วิธีออกไบนารีใหม่:** ใน clone สะอาดของ TesWayAiHa ที่ `$SRC` รัน `RUSTFLAGS="--remap-path-prefix=$SRC=/src --remap-path-prefix=$HOME=/home -C strip=symbols" cargo +1.100.1 build --release --locked --offline --target x86_64-unknown-linux-musl -p vac-check` ตรวจว่าไม่มีข้อมูลส่วนตัวติดไป อัปโหลด แล้วแก้ tag กับ sha256
+- **ยังไม่ทำ:** `--lang vex` และ `--sandbox` ใน CI, การลงนามหลักฐาน, branch protection
+- **ผลเสียที่ยอมรับ:** ไบนารีเป็นสาธารณะ; ต้องออก release ทุกครั้งที่อัปเดต; push เข้า `main` ตรงๆ ถูกจับหลังโค้ดเข้าไปแล้ว; PR แก้ workflow หรือสคริปต์นี้เองได้ จึงต้องอ่าน diff ของสองไฟล์นี้ก่อน merge

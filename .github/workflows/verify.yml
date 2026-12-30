@@ -1,6 +1,6 @@
 # รันเกตเดียวกับในเครื่อง (`make verify`) เพื่อไม่ให้รายการตรวจของ CI กับของเครื่องแยกทางกัน (D-054)
 #
-# ไม่ครอบคลุม `make vac-check`: เครื่องมืออยู่ใน repo อื่น จึงยังต้องรันในเครื่องตาม D-011
+# job `vac-check` ใช้ไบนารีที่ตรึง sha256 ไว้ (D-030) เป็นด่านสำรองของการรันในเครื่องตาม D-011
 name: verify
 
 on:
@@ -26,3 +26,20 @@ jobs:
       # ติดตั้งตาม rust-toolchain.toml ซึ่งเป็นแหล่งความจริงเดียวของเวอร์ชัน
       - run: rustup toolchain install
       - run: make verify
+
+  vac-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # ต้องมีประวัติครบเพื่อหา base และรันเทสต์ของ base
+          fetch-depth: 0
+      - run: rustup toolchain install
+      # ส่งค่าผ่าน env เท่านั้น เพราะชื่อ ref มาจากผู้ push
+      - run: bash scripts/ci-vac-check.sh
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
