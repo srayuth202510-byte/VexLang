@@ -45,11 +45,15 @@ static void vex_fatal(const char *en, const char *th) {
     exit(1);
 }
 static void vex_oom(void) { vex_fatal("out of memory", "หน่วยความจำไม่พอ"); }
-/* จอง count * size ไบต์ โดยหยุดเมื่อ overflow หรือจองไม่ได้ (ไม่คืน NULL) */
-static void *vex_xrealloc(void *old, uint64_t count, uint64_t size) {
-    if (size != 0 && count > (uint64_t)SIZE_MAX / size) vex_oom();
+/* จอง count * size ไบต์ คืน NULL เมื่อ overflow หรือจองไม่ได้ */
+static void *vex_try_realloc(void *old, uint64_t count, uint64_t size) {
+    if (size != 0 && count > (uint64_t)SIZE_MAX / size) return NULL;
     size_t bytes = (size_t)(count * size);
-    void *p = realloc(old, bytes ? bytes : 1);
+    return realloc(old, bytes ? bytes : 1);
+}
+/* เหมือน vex_try_realloc แต่จบโปรแกรมแทนการคืน NULL */
+static void *vex_xrealloc(void *old, uint64_t count, uint64_t size) {
+    void *p = vex_try_realloc(old, count, size);
     if (p == NULL) vex_oom();
     return p;
 }
@@ -996,7 +1000,8 @@ void *__vex_vec_new(uint64_t cap, uint64_t es, uint64_t ea) {
     v->es = es ? es : 1;
     v->cap = cap ? cap : 4;
     v->len = 0;
-    v->data = (uint8_t *)vex_xrealloc(NULL, v->cap, v->es);
+    v->data = (uint8_t *)vex_try_realloc(NULL, v->cap, v->es);
+    if (v->data == NULL) { free(v); return NULL; }
     return v;
 }
 void __vex_vec_push(void *vp, const uint8_t *val) {
@@ -1029,7 +1034,8 @@ void *__vex_map_new(uint64_t cap, uint8_t kstr, uint64_t ks, uint64_t vs, uint64
     vex_map_t *m = (vex_map_t *)vex_xrealloc(NULL, 1, sizeof(vex_map_t));
     m->len = 0;
     m->kstr = kstr; m->ks = ks ? ks : 1; m->vs = vs ? vs : 1; m->cap = cap ? cap : 4;
-    m->entries = (vex_map_entry_t *)vex_xrealloc(NULL, m->cap, sizeof(vex_map_entry_t));
+    m->entries = (vex_map_entry_t *)vex_try_realloc(NULL, m->cap, sizeof(vex_map_entry_t));
+    if (m->entries == NULL) { free(m); return NULL; }
     return m;
 }
 static void vex_map_key_slice(vex_map_t *m, const uint8_t *kp, const uint8_t **out_k, uint64_t *out_kl) {

@@ -1781,12 +1781,17 @@ struct JitVec {
     elem_size: usize,
 }
 
+/// สร้าง `Vec[T]` ฝั่ง JIT (คืน null เมื่อจองไม่ได้)
 pub(crate) extern "C" fn vex_vec_new_jit(cap: u64, elem_size: u64, _elem_align: u64) -> *mut u8 {
     let es = usize::try_from(elem_size).unwrap_or(8).max(1);
-    let c = usize::try_from(cap).unwrap_or(0);
-    let bytes = c.saturating_mul(es);
+    let c = usize::try_from(cap).unwrap_or(usize::MAX);
+    let mut data = Vec::new();
+    // ผลคูณที่ล้นกลายเป็น `usize::MAX` ซึ่งจองไม่ได้เสมอ
+    if data.try_reserve_exact(c.saturating_mul(es)).is_err() {
+        return std::ptr::null_mut();
+    }
     let raw = Box::into_raw(Box::new(JitVec {
-        data: Vec::with_capacity(bytes),
+        data,
         len: 0,
         elem_size: es,
     }));
@@ -1862,6 +1867,7 @@ struct JitMap {
     entries: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
+/// สร้าง `Map[K, V]` ฝั่ง JIT (คืน null เมื่อจองไม่ได้)
 pub(crate) extern "C" fn vex_map_new_jit(
     cap: u64,
     key_is_str: u8,
@@ -1869,11 +1875,16 @@ pub(crate) extern "C" fn vex_map_new_jit(
     val_size: u64,
     _val_align: u64,
 ) -> *mut u8 {
+    let mut entries = Vec::new();
+    let c = usize::try_from(cap).unwrap_or(usize::MAX);
+    if entries.try_reserve_exact(c).is_err() {
+        return std::ptr::null_mut();
+    }
     let raw = Box::into_raw(Box::new(JitMap {
         key_is_str: key_is_str != 0,
         key_size: usize::try_from(key_size).unwrap_or(8).max(1),
         val_size: usize::try_from(val_size).unwrap_or(8).max(1),
-        entries: Vec::with_capacity(usize::try_from(cap).unwrap_or(0)),
+        entries,
     }));
     ACTIVE_MAPS.with(|s| s.borrow_mut().push(raw as usize));
     raw.cast::<u8>()

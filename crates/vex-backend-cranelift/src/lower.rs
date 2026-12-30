@@ -2923,7 +2923,15 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     .module
                     .declare_func_in_func(self.rt.vec_new, self.builder.func);
                 let call = self.builder.ins().call(f, &[c64, es, ea]);
-                LoweredVal::Scalar(self.builder.inst_results(call)[0])
+                let ptr = self.builder.inst_results(call)[0];
+                let is_null = self.builder.ins().icmp_imm(IntCC::Equal, ptr, 0);
+                self.emit_check_or_continue(
+                    is_null,
+                    "out of memory",
+                    "หน่วยความจำไม่พอ",
+                    &inst.span,
+                )?;
+                LoweredVal::Scalar(ptr)
             }
             IrInstKind::VecPush { vec, val, elem_ty } => {
                 let vptr = self.scalar(*vec, &inst.span)?;
@@ -3023,7 +3031,15 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     .module
                     .declare_func_in_func(self.rt.map_new, self.builder.func);
                 let call = self.builder.ins().call(f, &[c64, kis, ks, vs, va]);
-                LoweredVal::Scalar(self.builder.inst_results(call)[0])
+                let ptr = self.builder.inst_results(call)[0];
+                let is_null = self.builder.ins().icmp_imm(IntCC::Equal, ptr, 0);
+                self.emit_check_or_continue(
+                    is_null,
+                    "out of memory",
+                    "หน่วยความจำไม่พอ",
+                    &inst.span,
+                )?;
+                LoweredVal::Scalar(ptr)
             }
             IrInstKind::MapInsert {
                 map,

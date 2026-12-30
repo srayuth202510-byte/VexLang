@@ -228,8 +228,6 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
         "slotmap_reused",
         "`run` บอกที่ลบเป็น `<unknown>` แต่ `build` บอก `:0:0`",
     ),
-    ("vec_too_large", "`run` ล้มด้วย panic ของ Rust แทน `E0910`"),
-    ("map_too_large", "`run` ล้มด้วย panic ของ Rust แทน `E0910`"),
     ("read_final_cr", "`run` ไม่ตัด `\\r` ท้ายไฟล์ที่ไม่มี `\\n`"),
     ("read_invalid", "ข้อความ error คนละแบบ"),
     ("getenv_missing", "ข้อความ error คนละแบบ"),
@@ -673,6 +671,38 @@ fn thai_spec_programs_match() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(traces >= 2, "expected several error traces, saw {traces}");
+}
+
+/// จองไม่ได้ต้องจบด้วย `E0910` ที่ชี้บรรทัด ไม่ใช่ panic ภายในของ Rust (`BUG-033`)
+#[test]
+fn huge_capacity_reports_where_it_failed() {
+    // ค่าแรกทำให้ผลคูณล้น ค่าหลังไม่ล้นแต่ใหญ่เกินหน่วยความจำ
+    let sizes = ["4611686018427387904", "100000000000000000"];
+    let kinds = [("Vec[i64]", "vec_new"), ("Map[i64, i64]", "map_new")];
+    let dir = TempDir::new("capacity");
+    for size in sizes {
+        for (ty, func) in kinds {
+            for thai in [false, true] {
+                let file = PathBuf::from("huge.vex");
+                let src = format!(
+                    "package main\nuse std/collections\nuse std/io\nfunc main() i32 {{\n    io.println(\"before\")\n    var c {ty} = collections.{func}({size})\n    io.println(c.len())\n    return 0\n}}\n"
+                );
+                must(std::fs::write(dir.0.join(&file), src), "write");
+                let opts = case(func, &[], "");
+                let (run, native) = both(&dir.0, &file, if thai { opts.thai() } else { opts });
+                assert_eq!(run, native, "{func}({size})");
+                assert_eq!(run.code, Some(1), "{run:?}");
+                assert_eq!(run.stdout, "before\n");
+                let message = if thai {
+                    "error[E0910]: หน่วยความจำไม่พอ\n"
+                } else {
+                    "error[E0910]: out of memory\n"
+                };
+                assert!(run.stderr.starts_with(message), "{run:?}");
+                assert!(run.stderr.contains("--> huge.vex:6:"), "{run:?}");
+            }
+        }
+    }
 }
 
 /// ฟังก์ชัน runtime ใหม่ต้องมีกรณีเทียบก่อน merge
