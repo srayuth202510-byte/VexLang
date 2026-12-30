@@ -3,6 +3,9 @@
 //!
 //! เชื่อม pipeline ครบตั้งแต่ reading bytes → `vex-lexer` → `vex-parser` → `vex-sema` → `vex-ir` → `vex-backend-cranelift`
 
+mod fmt;
+mod graph;
+mod inspect;
 mod manifest;
 mod modules;
 
@@ -63,14 +66,23 @@ impl Command {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliArgs {
     command: Command,
-    input: Option<String>,
+    inputs: Vec<String>,
     output: Option<String>,
     filter: Option<String>,
     release: bool,
     locked: bool,
+    check_only: bool,
+    write: bool,
+    unsafe_only: bool,
     trace_arena: bool,
     format: OutputFormat,
     lang: Lang,
+}
+
+impl CliArgs {
+    fn first_input(&self) -> Option<&str> {
+        self.inputs.first().map(String::as_str)
+    }
 }
 
 fn usage_text() -> &'static str {
@@ -83,16 +95,20 @@ fn usage_text() -> &'static str {
        test [path]       Run *_test.vex suites with Positive Evidence (E0920 on 0 ran)\n\
        guide [topic]     Show built-in Vex language guide (en/th, text/json)\n\
        explain <code>    Explain a Vex error code with examples (en/th)\n\
-       fmt               Format source files canonically (planned)\n\
-       inspect           Inspect signatures, layouts, and unsafe blocks (planned)\n\
-       graph             Print module/call graph (planned)\n\n\
+       fmt [file...]     Format source files canonically (--check, -w/--write)\n\
+       inspect <file>    Inspect signatures, layouts, contracts, and unsafe blocks\n\
+       graph [file|dir]  Print module import graph and IR call graph\n\n\
      Options:\n\
        -o, --output <path>  Output binary path for `vex build`\n\
        -f, --filter <substr> Filter tests by substring for `vex test`\n\
+       --check              Check formatting without writing files (`vex fmt`)\n\
+       -w, --write          Write formatted files in place (`vex fmt`)\n\
+       --unsafe             Focus on unsafe/extern/zero_on_free entries (`vex inspect`)\n\
        --release            Enable release rules (forbids `dbg(...)`)\n\
        --locked             Require `vex.lock` to exist and match exactly (E0241)\n\
        --trace-arena        Emit @arena metadata JSON lines to stderr (never logs payloads)\n\
        --format=text|json   Output format (default: text)\n\
+       --json               Shorthand for --format=json\n\
        --lang=en|th         Diagnostic language (default: en)\n\
        -h, --help           Show help\n\
        -V, --version        Show version"
@@ -119,11 +135,14 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
     if args.is_empty() {
         return Ok(CliArgs {
             command: Command::Help,
-            input: None,
+            inputs: Vec::new(),
             output: None,
             filter: None,
             release: false,
             locked: false,
+            check_only: false,
+            write: false,
+            unsafe_only: false,
             trace_arena: false,
             format: OutputFormat::Text,
             lang: Lang::En,
@@ -131,11 +150,14 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
     }
 
     let mut command: Option<Command> = None;
-    let mut input: Option<String> = None;
+    let mut inputs: Vec<String> = Vec::new();
     let mut output: Option<String> = None;
     let mut filter: Option<String> = None;
     let mut release = false;
     let mut locked = false;
+    let mut check_only = false;
+    let mut write = false;
+    let mut unsafe_only = false;
     let mut trace_arena = false;
     let mut format = OutputFormat::Text;
     let mut lang = Lang::En;
@@ -150,8 +172,11 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             "-V" | "--version" => show_version = true,
             "--release" => release = true,
             "--locked" => locked = true,
+            "--check" => check_only = true,
+            "-w" | "--write" => write = true,
+            "--unsafe" => unsafe_only = true,
             "--trace-arena" => trace_arena = true,
-            "--format=json" => format = OutputFormat::Json,
+            "--format=json" | "--json" => format = OutputFormat::Json,
             "--format=text" => format = OutputFormat::Text,
             "--lang=en" => lang = Lang::En,
             "--lang=th" => lang = Lang::Th,
@@ -200,8 +225,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             "fmt" if command.is_none() => command = Some(Command::Fmt),
             "inspect" if command.is_none() => command = Some(Command::Inspect),
             "graph" if command.is_none() => command = Some(Command::Graph),
-            other if !other.starts_with('-') && command.is_some() && input.is_none() => {
-                input = Some(other.to_string());
+            other if !other.starts_with('-') && command.is_some() => {
+                inputs.push(other.to_string());
             }
             other => {
                 return Err(cli_err(
@@ -230,7 +255,25 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
         ));
     };
 
-    if resolved == Command::Explain && input.is_none() {
+    if check_only && write {
+        return Err(cli_err(
+            "E0001",
+            "invalid_cli_argument",
+            "`--check` and `-w`/`--write` cannot be used together",
+            "ไม่สามารถใช้ `--check` ร่วมกับ `-w`/`--write` ได้",
+        ));
+    }
+
+    if resolved != Command::Fmt && inputs.len() > 1 {
+        return Err(cli_err(
+            "E0001",
+            "invalid_cli_argument",
+            format!("unexpected extra argument: `{}`", inputs[1]),
+            format!("พบอาร์กิวเมนต์เกินมา: `{}`", inputs[1]),
+        ));
+    }
+
+    if resolved == Command::Explain && inputs.is_empty() {
         return Err(cli_err(
             "E0002",
             "missing_error_code",
@@ -239,7 +282,11 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
         ));
     }
 
-    if matches!(resolved, Command::Check | Command::Run | Command::Build) && input.is_none() {
+    if matches!(
+        resolved,
+        Command::Check | Command::Run | Command::Build | Command::Fmt | Command::Inspect
+    ) && inputs.is_empty()
+    {
         return Err(cli_err(
             "E0002",
             "missing_input_file",
@@ -261,11 +308,14 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
 
     Ok(CliArgs {
         command: resolved,
-        input,
+        inputs,
         output,
         filter,
         release,
         locked,
+        check_only,
+        write,
+        unsafe_only,
         trace_arena,
         format,
         lang,
@@ -343,7 +393,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
     let parsed = match parse_args(args) {
         Ok(p) => p,
         Err(diag) => {
-            let want_json = args.iter().any(|a| a == "--format=json");
+            let want_json = args.iter().any(|a| a == "--format=json" || a == "--json");
             let lang = if args.iter().any(|a| a == "--lang=th") {
                 Lang::Th
             } else {
@@ -385,7 +435,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
             (0, out, true)
         }
         Command::Check => {
-            let Some(path) = parsed.input.as_deref() else {
+            let Some(path) = parsed.first_input() else {
                 let diag = *cli_err(
                     "E0002",
                     "missing_input_file",
@@ -423,7 +473,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
             }
         }
         Command::Run => {
-            let Some(path) = parsed.input.as_deref() else {
+            let Some(path) = parsed.first_input() else {
                 let diag = *cli_err(
                     "E0002",
                     "missing_input_file",
@@ -461,7 +511,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
             }
         }
         Command::Build => {
-            let Some(path) = parsed.input.as_deref() else {
+            let Some(path) = parsed.first_input() else {
                 let diag = *cli_err(
                     "E0002",
                     "missing_input_file",
@@ -528,7 +578,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
             }
         }
         Command::Explain => {
-            let Some(code) = parsed.input.as_deref() else {
+            let Some(code) = parsed.first_input() else {
                 let diag = *cli_err(
                     "E0002",
                     "missing_error_code",
@@ -566,7 +616,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                 }
             }
         }
-        Command::Guide => match parsed.input.as_deref() {
+        Command::Guide => match parsed.first_input() {
             None => {
                 let out = match parsed.format {
                     OutputFormat::Text => render_guide_index_text(parsed.lang),
@@ -600,27 +650,222 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
             },
         },
         Command::Test => run_test_command(&parsed),
-        cmd => {
-            let diag = Diagnostic {
-                code: "E0900",
-                kind: "command_unimplemented",
-                severity: Severity::Error,
-                span: None,
-                message_en: format!(
-                    "command `vex {}` is not implemented yet (Phase 1 MVP)",
-                    cmd.as_str()
-                ),
-                message_th: format!("คำสั่ง `vex {}` ยังไม่ได้พัฒนาใน Phase 1 MVP", cmd.as_str()),
-                suggested_edits: Vec::new(),
+        Command::Fmt => run_fmt_command(&parsed),
+        Command::Inspect => {
+            let Some(path) = parsed.first_input() else {
+                let diag = *cli_err(
+                    "E0002",
+                    "missing_input_file",
+                    "missing input `.vex` file for `vex inspect`",
+                    "ไม่ได้ระบุไฟล์ `.vex` สำหรับคำสั่ง `vex inspect`",
+                );
+                let to_stdout = parsed.format == OutputFormat::Json;
+                return (
+                    EXIT_USAGE,
+                    render_diagnostics(vec![diag], parsed.format, parsed.lang),
+                    to_stdout,
+                );
             };
-            let to_stdout = parsed.format == OutputFormat::Json;
-            (
-                EXIT_SOFTWARE,
-                render_diagnostics(vec![diag], parsed.format, parsed.lang),
-                to_stdout,
+            inspect::run_inspect(
+                path,
+                parsed.unsafe_only,
+                parsed.release,
+                parsed.locked,
+                parsed.format,
+                parsed.lang,
+            )
+        }
+        Command::Graph => {
+            let target = parsed.first_input().unwrap_or(".");
+            graph::run_graph(
+                target,
+                parsed.release,
+                parsed.locked,
+                parsed.format,
+                parsed.lang,
             )
         }
     }
+}
+
+fn run_fmt_command(parsed: &CliArgs) -> (u8, String, bool) {
+    // อ่านและจัดรูปแบบทุกไฟล์ให้เสร็จก่อนเขียนไฟล์ใดๆ (fail-closed)
+    struct FmtFileResult {
+        path: String,
+        changed: bool,
+        formatted: String,
+    }
+
+    let mut results = Vec::with_capacity(parsed.inputs.len());
+    for path in &parsed.inputs {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(err) => {
+                let diag = Diagnostic {
+                    code: "E0003",
+                    kind: "file_io_error",
+                    severity: Severity::Error,
+                    span: None,
+                    message_en: format!("failed to read `{path}`: {err}"),
+                    message_th: format!("อ่านไฟล์ `{path}` ไม่สำเร็จ: {err}"),
+                    suggested_edits: Vec::new(),
+                };
+                let to_stdout = parsed.format == OutputFormat::Json;
+                return (
+                    EXIT_SOFTWARE,
+                    render_diagnostics(vec![diag], parsed.format, parsed.lang),
+                    to_stdout,
+                );
+            }
+        };
+        let formatted = match fmt::format_source(path, &bytes) {
+            Ok(s) => s,
+            Err(diag) => {
+                let to_stdout = parsed.format == OutputFormat::Json;
+                return (
+                    EXIT_COMPILE_ERROR,
+                    render_diagnostics(vec![*diag], parsed.format, parsed.lang),
+                    to_stdout,
+                );
+            }
+        };
+        let changed = formatted.as_bytes() != bytes.as_slice();
+        results.push(FmtFileResult {
+            path: path.clone(),
+            changed,
+            formatted,
+        });
+    }
+
+    if parsed.check_only {
+        let any_changed = results.iter().any(|r| r.changed);
+        let ok = !any_changed;
+        let exit_code = if ok { 0 } else { EXIT_COMPILE_ERROR };
+        let out = match parsed.format {
+            OutputFormat::Json => {
+                let files_json: Vec<String> = results
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{{\"file\":\"{}\",\"changed\":{}}}",
+                            escape_json_str(&r.path),
+                            r.changed
+                        )
+                    })
+                    .collect();
+                format!(
+                    "{{\"ok\":{ok},\"files\":[{}],\"diagnostics\":[]}}",
+                    files_json.join(",")
+                )
+            }
+            OutputFormat::Text => {
+                let mut lines = Vec::new();
+                for r in &results {
+                    if r.changed {
+                        lines.push(match parsed.lang {
+                            Lang::En => format!("needs formatting: {}", r.path),
+                            Lang::Th => format!("ต้องจัดรูปแบบ: {}", r.path),
+                        });
+                    }
+                }
+                if lines.is_empty() {
+                    lines.push(match parsed.lang {
+                        Lang::En => "ok: all files formatted".to_string(),
+                        Lang::Th => "ผ่าน: ทุกไฟล์จัดรูปแบบแล้ว".to_string(),
+                    });
+                }
+                lines.join("\n")
+            }
+        };
+        let to_stdout = parsed.format == OutputFormat::Json || ok;
+        return (exit_code, out, to_stdout);
+    }
+
+    if parsed.write {
+        for r in &results {
+            if r.changed
+                && let Err(err) = std::fs::write(&r.path, r.formatted.as_bytes())
+            {
+                let diag = Diagnostic {
+                    code: "E0003",
+                    kind: "file_io_error",
+                    severity: Severity::Error,
+                    span: None,
+                    message_en: format!("failed to write `{}`: {err}", r.path),
+                    message_th: format!("เขียนไฟล์ `{}` ไม่สำเร็จ: {err}", r.path),
+                    suggested_edits: Vec::new(),
+                };
+                let to_stdout = parsed.format == OutputFormat::Json;
+                return (
+                    EXIT_SOFTWARE,
+                    render_diagnostics(vec![diag], parsed.format, parsed.lang),
+                    to_stdout,
+                );
+            }
+        }
+        let out = match parsed.format {
+            OutputFormat::Json => {
+                let files_json: Vec<String> = results
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{{\"file\":\"{}\",\"changed\":{}}}",
+                            escape_json_str(&r.path),
+                            r.changed
+                        )
+                    })
+                    .collect();
+                format!(
+                    "{{\"ok\":true,\"files\":[{}],\"diagnostics\":[]}}",
+                    files_json.join(",")
+                )
+            }
+            OutputFormat::Text => results
+                .iter()
+                .map(|r| {
+                    if r.changed {
+                        match parsed.lang {
+                            Lang::En => format!("formatted: {}", r.path),
+                            Lang::Th => format!("จัดรูปแบบแล้ว: {}", r.path),
+                        }
+                    } else {
+                        match parsed.lang {
+                            Lang::En => format!("unchanged: {}", r.path),
+                            Lang::Th => format!("ไม่เปลี่ยนแปลง: {}", r.path),
+                        }
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        return (0, out, true);
+    }
+
+    let out = match parsed.format {
+        OutputFormat::Json => {
+            let files_json: Vec<String> = results
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{{\"file\":\"{}\",\"changed\":{},\"formatted\":\"{}\"}}",
+                        escape_json_str(&r.path),
+                        r.changed,
+                        escape_json_str(&r.formatted)
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"ok\":true,\"files\":[{}],\"diagnostics\":[]}}",
+                files_json.join(",")
+            )
+        }
+        OutputFormat::Text => results
+            .iter()
+            .map(|r| r.formatted.trim_end_matches('\n'))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    (0, out, true)
 }
 
 fn discover_test_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::io::Error> {
@@ -717,7 +962,7 @@ fn render_test_json(summary: &TestSuiteSummary<'_>, lang: Lang) -> String {
 }
 
 fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
-    let target = parsed.input.as_deref().unwrap_or(".");
+    let target = parsed.first_input().unwrap_or(".");
     if parsed.locked
         && let Err((code, diags)) = load_and_verify_manifest(Path::new(target), true)
     {
@@ -986,14 +1231,13 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_fmt_command_fails_closed_with_exit_70_and_null_span() {
-        let (code, out, to_stdout) = run_with_args(&s(&["fmt", "--format=json", "--lang=th"]));
-        assert_eq!(code, EXIT_SOFTWARE);
+    fn fmt_without_file_returns_exit_64_and_json_shorthand_works() {
+        let (code, out, to_stdout) = run_with_args(&s(&["fmt", "--json", "--lang=th"]));
+        assert_eq!(code, EXIT_USAGE);
         assert!(to_stdout);
         assert!(out.starts_with("{\"ok\":false,\"diagnostics\":["));
-        assert!(out.contains("\"code\":\"E0900\""));
+        assert!(out.contains("\"code\":\"E0002\""));
         assert!(out.contains("\"file\":null,\"span\":null"));
-        assert!(out.contains("คำสั่ง `vex fmt` ยังไม่ได้พัฒนา"));
     }
 
     #[test]

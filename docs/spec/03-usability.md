@@ -111,8 +111,8 @@ dependency = "<name> <tree_sha256> <file_count>"
 - [x] enum construction/layout/`.tag` ผ่าน IR verifier + JIT
 - [x] circular import ถูกปฏิเสธ `E0230`
 - [x] `vex.toml`/`vex.lock` deterministic + `--locked` fail-closed + capability checks `E0242`
-- [ ] `vex fmt` idempotent, คง comment/string, `--check` ทำงาน
-- [ ] `vex inspect --json`, `--unsafe --json`, `vex graph --json` schema ผ่าน JSON parse
+- [x] `vex fmt` idempotent, คง comment/string, `--check` ทำงาน
+- [x] `vex inspect --json`, `--unsafe --json`, `vex graph --json` schema ผ่าน JSON parse
 - [ ] `vex test -f ... --trace --format=json` มี trace metadata bounded และไม่มี payload `zero_on_free`
 - [ ] `std/text` Thai grapheme/NFC, `std/io`, `std/testing`, `std/collections`, `std/os`, `std/clock` ผ่าน tests
 - [ ] gdb/lldb pretty-printer scripts + self-test

@@ -295,3 +295,209 @@ pub fn load_program_ast(
 
     merge_modules(&loader.units).map_err(|diags| (EXIT_COMPILE_ERROR, diags))
 }
+
+/// โหนดโมดูลใน dependency graph (`D-020`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleNode {
+    pub name: String,
+    pub path: PathBuf,
+    pub span: vex_diag::Span,
+}
+
+/// เส้นเชื่อม import ระหว่างสองโมดูล (`D-020`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleEdge {
+    pub from: String,
+    pub to: String,
+    pub span: vex_diag::Span,
+}
+
+/// ข้อมูล module graph พร้อมรายการวงจรและ diagnostic ทั้งหมด
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleGraphData {
+    pub nodes: Vec<ModuleNode>,
+    pub edges: Vec<ModuleEdge>,
+    pub cycles: Vec<Vec<String>>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+fn node_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+struct GraphCollector<'a> {
+    manifest: Option<&'a Manifest>,
+    visiting: Vec<PathBuf>,
+    visited: BTreeSet<PathBuf>,
+    seen_nodes: BTreeSet<String>,
+    seen_std_nodes: BTreeSet<String>,
+    data: ModuleGraphData,
+}
+
+impl<'a> GraphCollector<'a> {
+    fn visit(&mut self, canon_path: PathBuf, display_path: &str) {
+        let from_name = node_label(&canon_path);
+        if self.visited.contains(&canon_path) {
+            return;
+        }
+        self.visited.insert(canon_path.clone());
+        self.visiting.push(canon_path.clone());
+
+        let bytes = match std::fs::read(&canon_path) {
+            Ok(b) => b,
+            Err(err) => {
+                self.data.diagnostics.push(mod_err(
+                    "E0003",
+                    "file_io_error",
+                    None,
+                    format!("failed to read `{display_path}`: {err}"),
+                    format!("อ่านไฟล์ `{display_path}` ไม่สำเร็จ: {err}"),
+                ));
+                let _ = self.visiting.pop();
+                return;
+            }
+        };
+        let tokens = match tokenize_bytes(display_path, &bytes) {
+            Ok(t) => t,
+            Err(d) => {
+                self.data.diagnostics.push(*d);
+                let _ = self.visiting.pop();
+                return;
+            }
+        };
+        let ast = match parse(display_path, &tokens) {
+            Ok(a) => a,
+            Err(d) => {
+                self.data.diagnostics.push(*d);
+                let _ = self.visiting.pop();
+                return;
+            }
+        };
+
+        if self.seen_nodes.insert(from_name.clone()) {
+            self.data.nodes.push(ModuleNode {
+                name: from_name.clone(),
+                path: canon_path.clone(),
+                span: ast.span().clone(),
+            });
+        }
+
+        for imp in ast.imports() {
+            if imp.path.starts_with("std/") {
+                if !is_builtin_std_module(&imp.path) {
+                    self.data.diagnostics.push(mod_err(
+                        "E0201",
+                        "unknown_import",
+                        Some(imp.span.clone()),
+                        format!("unknown standard library module `{}`", imp.path),
+                        format!("ไม่รู้จักโมดูลมาตรฐาน `{}`", imp.path),
+                    ));
+                    continue;
+                }
+                if self.seen_std_nodes.insert(imp.path.clone()) {
+                    self.data.nodes.push(ModuleNode {
+                        name: imp.path.clone(),
+                        path: PathBuf::from(&imp.path),
+                        span: imp.span.clone(),
+                    });
+                }
+                self.data.edges.push(ModuleEdge {
+                    from: from_name.clone(),
+                    to: imp.path.clone(),
+                    span: imp.span.clone(),
+                });
+                continue;
+            }
+
+            let Some(target_path) = resolve_non_std_path(&canon_path, &imp.path, self.manifest)
+            else {
+                self.data.diagnostics.push(mod_err(
+                    "E0201",
+                    "unknown_import",
+                    Some(imp.span.clone()),
+                    format!("cannot find imported module `{}`", imp.path),
+                    format!("ไม่พบโมดูลที่นำเข้า `{}`", imp.path),
+                ));
+                continue;
+            };
+            let target_canon = match std::fs::canonicalize(&target_path) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.data.diagnostics.push(mod_err(
+                        "E0003",
+                        "file_io_error",
+                        Some(imp.span.clone()),
+                        format!("failed to resolve `{}`: {err}", target_path.display()),
+                        format!("ไม่สามารถ resolve `{}`: {err}", target_path.display()),
+                    ));
+                    continue;
+                }
+            };
+            let to_name = node_label(&target_canon);
+            self.data.edges.push(ModuleEdge {
+                from: from_name.clone(),
+                to: to_name,
+                span: imp.span.clone(),
+            });
+
+            if let Some(pos) = self.visiting.iter().position(|p| p == &target_canon) {
+                let mut cycle: Vec<String> =
+                    self.visiting[pos..].iter().map(|p| node_label(p)).collect();
+                cycle.push(node_label(&target_canon));
+                let chain = cycle.join(" -> ");
+                self.data.cycles.push(cycle);
+                self.data.diagnostics.push(mod_err(
+                    "E0230",
+                    "circular_import",
+                    Some(imp.span.clone()),
+                    format!("circular module import detected: {chain}"),
+                    format!("พบการ import โมดูลเป็นวงจร: {chain}"),
+                ));
+                continue;
+            }
+
+            let target_display = target_path.to_string_lossy().to_string();
+            self.visit(target_canon, &target_display);
+        }
+
+        let _ = self.visiting.pop();
+    }
+}
+
+/// สร้าง module dependency graph จากรายการไฟล์เริ่มต้นและตรวจวงจร `E0230` (`D-020`)
+pub fn collect_module_graph(
+    entry_files: &[PathBuf],
+    manifest: Option<&Manifest>,
+) -> ModuleGraphData {
+    let mut collector = GraphCollector {
+        manifest,
+        visiting: Vec::new(),
+        visited: BTreeSet::new(),
+        seen_nodes: BTreeSet::new(),
+        seen_std_nodes: BTreeSet::new(),
+        data: ModuleGraphData {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            cycles: Vec::new(),
+            diagnostics: Vec::new(),
+        },
+    };
+
+    for entry in entry_files {
+        let display = entry.to_string_lossy().to_string();
+        match std::fs::canonicalize(entry) {
+            Ok(canon) => collector.visit(canon, &display),
+            Err(err) => collector.data.diagnostics.push(mod_err(
+                "E0003",
+                "file_io_error",
+                None,
+                format!("failed to read `{display}`: {err}"),
+                format!("อ่านไฟล์ `{display}` ไม่สำเร็จ: {err}"),
+            )),
+        }
+    }
+
+    collector.data
+}
