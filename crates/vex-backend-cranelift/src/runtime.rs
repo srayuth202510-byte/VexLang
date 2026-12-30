@@ -1,4 +1,4 @@
-//! ตัวช่วย runtime สำหรับ `cranelift-jit` (`__vex_panic`, `__vex_panicked`, `__vex_dbg_*`)
+//! ตัวช่วย runtime สำหรับ `cranelift-jit` (`__vex_panic`, `__vex_panicked`, `__vex_arena_*`)
 //!
 //! เก็บสถานะ panic ไว้ใน `thread_local!` เพื่อไม่ให้ unwind ข้ามเฟรม JIT (ปราศจาก UB และปลอดภัยเมื่อรันเทสต์ขนาน)
 
@@ -483,223 +483,6 @@ pub(crate) extern "C" fn vex_panic_jit(
     });
 }
 
-/// ข้อมูลตำแหน่งซอร์สของจุดเรียก `dbg(...)` ที่ส่งจากโค้ด JIT
-struct DbgSite {
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-    label_ptr: *const u8,
-    label_len: u64,
-    ty_ptr: *const u8,
-    ty_len: u64,
-}
-
-fn write_dbg_line(site: DbgSite, val_display: &str) {
-    // SAFETY: ชื่อไฟล์ ป้ายนิพจน์ และชื่อชนิดมาจาก static rodata ที่โมดูลนี้สร้างเอง
-    let (file, label, ty_name) = unsafe {
-        (
-            slice_str(site.file_ptr, site.file_len),
-            slice_str(site.label_ptr, site.label_len),
-            slice_str(site.ty_ptr, site.ty_len),
-        )
-    };
-    let mut stderr = std::io::stderr();
-    let _ = writeln!(
-        stderr,
-        "[{file}:{}:{}] {label} = {val_display} ({ty_name})",
-        site.line, site.col
-    );
-    let _ = stderr.flush();
-}
-
-pub(crate) extern "C" fn vex_dbg_i64(
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-    label_ptr: *const u8,
-    label_len: u64,
-    ty_ptr: *const u8,
-    ty_len: u64,
-    val: i64,
-) {
-    write_dbg_line(
-        DbgSite {
-            file_ptr,
-            file_len,
-            line,
-            col,
-            label_ptr,
-            label_len,
-            ty_ptr,
-            ty_len,
-        },
-        &val.to_string(),
-    );
-}
-
-pub(crate) extern "C" fn vex_dbg_u64(
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-    label_ptr: *const u8,
-    label_len: u64,
-    ty_ptr: *const u8,
-    ty_len: u64,
-    val: u64,
-) {
-    write_dbg_line(
-        DbgSite {
-            file_ptr,
-            file_len,
-            line,
-            col,
-            label_ptr,
-            label_len,
-            ty_ptr,
-            ty_len,
-        },
-        &val.to_string(),
-    );
-}
-
-pub(crate) extern "C" fn vex_dbg_f64(
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-    label_ptr: *const u8,
-    label_len: u64,
-    ty_ptr: *const u8,
-    ty_len: u64,
-    val: f64,
-) {
-    // SAFETY: ชื่อชนิดมาจาก static rodata ที่โมดูลนี้สร้างเอง
-    let single = unsafe { slice_str(ty_ptr, ty_len) } == "f32";
-    write_dbg_line(
-        DbgSite {
-            file_ptr,
-            file_len,
-            line,
-            col,
-            label_ptr,
-            label_len,
-            ty_ptr,
-            ty_len,
-        },
-        crate::float_fmt::format_float(val, single).as_str(),
-    );
-}
-
-pub(crate) extern "C" fn vex_dbg_bool(
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-    label_ptr: *const u8,
-    label_len: u64,
-    ty_ptr: *const u8,
-    ty_len: u64,
-    val: u8,
-) {
-    let text = if val != 0 { "true" } else { "false" };
-    write_dbg_line(
-        DbgSite {
-            file_ptr,
-            file_len,
-            line,
-            col,
-            label_ptr,
-            label_len,
-            ty_ptr,
-            ty_len,
-        },
-        text,
-    );
-}
-
-pub(crate) extern "C" fn vex_dbg_str(
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-    label_ptr: *const u8,
-    label_len: u64,
-    ty_ptr: *const u8,
-    ty_len: u64,
-    val_ptr: *const u8,
-    val_len: u64,
-) {
-    // SAFETY: pointer และ length มาจากค่า `IrType::Str` ที่ยังคงมีชีวิตในเฟรมผู้เรียก
-    let val = unsafe { slice_str(val_ptr, val_len) };
-    write_dbg_line(
-        DbgSite {
-            file_ptr,
-            file_len,
-            line,
-            col,
-            label_ptr,
-            label_len,
-            ty_ptr,
-            ty_len,
-        },
-        &format!("\"{val}\""),
-    );
-}
-
-pub(crate) extern "C" fn vex_dbg_ptr(
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-    label_ptr: *const u8,
-    label_len: u64,
-    ty_ptr: *const u8,
-    ty_len: u64,
-    val: u64,
-) {
-    write_dbg_line(
-        DbgSite {
-            file_ptr,
-            file_len,
-            line,
-            col,
-            label_ptr,
-            label_len,
-            ty_ptr,
-            ty_len,
-        },
-        &format!("0x{val:x}"),
-    );
-}
-
-pub(crate) extern "C" fn vex_dbg_struct(
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-    label_ptr: *const u8,
-    label_len: u64,
-    ty_ptr: *const u8,
-    ty_len: u64,
-) {
-    write_dbg_line(
-        DbgSite {
-            file_ptr,
-            file_len,
-            line,
-            col,
-            label_ptr,
-            label_len,
-            ty_ptr,
-            ty_len,
-        },
-        "<struct>",
-    );
-}
-
 /// โครงสร้างข้อมูลภายในของ `@arena` ฝั่ง JIT (ไม่เก็บ/ไม่ log payload ตาม `INH-002`)
 struct JitArena {
     buf: Vec<u8>,
@@ -828,6 +611,7 @@ pub(crate) extern "C" fn vex_arena_enter_jit(
 }
 
 /// จองหน่วยความจำ `count * elem_size` แบบจัดแนวภายใน `@arena` (คืน null เมื่อเกินความจุ)
+#[unsafe(export_name = "__vex_arena_alloc")]
 pub(crate) extern "C" fn vex_arena_alloc_jit(
     handle: *mut u8,
     count: u64,
@@ -907,87 +691,6 @@ pub(crate) extern "C" fn vex_arena_copy_str_jit(
     // SAFETY: จอง `needed = src_len + 1` ไบต์ไว้แล้วจึงเขียน NUL terminator ได้ปลอดภัย
     unsafe {
         *dst.add(copy_len) = 0;
-    }
-    dst
-}
-
-/// ค่าหนึ่งตัวของ `arena_str(a, b, ...)`; `kind` = 5 คือ `str` (`a` = ptr, `b` = len) นอกนั้นดู `format_scalar`
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct TextPart {
-    a: u64,
-    b: u64,
-    kind: u64,
-}
-
-impl TextPart {
-    /// ส่งไบต์ของค่านี้ให้ `f`
-    ///
-    /// # Safety
-    /// ถ้า `kind` = 5 แล้ว `a`/`b` ต้องเป็น ptr/len ของ `str` ที่ยังมีชีวิต
-    unsafe fn with_bytes<R>(self, f: impl FnOnce(&[u8]) -> R) -> R {
-        if self.kind != 5 {
-            return f(crate::float_fmt::format_scalar(self.a, self.kind)
-                .as_str()
-                .as_bytes());
-        }
-        let len = usize::try_from(self.b).unwrap_or(0);
-        if self.a == 0 || len == 0 {
-            return f(&[]);
-        }
-        // SAFETY: ผู้เรียกรับประกันว่า `a`/`b` เป็น ptr/len ของ `str` ที่ยังมีชีวิต
-        f(unsafe { std::slice::from_raw_parts(self.a as usize as *const u8, len) })
-    }
-}
-
-/// ต่อหลายค่าเป็น `str` เดียวใน `@arena` ด้วยการจองครั้งเดียว (`D-032`)
-#[allow(clippy::too_many_arguments)]
-pub(crate) extern "C" fn vex_arena_concat_jit(
-    handle: *mut u8,
-    parts: *const TextPart,
-    count: u64,
-    out_len: *mut u64,
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-) -> *mut u8 {
-    let count = usize::try_from(count).unwrap_or(0);
-    if parts.is_null() || out_len.is_null() || count == 0 {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: โค้ดที่สร้างเตรียม `count` ช่องไว้บน stack ของผู้เรียกและเขียนครบทุกช่องแล้ว
-    let parts = unsafe { std::slice::from_raw_parts(parts, count) };
-    let mut total = 0u64;
-    for part in parts {
-        // SAFETY: ค่า `str` ทุกตัวยังมีชีวิตตลอดการเรียกนี้
-        let len = unsafe { part.with_bytes(|b| b.len() as u64) };
-        let Some(sum) = total.checked_add(len) else {
-            return std::ptr::null_mut();
-        };
-        total = sum;
-    }
-    let Some(needed) = total.checked_add(1) else {
-        return std::ptr::null_mut();
-    };
-    let dst = vex_arena_alloc_jit(handle, needed, 1, 1, file_ptr, file_len, line, col);
-    if dst.is_null() {
-        return std::ptr::null_mut();
-    }
-    let mut pos = 0usize;
-    for part in parts {
-        // SAFETY: ผลรวมความยาวทุกส่วนคือ `total` จึงเขียนไม่เกินพื้นที่ที่จองใหม่ ซึ่งไม่ซ้อนกับค่าเดิม
-        pos += unsafe {
-            part.with_bytes(|b| {
-                std::ptr::copy_nonoverlapping(b.as_ptr(), dst.add(pos), b.len());
-                b.len()
-            })
-        };
-    }
-    // SAFETY: จองไว้ `total + 1` ไบต์ และ `out_len` ชี้ stack slot ของผู้เรียก
-    unsafe {
-        *dst.add(pos) = 0;
-        *out_len = total;
     }
     dst
 }
@@ -1455,49 +1158,100 @@ unsafe extern "C" {
         out_p: *mut *const u8,
         out_l: *mut u64,
     ) -> u8;
+    pub(crate) fn __vex_io_print_scalar(bits: u64, kind: u8, to_stderr: u8);
+    pub(crate) fn __vex_io_print(p: *const u8, len: u64);
+    pub(crate) fn __vex_io_println(p: *const u8, len: u64);
+    pub(crate) fn __vex_io_eprint(p: *const u8, len: u64);
+    pub(crate) fn __vex_arena_concat(
+        arena: *mut u8,
+        parts: *const [u64; 3],
+        count: u64,
+        out_len: *mut u64,
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+    ) -> *const u8;
+    pub(crate) fn __vex_dbg_i64(
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+        label: *const u8,
+        label_len: u64,
+        ty: *const u8,
+        ty_len: u64,
+        val: i64,
+    );
+    pub(crate) fn __vex_dbg_u64(
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+        label: *const u8,
+        label_len: u64,
+        ty: *const u8,
+        ty_len: u64,
+        val: u64,
+    );
+    pub(crate) fn __vex_dbg_f64(
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+        label: *const u8,
+        label_len: u64,
+        ty: *const u8,
+        ty_len: u64,
+        val: f64,
+    );
+    pub(crate) fn __vex_dbg_bool(
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+        label: *const u8,
+        label_len: u64,
+        ty: *const u8,
+        ty_len: u64,
+        val: u8,
+    );
+    pub(crate) fn __vex_dbg_str(
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+        label: *const u8,
+        label_len: u64,
+        ty: *const u8,
+        ty_len: u64,
+        val: *const u8,
+        val_len: u64,
+    );
+    pub(crate) fn __vex_dbg_ptr(
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+        label: *const u8,
+        label_len: u64,
+        ty: *const u8,
+        ty_len: u64,
+        val: u64,
+    );
+    pub(crate) fn __vex_dbg_struct(
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+        label: *const u8,
+        label_len: u64,
+        ty: *const u8,
+        ty_len: u64,
+    );
 }
 
 // --- std/io (`D-022`) ---
-
-/// พิมพ์ตัวเลข/`bool` (`D-029`, `D-031`); `kind`: 0 = unsigned, 1 = signed, 2 = bool, 3 = `f64`, 4 = `f32`
-/// (ทศนิยมส่งมาเป็นบิตของ `f64` เสมอ)
-pub(crate) extern "C" fn vex_io_print_scalar_jit(bits: u64, kind: u8, to_stderr: u8) {
-    fn put(out: &mut dyn std::io::Write, text: &str) {
-        let _ = out.write_all(text.as_bytes());
-        let _ = out.flush();
-    }
-    let text = crate::float_fmt::format_scalar(bits, u64::from(kind));
-    if to_stderr == 0 {
-        put(&mut std::io::stdout().lock(), text.as_str());
-    } else {
-        put(&mut std::io::stderr().lock(), text.as_str());
-    }
-}
-
-pub(crate) extern "C" fn vex_io_print_jit(ptr: *const u8, len: u64) {
-    // SAFETY: ptr/len มาจาก `str` ที่ยังมีชีวิตในโค้ด JIT
-    let s = unsafe { slice_str(ptr, len) };
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(s.as_bytes());
-    let _ = out.flush();
-}
-
-pub(crate) extern "C" fn vex_io_println_jit(ptr: *const u8, len: u64) {
-    // SAFETY: ptr/len มาจาก `str` ที่ยังมีชีวิตในโค้ด JIT
-    let s = unsafe { slice_str(ptr, len) };
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(s.as_bytes());
-    let _ = out.write_all(b"\n");
-    let _ = out.flush();
-}
-
-pub(crate) extern "C" fn vex_io_eprint_jit(ptr: *const u8, len: u64) {
-    // SAFETY: ptr/len มาจาก `str` ที่ยังมีชีวิตในโค้ด JIT
-    let s = unsafe { slice_str(ptr, len) };
-    let mut err = std::io::stderr().lock();
-    let _ = err.write_all(s.as_bytes());
-    let _ = err.flush();
-}
 
 pub(crate) extern "C" fn vex_io_read_line_jit(out_ptr: *mut *const u8, out_len: *mut u64) -> u8 {
     let mut buf = String::new();
@@ -1918,5 +1672,23 @@ pub(crate) mod text {
             __vex_rt_cleanup();
             String::from_utf8(out).unwrap()
         }
+    }
+    /// ข้อความที่ `arena_str` สร้างจากค่าเดียว; `kind` ดู `formatScalar` ใน `vexrt.zig`
+    pub(crate) fn format_scalar(bits: u64, kind: u64) -> String {
+        let (file, mut len) = (std::ptr::null(), 0u64);
+        // SAFETY: คัดลอกผลลัพธ์ออกมาก่อนปิด arena ที่เป็นเจ้าของ
+        unsafe {
+            let arena = vex_arena_enter_jit(0, 64, 0, file, 0, 0, 0);
+            let part = [bits, 0, kind];
+            let p = __vex_arena_concat(arena, &raw const part, 1, &raw mut len, file, 0, 0, 0);
+            assert!(!p.is_null());
+            let out = std::slice::from_raw_parts(p, len as usize).to_vec();
+            vex_arena_exit_jit(arena, 0, 0, file, 0, 0, 0);
+            String::from_utf8(out).unwrap()
+        }
+    }
+
+    pub(crate) fn format_float(val: f64, single: bool) -> String {
+        format_scalar(val.to_bits(), if single { 4 } else { 3 })
     }
 }

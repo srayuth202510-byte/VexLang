@@ -357,6 +357,48 @@ const PRINT: &[Case] = &[
         _ = dbg(&n)
         _ = dbg(P { n: 1, s: "x" })"#,
     ),
+    case(
+        "print_nul",
+        &[
+            "io_print",
+            "io_println",
+            "io_eprint",
+            "arena_concat",
+            "dbg_str",
+        ],
+        r#"
+        s := arena_str("a\0b", 1)
+        io.print(s)
+        io.println(s, s.len)
+        io.eprint(s)
+        _ = dbg(s)
+        _ = dbg("")"#,
+    ),
+    case(
+        "print_long",
+        &["io_print", "io_println", "io_eprint", "dbg_str"],
+        r#"
+        var b []u8 = arena_alloc(1200)
+        for var i usize = 0; i < b.len; i += 1 {
+            b[i] = 'x'
+        }
+        for var n usize = 505; n < 516; n += 1 {
+            match text.from_utf8(b, 0, n) {
+                Ok(s) {
+                    io.println(s)
+                    _ = dbg(s)
+                }
+                Err(e) { io.println(e) }
+            }
+        }
+        match text.from_utf8(b, 0, 600) {
+            Ok(s) {
+                io.print(s)
+                io.eprint(s)
+            }
+            Err(e) { io.println(e) }
+        }"#,
+    ),
 ];
 
 const COLLECTIONS: &[Case] = &[

@@ -16,7 +16,7 @@ use vex_sema::BuildProfile;
 use crate::dwarf::{self, FuncLineInfo};
 use crate::lower::{backend_err, define_entry_wrapper, find_main_func, lower_module};
 
-/// C99 runtime shim สำหรับ native executable (`__vex_panic`, `__vex_dbg_*`)
+/// C99 runtime shim สำหรับ native executable ส่วนที่ยังไม่ย้ายไป `rt/vexrt.zig` (`D-039`)
 const C_RUNTIME_SHIM: &str = r#"#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
@@ -179,151 +179,6 @@ void __vex_err_trace_report(void) {
     fflush(stderr);
 }
 
-static void vex_dbg_header(
-    const uint8_t *file_ptr, uint64_t file_len,
-    uint32_t line, uint32_t col,
-    const uint8_t *label_ptr, uint64_t label_len
-) {
-    fprintf(stderr, "[%.*s:%u:%u] %.*s = ",
-        (int)file_len, (const char *)file_ptr,
-        (unsigned)line, (unsigned)col,
-        (int)label_len, (const char *)label_ptr);
-}
-
-static void vex_dbg_footer(const uint8_t *ty_ptr, uint64_t ty_len) {
-    fprintf(stderr, " (%.*s)\n", (int)ty_len, (const char *)ty_ptr);
-    fflush(stderr);
-}
-
-void __vex_dbg_i64(
-    const uint8_t *fp, uint64_t fl, uint32_t line, uint32_t col,
-    const uint8_t *lp, uint64_t ll, const uint8_t *tp, uint64_t tl, int64_t val
-) {
-    vex_dbg_header(fp, fl, line, col, lp, ll);
-    fprintf(stderr, "%lld", (long long)val);
-    vex_dbg_footer(tp, tl);
-}
-
-void __vex_dbg_u64(
-    const uint8_t *fp, uint64_t fl, uint32_t line, uint32_t col,
-    const uint8_t *lp, uint64_t ll, const uint8_t *tp, uint64_t tl, uint64_t val
-) {
-    vex_dbg_header(fp, fl, line, col, lp, ll);
-    fprintf(stderr, "%llu", (unsigned long long)val);
-    vex_dbg_footer(tp, tl);
-}
-
-/* รูปแบบทศนิยมของ `std/io` และ `dbg` (D-031) · ขั้นตอนเดียวกับ `float_fmt.rs` ทุกข้อ แก้ที่ใดต้องแก้ทั้งสองที่ */
-#define VEX_SCALAR_MAX 48
-static size_t vex_format_float(char *out, double val, int single) {
-    size_t len = 0;
-    if (val != val) { memcpy(out, "NaN", 3); return 3; }
-    uint64_t bits;
-    memcpy(&bits, &val, sizeof(bits));
-    if (bits >> 63) { out[len++] = '-'; val = -val; }
-    if (val > 1.7976931348623157e308) { memcpy(out + len, "inf", 3); return len + 3; }
-    char sci[40];
-    for (int precision = 0; precision < 17; precision++) {
-        snprintf(sci, sizeof(sci), "%.*e", precision, val);
-        double back = single ? (double)strtof(sci, NULL) : strtod(sci, NULL);
-        if (back == val) break;
-    }
-    char digits[20];
-    int n = 0;
-    const char *p = sci;
-    for (; *p != 'e' && *p != '\0'; p++) {
-        if (*p >= '0' && *p <= '9' && n < (int)sizeof(digits)) digits[n++] = *p;
-    }
-    int exp = *p == 'e' ? atoi(p + 1) : 0;
-    if (exp < -4 || exp >= 16) {
-        out[len++] = digits[0];
-        if (n > 1) {
-            out[len++] = '.';
-            memcpy(out + len, digits + 1, (size_t)(n - 1));
-            len += (size_t)(n - 1);
-        }
-        return len + (size_t)snprintf(out + len, VEX_SCALAR_MAX - len, "e%c%02d", exp < 0 ? '-' : '+', exp < 0 ? -exp : exp);
-    }
-    if (exp < 0) {
-        out[len++] = '0';
-        out[len++] = '.';
-        for (int i = 1; i < -exp; i++) out[len++] = '0';
-        memcpy(out + len, digits, (size_t)n);
-        return len + (size_t)n;
-    }
-    for (int i = 0; i <= exp; i++) out[len++] = i < n ? digits[i] : '0';
-    out[len++] = '.';
-    if (n > exp + 1) {
-        memcpy(out + len, digits + exp + 1, (size_t)(n - exp - 1));
-        return len + (size_t)(n - exp - 1);
-    }
-    out[len++] = '0';
-    return len;
-}
-
-/* kind: 0 = unsigned, 1 = signed, 2 = bool, 3 = f64, 4 = f32 · ทศนิยมส่งมาเป็นบิตของ f64 เสมอ (ตรงกับ `format_scalar`) */
-static size_t vex_format_scalar(char *out, uint64_t bits, uint64_t kind) {
-    if (kind >= 3) {
-        double val;
-        memcpy(&val, &bits, sizeof(val));
-        return vex_format_float(out, val, kind == 4);
-    }
-    if (kind == 2) return (size_t)snprintf(out, VEX_SCALAR_MAX, "%s", bits ? "true" : "false");
-    if (kind == 1) return (size_t)snprintf(out, VEX_SCALAR_MAX, "%lld", (long long)(int64_t)bits);
-    return (size_t)snprintf(out, VEX_SCALAR_MAX, "%llu", (unsigned long long)bits);
-}
-
-static void vex_put_float(FILE *out, double val, int single) {
-    char text[VEX_SCALAR_MAX];
-    fwrite(text, 1, vex_format_float(text, val, single), out);
-}
-
-void __vex_dbg_f64(
-    const uint8_t *fp, uint64_t fl, uint32_t line, uint32_t col,
-    const uint8_t *lp, uint64_t ll, const uint8_t *tp, uint64_t tl, double val
-) {
-    vex_dbg_header(fp, fl, line, col, lp, ll);
-    vex_put_float(stderr, val, tl == 3 && memcmp(tp, "f32", 3) == 0);
-    vex_dbg_footer(tp, tl);
-}
-
-void __vex_dbg_bool(
-    const uint8_t *fp, uint64_t fl, uint32_t line, uint32_t col,
-    const uint8_t *lp, uint64_t ll, const uint8_t *tp, uint64_t tl, uint8_t val
-) {
-    vex_dbg_header(fp, fl, line, col, lp, ll);
-    fprintf(stderr, "%s", val ? "true" : "false");
-    vex_dbg_footer(tp, tl);
-}
-
-void __vex_dbg_str(
-    const uint8_t *fp, uint64_t fl, uint32_t line, uint32_t col,
-    const uint8_t *lp, uint64_t ll, const uint8_t *tp, uint64_t tl,
-    const uint8_t *vp, uint64_t vl
-) {
-    vex_dbg_header(fp, fl, line, col, lp, ll);
-    fprintf(stderr, "\"%.*s\"", (int)vl, (const char *)vp);
-    vex_dbg_footer(tp, tl);
-}
-
-void __vex_dbg_ptr(
-    const uint8_t *fp, uint64_t fl, uint32_t line, uint32_t col,
-    const uint8_t *lp, uint64_t ll, const uint8_t *tp, uint64_t tl, uint64_t val
-) {
-    vex_dbg_header(fp, fl, line, col, lp, ll);
-    fprintf(stderr, "0x%llx", (unsigned long long)val);
-    vex_dbg_footer(tp, tl);
-}
-
-void __vex_dbg_struct(
-    const uint8_t *fp, uint64_t fl, uint32_t line, uint32_t col,
-    const uint8_t *lp, uint64_t ll, const uint8_t *tp, uint64_t tl
-) {
-    vex_dbg_header(fp, fl, line, col, lp, ll);
-    fprintf(stderr, "<struct>");
-    vex_dbg_footer(tp, tl);
-}
-
 typedef struct {
     uint8_t *buf;
     uint64_t cap;
@@ -421,48 +276,6 @@ uint8_t *__vex_arena_copy_str(
         memcpy(dst, src_ptr, (size_t)src_len);
     }
     dst[src_len] = 0;
-    return dst;
-}
-
-/* ค่าหนึ่งตัวของ `arena_str(a, b, ...)`; kind 5 = str (a = ptr, b = len) นอกนั้นดู `vex_format_scalar` */
-typedef struct {
-    uint64_t a;
-    uint64_t b;
-    uint64_t kind;
-} vex_text_part_t;
-
-static const char *vex_text_part_bytes(const vex_text_part_t *part, char *scratch, uint64_t *len) {
-    if (part->kind == 5) {
-        *len = part->a ? part->b : 0;
-        return (const char *)(uintptr_t)part->a;
-    }
-    *len = vex_format_scalar(scratch, part->a, part->kind);
-    return scratch;
-}
-
-uint8_t *__vex_arena_concat(
-    void *handle, const vex_text_part_t *parts, uint64_t count, uint64_t *out_len,
-    const uint8_t *file_ptr, uint64_t file_len, uint32_t line, uint32_t col
-) {
-    if (handle == NULL || parts == NULL || out_len == NULL || count == 0) return NULL;
-    char scratch[VEX_SCALAR_MAX];
-    uint64_t total = 0;
-    uint64_t len = 0;
-    for (uint64_t i = 0; i < count; i++) {
-        (void)vex_text_part_bytes(&parts[i], scratch, &len);
-        if (len >= UINT64_MAX - total) return NULL;
-        total += len;
-    }
-    uint8_t *dst = __vex_arena_alloc(handle, total + 1, 1, 1, file_ptr, file_len, line, col);
-    if (dst == NULL) return NULL;
-    uint64_t pos = 0;
-    for (uint64_t i = 0; i < count; i++) {
-        const char *src = vex_text_part_bytes(&parts[i], scratch, &len);
-        if (len > 0) memcpy(dst + pos, src, (size_t)len);
-        pos += len;
-    }
-    dst[pos] = 0;
-    *out_len = total;
     return dst;
 }
 
@@ -717,15 +530,6 @@ void __vex_trace_event(
 
 /* อยู่ใน rt/vexrt.zig */
 extern uint8_t __vex_text_is_valid_utf8(const uint8_t *p, uint64_t len);
-void __vex_io_print_scalar(uint64_t bits, uint8_t kind, uint8_t to_stderr) {
-    FILE *out = to_stderr ? stderr : stdout;
-    char text[VEX_SCALAR_MAX];
-    fwrite(text, 1, vex_format_scalar(text, bits, kind), out);
-    fflush(out);
-}
-void __vex_io_print(const uint8_t *p, uint64_t len) { if (p && len) fwrite(p, 1, (size_t)len, stdout); fflush(stdout); }
-void __vex_io_println(const uint8_t *p, uint64_t len) { if (p && len) fwrite(p, 1, (size_t)len, stdout); fputc('\n', stdout); fflush(stdout); }
-void __vex_io_eprint(const uint8_t *p, uint64_t len) { if (p && len) fwrite(p, 1, (size_t)len, stderr); fflush(stderr); }
 uint8_t __vex_io_read_line(const uint8_t **out_p, uint64_t *out_l) {
     size_t cap = 256;
     size_t len = 0;

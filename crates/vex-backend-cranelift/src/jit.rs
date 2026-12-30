@@ -38,13 +38,13 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
         runtime::vex_err_trace_report_jit as *const u8,
     );
     builder.symbol("__vex_str_eq", runtime::__vex_str_eq as *const u8);
-    builder.symbol("__vex_dbg_i64", runtime::vex_dbg_i64 as *const u8);
-    builder.symbol("__vex_dbg_u64", runtime::vex_dbg_u64 as *const u8);
-    builder.symbol("__vex_dbg_f64", runtime::vex_dbg_f64 as *const u8);
-    builder.symbol("__vex_dbg_bool", runtime::vex_dbg_bool as *const u8);
-    builder.symbol("__vex_dbg_str", runtime::vex_dbg_str as *const u8);
-    builder.symbol("__vex_dbg_ptr", runtime::vex_dbg_ptr as *const u8);
-    builder.symbol("__vex_dbg_struct", runtime::vex_dbg_struct as *const u8);
+    builder.symbol("__vex_dbg_i64", runtime::__vex_dbg_i64 as *const u8);
+    builder.symbol("__vex_dbg_u64", runtime::__vex_dbg_u64 as *const u8);
+    builder.symbol("__vex_dbg_f64", runtime::__vex_dbg_f64 as *const u8);
+    builder.symbol("__vex_dbg_bool", runtime::__vex_dbg_bool as *const u8);
+    builder.symbol("__vex_dbg_str", runtime::__vex_dbg_str as *const u8);
+    builder.symbol("__vex_dbg_ptr", runtime::__vex_dbg_ptr as *const u8);
+    builder.symbol("__vex_dbg_struct", runtime::__vex_dbg_struct as *const u8);
     builder.symbol(
         "__vex_arena_enter",
         runtime::vex_arena_enter_jit as *const u8,
@@ -55,7 +55,7 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
     );
     builder.symbol(
         "__vex_arena_concat",
-        runtime::vex_arena_concat_jit as *const u8,
+        runtime::__vex_arena_concat as *const u8,
     );
     builder.symbol(
         "__vex_arena_copy_str",
@@ -118,11 +118,11 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
     );
     builder.symbol(
         "__vex_io_print_scalar",
-        runtime::vex_io_print_scalar_jit as *const u8,
+        runtime::__vex_io_print_scalar as *const u8,
     );
-    builder.symbol("__vex_io_print", runtime::vex_io_print_jit as *const u8);
-    builder.symbol("__vex_io_println", runtime::vex_io_println_jit as *const u8);
-    builder.symbol("__vex_io_eprint", runtime::vex_io_eprint_jit as *const u8);
+    builder.symbol("__vex_io_print", runtime::__vex_io_print as *const u8);
+    builder.symbol("__vex_io_println", runtime::__vex_io_println as *const u8);
+    builder.symbol("__vex_io_eprint", runtime::__vex_io_eprint as *const u8);
     builder.symbol(
         "__vex_io_read_line",
         runtime::vex_io_read_line_jit as *const u8,

@@ -449,7 +449,12 @@ where
     Ok(func_ids)
 }
 
-/// รหัสชนิดที่ runtime ทั้งสองฝั่งใช้ร่วมกัน (`float_fmt.rs`, `vex_format_scalar`)
+/// อาร์กิวเมนต์ `u8` ของฟังก์ชันใน `rt/vexrt.zig`; LLVM ถือว่าผู้เรียกล้างบิตบนให้แล้ว
+fn byte_param() -> AbiParam {
+    AbiParam::new(types::I8).uext()
+}
+
+/// รหัสชนิดที่ `formatScalar` ใน `rt/vexrt.zig` ใช้
 const fn text_kind_code(kind: TextKind) -> i64 {
     match kind {
         TextKind::Int { signed: false } => 0,
@@ -614,7 +619,11 @@ fn declare_runtime_helpers<M: Module>(
         s.params.push(AbiParam::new(ptr_ty)); // ty_ptr
         s.params.push(AbiParam::new(types::I64)); // ty_len
         for &t in extras {
-            s.params.push(AbiParam::new(t));
+            s.params.push(if t == types::I8 {
+                byte_param()
+            } else {
+                AbiParam::new(t)
+            });
         }
         s
     };
@@ -789,8 +798,8 @@ fn declare_runtime_helpers<M: Module>(
 
     let mut print_scalar_sig = module.make_signature();
     print_scalar_sig.params.push(AbiParam::new(types::I64)); // bits
-    print_scalar_sig.params.push(AbiParam::new(types::I8)); // kind
-    print_scalar_sig.params.push(AbiParam::new(types::I8)); // to_stderr
+    print_scalar_sig.params.push(byte_param()); // kind
+    print_scalar_sig.params.push(byte_param()); // to_stderr
 
     let mut out_pair_ret_u8_sig = module.make_signature();
     out_pair_ret_u8_sig.params.push(AbiParam::new(ptr_ty));

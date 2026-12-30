@@ -2,13 +2,18 @@
 //!
 //! ห้ามเขียนฟังก์ชันในไฟล์นี้ซ้ำใน `runtime.rs` หรือ C shim ของ `object.rs`
 const std = @import("std");
+const builtin = @import("builtin");
 
 extern fn realloc(ptr: ?*anyopaque, size: usize) ?*anyopaque;
 extern fn free(ptr: ?*anyopaque) void;
 extern fn write(fd: c_int, ptr: [*]const u8, len: usize) isize;
 extern fn exit(code: c_int) noreturn;
+const errno = @extern(*const fn () callconv(.c) *c_int, .{
+    .name = if (builtin.os.tag == .macos) "__error" else "__errno_location",
+});
 
-/// ยังอยู่ใน `runtime.rs` และ C shim จนกว่าจะย้ายกลุ่ม arena
+/// สองฟังก์ชันนี้ยังอยู่ใน `runtime.rs` และ C shim จนกว่าจะย้ายกลุ่ม arena
+extern fn __vex_arena_alloc(arena: ?*anyopaque, count: u64, size: u64, alignment: u64, file: ?[*]const u8, file_len: u64, line: u32, col: u32) ?[*]u8;
 extern fn __vex_arena_copy_str(arena: ?*anyopaque, p: ?[*]const u8, len: u64, file: ?[*]const u8, file_len: u64, line: u32, col: u32) ?[*]const u8;
 
 /// บั๊กใน runtime เอง (เกินขอบเขต, overflow) ต้องหยุดทันที (`P1`)
@@ -280,4 +285,217 @@ export fn __vex_text_from_utf8(
     out_p.* = problem.ptr;
     out_l.* = problem.len;
     return 1;
+}
+
+// --- การพิมพ์: `std/io` (`D-029`), `arena_str` (`D-032`) และ `dbg` ---
+
+/// รวมข้อความสั้นเป็นการเขียนครั้งเดียว บรรทัดจากหลายโปรเซสจะได้ไม่แทรกกัน; เขียนไม่ได้ก็ทิ้ง
+const Out = struct {
+    fd: c_int,
+    len: usize = 0,
+    buf: [512]u8 = undefined,
+
+    fn put(out: *Out, bytes: []const u8) void {
+        if (bytes.len > out.buf.len - out.len) out.flush();
+        if (bytes.len > out.buf.len) return writeAll(out.fd, bytes);
+        @memcpy(out.buf[out.len..][0..bytes.len], bytes);
+        out.len += bytes.len;
+    }
+    fn flush(out: *Out) void {
+        writeAll(out.fd, out.buf[0..out.len]);
+        out.len = 0;
+    }
+};
+
+fn writeAll(fd: c_int, bytes: []const u8) void {
+    var rest = bytes;
+    while (rest.len > 0) {
+        // macOS ไม่รับเกิน `INT_MAX` ต่อครั้ง
+        const n = write(fd, rest.ptr, @min(rest.len, 1 << 30));
+        if (n > 0) {
+            rest = rest[@intCast(n)..];
+        } else if (n == 0 or errno().* != @backingInt(std.posix.E.INTR)) return;
+    }
+}
+
+/// ข้อความของค่าหนึ่งตัวบน stack; ยาวสุดที่เกิดได้คือ 24 ไบต์ เช่น `-0.00012345678901234567`
+const Scalar = struct {
+    len: usize = 0,
+    buf: [40]u8 = undefined,
+
+    fn put(out: *Scalar, bytes: []const u8) void {
+        @memcpy(out.buf[out.len..][0..bytes.len], bytes);
+        out.len += bytes.len;
+    }
+    fn zeros(out: *Scalar, count: usize) void {
+        @memset(out.buf[out.len..][0..count], '0');
+        out.len += count;
+    }
+    fn int(out: *Scalar, value: anytype, base: u8) void {
+        out.len += std.fmt.printInt(out.buf[out.len..], value, base, .lower, .{});
+    }
+    fn text(out: *const Scalar) []const u8 {
+        return out.buf[0..out.len];
+    }
+};
+
+/// `kind`: 0 = unsigned, 1 = signed, 2 = bool, 3 = `f64`, 4 = `f32` (ทศนิยมส่งมาเป็นบิตของ `f64` เสมอ)
+fn formatScalar(bits: u64, kind: u64) Scalar {
+    var out: Scalar = .{};
+    switch (kind) {
+        3, 4 => formatFloat(&out, @bitCast(bits), kind == 4),
+        2 => out.put(if (bits != 0) "true" else "false"),
+        1 => out.int(@as(i64, @bitCast(bits)), 10),
+        else => out.int(bits, 10),
+    }
+    return out;
+}
+
+/// รูปแบบตาม `D-031`; `single` บอกว่าค่าเดิมเป็น `f32`
+fn formatFloat(out: *Scalar, val: f64, single: bool) void {
+    if (std.math.isNan(val)) return out.put("NaN");
+    if (std.math.signbit(val)) out.put("-");
+    const mag = @abs(val);
+    if (std.math.isInf(mag)) return out.put("inf");
+
+    // หลักน้อยที่สุดที่อ่านกลับได้ค่าเดิม ในรูป `d.ddde-x`
+    var buf: [std.fmt.float.min_buffer_size]u8 = undefined;
+    const sci = (if (single)
+        std.fmt.float.render(&buf, @as(f32, @floatCast(mag)), .{})
+    else
+        std.fmt.float.render(&buf, mag, .{})) catch unreachable;
+    const e = std.mem.indexOfScalar(u8, sci, 'e').?;
+    const exp = std.fmt.parseInt(i32, sci[e + 1 ..], 10) catch unreachable;
+    const first = sci[0..1];
+    const rest = if (e > 2) sci[2..e] else "";
+
+    if (exp < -4 or exp >= 16) {
+        out.put(first);
+        if (rest.len > 0) out.put(".");
+        out.put(rest);
+        out.put(if (exp < 0) "e-" else "e+");
+        if (@abs(exp) < 10) out.zeros(1);
+        return out.int(@abs(exp), 10);
+    }
+    if (exp < 0) {
+        out.put("0.");
+        out.zeros(@abs(exp) - 1);
+        out.put(first);
+        return out.put(rest);
+    }
+    const whole: usize = @abs(exp);
+    out.put(first);
+    if (rest.len > whole) {
+        out.put(rest[0..whole]);
+        out.put(".");
+        return out.put(rest[whole..]);
+    }
+    out.put(rest);
+    out.zeros(whole - rest.len);
+    out.put(".0");
+}
+
+export fn __vex_io_print_scalar(bits: u64, kind: u8, to_stderr: u8) void {
+    const value = formatScalar(bits, kind);
+    writeAll(if (to_stderr != 0) 2 else 1, value.text());
+}
+export fn __vex_io_print(p: ?[*]const u8, len: u64) void {
+    writeAll(1, view(p, len));
+}
+export fn __vex_io_println(p: ?[*]const u8, len: u64) void {
+    var out: Out = .{ .fd = 1 };
+    out.put(view(p, len));
+    out.put("\n");
+    out.flush();
+}
+export fn __vex_io_eprint(p: ?[*]const u8, len: u64) void {
+    writeAll(2, view(p, len));
+}
+
+/// ค่าหนึ่งตัวของ `arena_str(a, b, ...)`; `kind` = 5 คือ `str` (`a` = ptr, `b` = len) นอกนั้นดู `formatScalar`
+const TextPart = extern struct {
+    a: u64,
+    b: u64,
+    kind: u64,
+
+    fn bytes(part: *const TextPart, scratch: *Scalar) []const u8 {
+        if (part.kind == 5) return view(@ptrFromInt(@as(usize, @intCast(part.a))), part.b);
+        scratch.* = formatScalar(part.a, part.kind);
+        return scratch.text();
+    }
+};
+
+/// ต่อหลายค่าเป็น `str` เดียวใน `@arena` ด้วยการจองครั้งเดียว มี NUL ปิดท้าย; คืน null เมื่อ arena เต็ม
+export fn __vex_arena_concat(
+    arena: ?*anyopaque,
+    parts_ptr: ?[*]const TextPart,
+    count: u64,
+    out_len: ?*u64,
+    file: ?[*]const u8,
+    file_len: u64,
+    line: u32,
+    col: u32,
+) ?[*]const u8 {
+    const parts = (parts_ptr orelse return null)[0..@intCast(count)];
+    const total_out = out_len orelse return null;
+    if (parts.len == 0) return null;
+    var scratch: Scalar = undefined;
+    var total: u64 = 0;
+    for (parts) |*part| total = std.math.add(u64, total, part.bytes(&scratch).len) catch return null;
+    const needed = std.math.add(u64, total, 1) catch return null;
+    const dst = (__vex_arena_alloc(arena, needed, 1, 1, file, file_len, line, col) orelse return null)[0..@intCast(needed)];
+    var pos: usize = 0;
+    for (parts) |*part| {
+        const bytes = part.bytes(&scratch);
+        @memcpy(dst[pos..][0..bytes.len], bytes);
+        pos += bytes.len;
+    }
+    dst[pos] = 0;
+    total_out.* = total;
+    return dst.ptr;
+}
+
+/// `[file:line:col] label = value (type)` ออก stderr
+fn dbgLine(file: []const u8, line: u32, col: u32, label: []const u8, ty: []const u8, value: []const []const u8) void {
+    var at: Scalar = .{};
+    at.put(":");
+    at.int(line, 10);
+    at.put(":");
+    at.int(col, 10);
+    var out: Out = .{ .fd = 2 };
+    for ([_][]const u8{ "[", file, at.text(), "] ", label, " = " }) |part| out.put(part);
+    for (value) |part| out.put(part);
+    for ([_][]const u8{ " (", ty, ")\n" }) |part| out.put(part);
+    out.flush();
+}
+
+export fn __vex_dbg_i64(fp: ?[*]const u8, fl: u64, line: u32, col: u32, lp: ?[*]const u8, ll: u64, tp: ?[*]const u8, tl: u64, val: i64) void {
+    const value = formatScalar(@bitCast(val), 1);
+    dbgLine(view(fp, fl), line, col, view(lp, ll), view(tp, tl), &.{value.text()});
+}
+export fn __vex_dbg_u64(fp: ?[*]const u8, fl: u64, line: u32, col: u32, lp: ?[*]const u8, ll: u64, tp: ?[*]const u8, tl: u64, val: u64) void {
+    const value = formatScalar(val, 0);
+    dbgLine(view(fp, fl), line, col, view(lp, ll), view(tp, tl), &.{value.text()});
+}
+export fn __vex_dbg_f64(fp: ?[*]const u8, fl: u64, line: u32, col: u32, lp: ?[*]const u8, ll: u64, tp: ?[*]const u8, tl: u64, val: f64) void {
+    const ty = view(tp, tl);
+    const kind: u64 = if (std.mem.eql(u8, ty, "f32")) 4 else 3;
+    const value = formatScalar(@bitCast(val), kind);
+    dbgLine(view(fp, fl), line, col, view(lp, ll), ty, &.{value.text()});
+}
+export fn __vex_dbg_bool(fp: ?[*]const u8, fl: u64, line: u32, col: u32, lp: ?[*]const u8, ll: u64, tp: ?[*]const u8, tl: u64, val: u8) void {
+    const value = formatScalar(val, 2);
+    dbgLine(view(fp, fl), line, col, view(lp, ll), view(tp, tl), &.{value.text()});
+}
+export fn __vex_dbg_str(fp: ?[*]const u8, fl: u64, line: u32, col: u32, lp: ?[*]const u8, ll: u64, tp: ?[*]const u8, tl: u64, vp: ?[*]const u8, vl: u64) void {
+    dbgLine(view(fp, fl), line, col, view(lp, ll), view(tp, tl), &.{ "\"", view(vp, vl), "\"" });
+}
+export fn __vex_dbg_ptr(fp: ?[*]const u8, fl: u64, line: u32, col: u32, lp: ?[*]const u8, ll: u64, tp: ?[*]const u8, tl: u64, val: u64) void {
+    var hex: Scalar = .{};
+    hex.put("0x");
+    hex.int(val, 16);
+    dbgLine(view(fp, fl), line, col, view(lp, ll), view(tp, tl), &.{hex.text()});
+}
+export fn __vex_dbg_struct(fp: ?[*]const u8, fl: u64, line: u32, col: u32, lp: ?[*]const u8, ll: u64, tp: ?[*]const u8, tl: u64) void {
+    dbgLine(view(fp, fl), line, col, view(lp, ll), view(tp, tl), &.{"<struct>"});
 }
