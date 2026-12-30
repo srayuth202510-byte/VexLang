@@ -99,4 +99,10 @@ if [ "$base" = "$(git -C "$ROOT" rev-parse HEAD)" ]; then
     exit 0
 fi
 fetch "$VAC_URL" "$VAC_SHA256" "$TMP/vac-check" https
+# vac-check รัน cargo แบบออฟไลน์ แต่ runner ใหม่ยังไม่มี dependency จึงดึงของทั้งสองฝั่งตาม Cargo.lock ไว้ก่อน
+mkdir "$TMP/base"
+git -C "$ROOT" archive "$base" | tar -x -C "$TMP/base"
+for dir in "$TMP/base" "$ROOT"; do
+    (cd "$dir" && cargo fetch --locked) || die "ดึง dependency ตาม Cargo.lock ไม่สำเร็จ: $dir"
+done
 make -C "$ROOT" vac-check VAC_CHECK="$TMP/vac-check" VAC_BASE="$base"
