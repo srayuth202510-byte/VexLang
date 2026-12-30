@@ -46,3 +46,9 @@
 
 ## KL-007 — แปลง `[]u8` เป็น `str` ไม่ได้ (ปิดแล้ว)
 - **สถานะ:** ปิดด้วย `match` (`D-028`) และ `text.from_utf8` (`D-029`); การย้าย container ออกจาก payload ยังอยู่ใน `KL-006`
+
+## KL-008 — อ่านค่าอายุยาวออกจาก slice หรือ container ชั้นในไม่ได้
+- **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-sema/src/ownership.rs](../../crates/vex-sema/src/ownership.rs) (`expr_escape_region`)
+- **ข้อจำกัด:** ปฏิเสธเกินจริง ไม่ใช่ช่องโหว่ เช่น `tmp` อยู่ใน `@arena` ชั้นใน แล้ว `tmp[0] = "lit"` ตามด้วย `outer = tmp[0]` เป็น `E0209` เพราะค่าที่อ่านออกมาถูกนับว่าอายุเท่ากับ `tmp`; `Vec`, `Map` และ `SlotMap` ก็เช่นกัน
+- **วิธีเลี่ยง:** จอง `tmp` ใน `@arena` เดียวกับ `outer`
+- **แผนแก้ไข:** `D-037` ข้อ 5; `TOO_STRICT_PATHS` ใน `lifetime_matrix.rs` จะตกเมื่อข้อจำกัดนี้หายไป

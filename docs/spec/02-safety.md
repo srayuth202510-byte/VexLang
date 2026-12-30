@@ -143,6 +143,8 @@ Ast<Unchecked> ──vex_sema::typecheck() (private)──► TypeCheckedAst (pr
 - การกำหนดค่าใหม่ (`x = new_val` สำหรับ `var x`) เปลี่ยนสถานะกลับเป็น `Live`
 
 ### 4.5 Second-Class References & Arena Escape Rules (`E0209`)
+> ภาพรวมของกฎนี้ในหน้าเดียว: [04-lifetimes.md](04-lifetimes.md) (`D-037`)
+
 - **Second-Class References:**
   - ห้ามเก็บ `inout` ref ลงในฟิลด์ของ `struct` → **`E0209`**
   - ห้าม `return` ค่าที่อ้างถึง local variable หรือ `inout` param → **`E0209`**
