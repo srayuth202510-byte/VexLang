@@ -880,6 +880,65 @@ fn printing_keeps_order_with_c_functions() {
     assert_eq!(run.stdout, "1\n2\n3\n4\n5\n6\nfirst\n65\nsecond\n7\n");
 }
 
+/// `Map` ต้องหาเจอทุก key หลังขยายหลายรอบ และเวลาต้องไม่โตเป็นกำลังสองของจำนวน key (`BUG-034`)
+#[test]
+fn big_maps_find_every_key_quickly() {
+    let dir = TempDir::new("big_map");
+    let file = Path::new("map.vex");
+    let src = r#"package main
+use std/collections
+use std/io
+func numbers(n i64) Result[void, str] {
+    var m Map[i64, i64] = collections.map_new(0)
+    for var i i64 = 0; i < n; i += 1 {
+        m.insert(i * 4096, i)
+    }
+    for var i i64 = 0; i < n; i += 2 {
+        m.insert(i * 4096, -i)
+    }
+    var wrong i64 = 0
+    for var i i64 = 0; i < n; i += 1 {
+        var want i64 = i
+        if i % 2 == 0 { want = -i }
+        if m.get(i * 4096)? != want { wrong += 1 }
+        if !m.get(i * 4096 + 1).is_err { wrong += 1 }
+    }
+    io.println(m.len(), " ", wrong)
+    return Ok()
+}
+func texts(n i64) Result[void, str] {
+    @arena(1MB) {
+        var m Map[str, i64] = collections.map_new(3)
+        var wrong i64 = 0
+        for var i i64 = 0; i < n; i += 1 {
+            m.insert(arena_str("ก", i), i)
+        }
+        for var i i64 = 0; i < n; i += 1 {
+            if m.get(arena_str("ก", i))? != i { wrong += 1 }
+        }
+        m.insert("", 7)
+        m.insert("a", 8)
+        m.insert("a\0", 9)
+        io.println(m.len(), " ", wrong, " ", m.get("")?, m.get("a")?, m.get("a\0")?)
+    }
+    return Ok()
+}
+func main() Result[void, str] {
+    numbers(40000)?
+    texts(5000)?
+    return Ok()
+}
+"#;
+    must(std::fs::write(dir.0.join(file), src), "write");
+    let start = std::time::Instant::now();
+    let (run, native) = both(&dir.0, file, case("big_map", &[], ""));
+    let took = start.elapsed();
+    assert_eq!(run, native);
+    assert_eq!(run.stdout, "40000 0\n5003 0 789\n", "{run:?}");
+    // ไล่ค้นทีละตัวใช้ราว 20 วินาที ส่วนตารางแฮชใช้ไม่ถึงครึ่งวินาที
+    assert!(took.as_secs() < 10, "{took:?}");
+}
+
 /// จองไม่ได้ต้องจบด้วย `E0910` ที่ชี้บรรทัด ไม่ใช่ panic ภายในของ Rust (`BUG-033`)
 #[test]
 fn huge_capacity_reports_where_it_failed() {

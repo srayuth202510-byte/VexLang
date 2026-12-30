@@ -241,3 +241,8 @@
 - **สาเหตุ:** runtime สองชุดเขียนแยกกัน
 - **การแก้ไขข้อ 1:** `vec_new`/`map_new` ของทั้งสอง runtime คืน null เมื่อจองไม่ได้ แล้วโค้ดที่คอมไพล์รายงาน `E0910` พร้อมตำแหน่ง เหมือน `slotmap_new`; เทสต์คือ `huge_capacity_reports_where_it_failed`
 - **การแก้ไขข้ออื่น:** ใช้ `rt/vexrt.zig` ชุดเดียว และ `runtime_parity_acceptance.rs` กันไม่ให้เพี้ยนอีก
+
+## BUG-034 — `Map` ช้าลงเป็นกำลังสองของจำนวน key
+- **อาการ:** ใส่และค้น `Map[i64, i64]` 40,000 key ใช้ 4.5 วินาที และ 1 ล้าน key ไม่จบใน 60 วินาที พบตอนลองเขียน Two Sum
+- **สาเหตุ:** `insert` และ `get` ไล่เทียบ key ทีละตัว ตั้งแต่ runtime ภาษา Rust และ C ชุดเดิม
+- **การแก้ไข:** `Map` ใน `rt/vexrt.zig` มีตารางแฮช (Wyhash, open addressing) ชี้ไปยังรายการเดิม ผลที่โปรแกรมเห็นไม่เปลี่ยน เทสต์คือ `big_maps_find_every_key_quickly`

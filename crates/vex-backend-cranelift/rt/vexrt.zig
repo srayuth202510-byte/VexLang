@@ -1010,15 +1010,31 @@ export fn __vex_vec_free(vec: ?*Vec) void {
 
 const Map = struct {
     live: Live = .{ .destroy = destroy },
+    /// เรียงตามลำดับที่ใส่ครั้งแรก
     entries: [*]Entry,
     len: usize = 0,
     cap: usize,
+    /// ตารางแฮชแบบ open addressing ชี้ไปยัง `entries`; ยาวเป็นกำลังของ 2 และว่างอย่างน้อยครึ่งหนึ่งเสมอ
+    slots: []Slot,
     key_is_str: bool,
     key_size: usize,
     val_size: usize,
 
     /// จองก้อนเดียว: ค่าอยู่ก่อน ตามด้วย key เพื่อให้ค่าเริ่มที่ขอบเขตเสมอ
-    const Entry = struct { ptr: [*]u8, key_len: usize };
+    const Entry = struct { ptr: [*]u8, key_len: usize, hash: u64 };
+    /// `pos` คือตำแหน่งใน `entries` บวก 1 และ 0 คือว่าง; `tag` คือครึ่งบนของแฮช ใช้ข้าม key อื่นโดยไม่ต้องอ่าน `entries`
+    const Slot = extern struct { pos: u32, tag: u32 };
+
+    fn newSlots(cap: usize) ?[]Slot {
+        const want = std.math.mul(usize, cap, 2) catch return null;
+        const count = std.math.ceilPowerOfTwo(usize, want) catch return null;
+        const raw = calloc(count, @sizeOf(Slot)) orelse return null;
+        return @as([*]Slot, @ptrCast(@alignCast(raw)))[0..count];
+    }
+    /// ใช้ที่อยู่ของ map เป็น seed เพื่อให้เดา key ที่ชนกันล่วงหน้าได้ยากขึ้น
+    fn hashOf(m: *const Map, key: []const u8) u64 {
+        return std.hash.Wyhash.hash(@intFromPtr(m), key);
+    }
 
     fn value(m: *const Map, entry: Entry) []u8 {
         return entry.ptr[0..m.val_size];
@@ -1029,17 +1045,44 @@ const Map = struct {
         const pair = @as(*align(1) const [2]u64, @ptrCast(key)).*;
         return view(@ptrFromInt(@as(usize, @intCast(pair[0]))), pair[1]);
     }
-    fn find(m: *const Map, key: []const u8) ?[]u8 {
-        for (m.entries[0..m.len]) |entry| {
-            if (std.mem.eql(u8, entry.ptr[m.val_size..][0..entry.key_len], key)) return m.value(entry);
+    /// ช่องของ `key` หรือช่องว่างที่ `key` ควรอยู่
+    fn slotOf(m: *const Map, key: []const u8, hash: u64) *Slot {
+        const mask = m.slots.len - 1;
+        var i = @as(usize, @truncate(hash)) & mask;
+        while (true) : (i = (i + 1) & mask) {
+            const slot = &m.slots[i];
+            if (slot.pos == 0) return slot;
+            if (slot.tag != hash >> 32) continue;
+            const entry = m.entries[slot.pos - 1];
+            if (std.mem.eql(u8, entry.ptr[m.val_size..][0..entry.key_len], key)) return slot;
         }
-        return null;
+    }
+    /// ขยายเป็นสองเท่า; เมื่อจองไม่ได้ map เดิมยังใช้ได้
+    fn expand(m: *Map) bool {
+        const cap = std.math.mul(usize, m.cap, 2) catch return false;
+        const slots = newSlots(cap) orelse return false;
+        m.entries = @ptrCast(@alignCast(grow(m.entries, cap, @sizeOf(Entry)) orelse {
+            free(slots.ptr);
+            return false;
+        }));
+        m.cap = cap;
+        free(m.slots.ptr);
+        m.slots = slots;
+        const mask = slots.len - 1;
+        for (m.entries[0..m.len], 1..) |entry, pos| {
+            // key ไม่ซ้ำกันแล้ว จึงหาแค่ช่องว่าง
+            var i = @as(usize, @truncate(entry.hash)) & mask;
+            while (slots[i].pos != 0) i = (i + 1) & mask;
+            slots[i] = .{ .pos = @intCast(pos), .tag = @truncate(entry.hash >> 32) };
+        }
+        return true;
     }
     fn destroy(node: *Live) void {
         const m: *Map = @fieldParentPtr("live", node);
         node.unlink();
         for (m.entries[0..m.len]) |entry| free(entry.ptr);
         free(m.entries);
+        free(m.slots.ptr);
         free(m);
     }
 };
@@ -1047,13 +1090,19 @@ const Map = struct {
 export fn __vex_map_new(cap: u64, key_is_str: u8, key_size: u64, val_size: u64, _: u64) ?*Map {
     const count = std.math.cast(usize, if (cap == 0) 4 else cap) orelse return null;
     const entries = alloc(Map.Entry, count) orelse return null;
+    const slots = Map.newSlots(count) orelse {
+        free(entries.ptr);
+        return null;
+    };
     const m = &(alloc(Map, 1) orelse {
         free(entries.ptr);
+        free(slots.ptr);
         return null;
     })[0];
     m.* = .{
         .entries = entries.ptr,
         .cap = count,
+        .slots = slots,
         .key_is_str = key_is_str != 0,
         .key_size = @intCast(@max(key_size, 1)),
         .val_size = @intCast(@max(val_size, 1)),
@@ -1066,28 +1115,36 @@ export fn __vex_map_insert(map: ?*Map, key_ptr: ?[*]const u8, val: ?[*]const u8)
     const m = map orelse return 0;
     const key = m.keyBytes(key_ptr orelse return 0);
     const src = val orelse return 0;
-    if (m.find(key)) |old| {
-        @memcpy(old, src);
+    const hash = m.hashOf(key);
+    var slot = m.slotOf(key, hash);
+    if (slot.pos != 0) {
+        @memcpy(m.value(m.entries[slot.pos - 1]), src);
         return 0;
     }
+    // `Slot.pos` เป็น `u32`
+    if (m.len == std.math.maxInt(u32)) return 1;
     if (m.len == m.cap) {
-        const cap = std.math.mul(usize, m.cap, 2) catch return 1;
-        m.entries = @ptrCast(@alignCast(grow(m.entries, cap, @sizeOf(Map.Entry)) orelse return 1));
-        m.cap = cap;
+        if (!m.expand()) return 1;
+        slot = m.slotOf(key, hash);
     }
     const size = std.math.add(usize, m.val_size, key.len) catch return 1;
-    const entry: Map.Entry = .{ .ptr = (alloc(u8, size) orelse return 1).ptr, .key_len = key.len };
+    const entry: Map.Entry = .{ .ptr = (alloc(u8, size) orelse return 1).ptr, .key_len = key.len, .hash = hash };
     @memcpy(m.value(entry), src);
     @memcpy(entry.ptr[m.val_size..][0..key.len], key);
     m.entries[m.len] = entry;
     m.len += 1;
+    slot.* = .{ .pos = @intCast(m.len), .tag = @truncate(hash >> 32) };
     return 0;
 }
 export fn __vex_map_get(map: ?*const Map, key: ?[*]const u8, out: ?[*]u8) u8 {
     const dst = out orelse return 1;
-    if (map) |m| if (key) |k| if (m.find(m.keyBytes(k))) |src| {
-        @memcpy(dst, src);
-        return 0;
+    if (map) |m| if (key) |k| {
+        const bytes = m.keyBytes(k);
+        const slot = m.slotOf(bytes, m.hashOf(bytes));
+        if (slot.pos != 0) {
+            @memcpy(dst, m.value(m.entries[slot.pos - 1]));
+            return 0;
+        }
     };
     writeErr(dst, "key not found");
     return 1;
