@@ -452,7 +452,9 @@ where
 }
 
 /// `Module::define_function` วางฟังก์ชันติดกันโดยไม่จัดแนว ลูปเดียวกันจึงเร็วช้าต่างกันได้ตามขนาดของฟังก์ชันก่อนหน้า
-const FUNCTION_ALIGN: u64 = 32;
+///
+/// ต้องเท่ากับ cache line เพราะความเร็วของลูปขึ้นกับตำแหน่งภายใน 64 ไบต์ ค่าที่เล็กกว่ายังเลื่อนได้
+const FUNCTION_ALIGN: u64 = 64;
 
 fn define_aligned<M: Module>(
     module: &mut M,
