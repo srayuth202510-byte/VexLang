@@ -1,0 +1,705 @@
+//! `D-039` ข้อ 4: `vex run` กับโปรแกรมจาก `vex build` ต้องให้ stdout, stderr และ exit code ตรงกันทุกไบต์
+//!
+//! runtime ยังมีสองชุดจนกว่าจะย้ายไป Zig ครบ เทสต์นี้จึงเป็นด่านที่บอกว่าชุดไหนเพี้ยน
+//! ทุกฟังก์ชันที่ `lower.rs` ประกาศต้องอยู่ใน `calls` ของกรณีใดกรณีหนึ่ง หรืออยู่ใน `NOT_COMPARED` พร้อมเหตุผล
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// สิ่งที่ผู้ใช้เห็นจากการรันหนึ่งครั้ง
+#[derive(Debug, PartialEq, Eq)]
+struct Seen {
+    stdout: String,
+    stderr: String,
+    /// `None` คือถูกสัญญาณหยุด เช่น `SIGABRT`
+    code: Option<i32>,
+}
+
+#[derive(Clone, Copy)]
+struct Case {
+    name: &'static str,
+    /// ฟังก์ชัน runtime ที่กรณีนี้ตั้งใจเทียบ (ตัด `__vex_` ออก)
+    calls: &'static [&'static str],
+    /// โค้ดใน `@arena(4096)` ของ `main`
+    body: &'static str,
+    stdin: &'static [u8],
+    thai: bool,
+    trace_arena: bool,
+}
+
+const fn case(name: &'static str, calls: &'static [&'static str], body: &'static str) -> Case {
+    Case {
+        name,
+        calls,
+        body,
+        stdin: b"",
+        thai: false,
+        trace_arena: false,
+    }
+}
+
+impl Case {
+    const fn stdin(mut self, input: &'static [u8]) -> Self {
+        self.stdin = input;
+        self
+    }
+    const fn thai(mut self) -> Self {
+        self.thai = true;
+        self
+    }
+    const fn trace_arena(mut self) -> Self {
+        self.trace_arena = true;
+        self
+    }
+}
+
+const PRELUDE: &str = r#"package main
+
+use std/clock
+use std/collections
+use std/io
+use std/net
+use std/os
+use std/text
+
+type P struct {
+    n i32
+    s str
+}
+
+func fail(n i32) Result[i32, str] {
+    if n == 0 {
+        return Err("deep")
+    }
+    return Ok(fail(n - 1)?)
+}
+
+func ratio(x i64, d i64) i64
+    requires d > 0
+{
+    return x / d
+}
+
+func show(r Result[str, str]) {
+    match r {
+        Ok(v) { io.println("ok <", v, "> ", v.len) }
+        Err(e) { io.println("err <", e, ">") }
+    }
+}
+"#;
+
+fn must<T, E: std::fmt::Display>(res: Result<T, E>, what: &str) -> T {
+    match res {
+        Ok(v) => v,
+        Err(e) => panic!("{what}: {e}"),
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("vex_parity_{}_{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        must(std::fs::create_dir_all(&dir), "create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn observe(cmd: &mut Command, stdin: &[u8]) -> Seen {
+    let mut child = must(
+        cmd.env_remove("VEX_LANG")
+            .env("VEX_PARITY_SET", "ค่า")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn(),
+        "spawn",
+    );
+    if let Some(mut pipe) = child.stdin.take() {
+        // โปรแกรมที่ไม่อ่าน stdin อาจปิดท่อไปก่อน
+        let _ = pipe.write_all(stdin);
+    }
+    let out = must(child.wait_with_output(), "wait");
+    Seen {
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        code: out.status.code(),
+    }
+}
+
+/// รันไฟล์เดียวกันสองทาง คืน `(vex run, vex build)`
+fn both(dir: &Path, file: &Path, opts: Case) -> (Seen, Seen) {
+    let vex = env!("CARGO_BIN_EXE_vex");
+    let lang = if opts.thai { "--lang=th" } else { "--lang=en" };
+    let mut run = Command::new(vex);
+    run.args(["run", lang]).current_dir(dir).arg(file);
+    if opts.trace_arena {
+        run.arg("--trace-arena");
+    }
+    let bin = dir
+        .join(file.file_stem().unwrap_or_default())
+        .with_extension("bin");
+    let built = must(
+        Command::new(vex)
+            .args(["build", lang])
+            .current_dir(dir)
+            .arg(file)
+            .arg("-o")
+            .arg(&bin)
+            .output(),
+        "vex build",
+    );
+    // โค้ดที่คอมไพล์ไม่ผ่านจะ "ตรงกัน" โดยไม่ได้รันอะไรเลย
+    assert!(
+        built.status.success(),
+        "{} ({}) does not compile: {}",
+        opts.name,
+        file.display(),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut native = Command::new(&bin);
+    native.current_dir(dir);
+    if opts.trace_arena {
+        native.env("VEX_TRACE_ARENA", "1");
+    }
+    (
+        observe(&mut run, opts.stdin),
+        observe(&mut native, opts.stdin),
+    )
+}
+
+/// แทนที่อยู่หน่วยความจำซึ่งต่างกันทุกครั้งที่รัน
+fn hide_addresses(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("0x") {
+        out.push_str(&rest[..at]);
+        out.push_str("0xADDR");
+        rest = rest[at + 2..].trim_start_matches(|c: char| c.is_ascii_hexdigit());
+    }
+    out + rest
+}
+
+fn check(group: &str, cases: &[Case]) {
+    let dir = TempDir::new(group);
+    let mut failures = Vec::new();
+    for c in cases {
+        let file = PathBuf::from(format!("{}.vex", c.name));
+        let src = format!(
+            "{PRELUDE}\nfunc main() i32 {{\n    @arena(4096) {{\n{}\n    }}\n    return 0\n}}\n",
+            c.body
+        );
+        must(std::fs::write(dir.0.join(&file), src), "write");
+        let (mut run, mut native) = both(&dir.0, &file, *c);
+        for seen in [&mut run, &mut native] {
+            seen.stderr = hide_addresses(&seen.stderr);
+        }
+        if run.stdout.is_empty() && run.stderr.is_empty() && run.code == Some(0) {
+            failures.push(format!("{}: nothing to compare", c.name));
+        }
+        let differs = run != native;
+        if differs != KNOWN_DIFFERENCES.iter().any(|(name, _)| *name == c.name) {
+            let what = if differs {
+                "differs"
+            } else {
+                "no longer differs"
+            };
+            failures.push(format!(
+                "{} {what}\n   run: {run:?}\n build: {native:?}",
+                c.name
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// กรณีที่สองทางยังต่างกันจริง (`BUG-033`); เมื่อแก้แล้วเทสต์จะเตือนให้ลบแถวออก
+const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
+    (
+        "slotmap_reused",
+        "`run` บอกที่ลบเป็น `<unknown>` แต่ `build` บอก `:0:0`",
+    ),
+    ("vec_too_large", "`run` ล้มด้วย panic ของ Rust แทน `E0910`"),
+    ("map_too_large", "`run` ล้มด้วย panic ของ Rust แทน `E0910`"),
+    ("read_final_cr", "`run` ไม่ตัด `\\r` ท้ายไฟล์ที่ไม่มี `\\n`"),
+    ("read_invalid", "ข้อความ error คนละแบบ"),
+    ("getenv_missing", "ข้อความ error คนละแบบ"),
+    ("args", "`run` ได้อาร์กิวเมนต์ของคำสั่ง `vex` เอง"),
+];
+
+/// ฟังก์ชันที่เทียบกันไม่ได้ พร้อมเหตุผล
+const NOT_COMPARED: &[(&str, &str)] = &[
+    ("err_trace_report", "เทียบใน `thai_spec_programs_match`"),
+    ("test_fail", "ใช้เฉพาะ `vex test` ซึ่งไม่มีทาง `vex build`"),
+    ("trace_event", "ใช้เฉพาะ `--trace` ของ `vex run`/`vex test`"),
+    (
+        "panicked",
+        "กลไกภายในของ JIT; ฝั่ง native จบโปรแกรมทันทีที่ panic",
+    ),
+];
+
+const TEXT: &[Case] = &[
+    case(
+        "text_counts",
+        &[
+            "text_byte_len",
+            "text_cp_count",
+            "text_grapheme_count",
+            "text_grapheme_next",
+        ],
+        r#"
+        words := "กำลัง น้ำ e\u{301} \u{1F468}\u{200D}\u{1F469} \r\n x"
+        io.println(text.utf8_byte_len(words), " ", text.utf8_codepoint_count(words), " ", text.utf8_grapheme_count(words))
+        for var i usize = 0; i <= words.len + 1; i += 1 {
+            io.print(text.grapheme_next(words, i), ",")
+        }
+        io.println(text.utf8_grapheme_count(""), text.grapheme_next("", 0))"#,
+    ),
+    case(
+        "text_nfc",
+        &["text_nfc"],
+        r#"
+        io.println(text.nfc("e\u{301} a\u{327}\u{301} กี\u{E48} ก\u{E48}\u{E38} \u{301}x a\u{305}\u{301}"), "|", text.nfc(""), "|", text.nfc("plain"))"#,
+    ),
+    case(
+        "text_bytes",
+        &["text_from_utf8", "text_is_valid_utf8", "arena_copy_str"],
+        r#"
+        var b []u8 = arena_alloc(4)
+        b[0] = 'a'
+        b[1] = 0xE0
+        b[2] = 0xB8
+        b[3] = 0x81
+        show(text.from_utf8(b, 0, 4))
+        show(text.from_utf8(b, 0, 3))
+        show(text.from_utf8(b, 0, 0))
+        show(text.from_utf8(b, 2, 1))
+        show(text.from_utf8(b, 0, 5))
+        io.println(text.is_valid_utf8("ก"))
+        io.println(arena_str("copy"))"#,
+    ),
+    case(
+        "text_equality",
+        &["str_eq"],
+        r#"
+        io.println("ก" == "ก", "ก" == "ข", "" == "", "a" == "ab", arena_str("a", "b") == "ab")"#,
+    ),
+];
+
+const PRINT: &[Case] = &[
+    case(
+        "print_values",
+        &["io_print", "io_println", "io_eprint", "io_print_scalar"],
+        r#"
+        io.print("a", 1, true)
+        io.println("", i8(-128), " ", u64(9223372036854775807) * 2 + 1, " ", i64(-9223372036854775807) - 1, false)
+        io.eprint("e", 2.5, "ไทย\n")
+        io.print("")"#,
+    ),
+    case(
+        "print_floats",
+        &["io_print_scalar"],
+        r#"
+        zero := 0.0
+        io.println(0.1 + 0.2, " ", f32(0.1), " ", -0.0, " ", 1.0 / zero, " ", -1.0 / zero, " ", zero / zero)
+        io.println(120.0, " ", 1234567.5, " ", 0.0001, " ", 0.00001, " ", 9999999999999998.0, " ", 10000000000000000.0)
+        var x f64 = 1.7
+        for var i i32 = 0; i < 1100; i += 1 {
+            x /= 2.0
+            io.println(x)
+        }
+        var y f32 = 1.1
+        for var i i32 = 0; i < 128; i += 1 {
+            y *= 2.0
+            io.println(y)
+        }"#,
+    ),
+    case(
+        "print_joined",
+        &["arena_concat"],
+        r#"
+        s := arena_str("a", 1, -2, true, 0.5, f32(0.1), "", "ก")
+        io.println(s, " ", s.len)"#,
+    ),
+    case(
+        "dbg_values",
+        &[
+            "dbg_i64",
+            "dbg_u64",
+            "dbg_f64",
+            "dbg_bool",
+            "dbg_str",
+            "dbg_ptr",
+            "dbg_struct",
+        ],
+        r#"
+        var n i32 = -5
+        _ = dbg(n)
+        _ = dbg(u64(9223372036854775807) * 2 + 1)
+        _ = dbg(0.1)
+        _ = dbg(f32(0.1))
+        _ = dbg(n < 0)
+        _ = dbg("quote \" tab \t ไทย")
+        _ = dbg(&n)
+        _ = dbg(P { n: 1, s: "x" })"#,
+    ),
+];
+
+const COLLECTIONS: &[Case] = &[
+    case(
+        "vec",
+        &["vec_new", "vec_push", "vec_get", "vec_len", "vec_free"],
+        r#"
+        var v Vec[P] = collections.vec_new(0)
+        for var i i32 = 0; i < 40; i += 1 {
+            v.push(P { n: i, s: arena_str("s", i) })
+        }
+        for var i usize = 38; i < 42; i += 1 {
+            match v.get(i) {
+                Ok(p) { io.println(p.n, p.s) }
+                Err(e) { io.println(e) }
+            }
+        }
+        io.println(v.len())"#,
+    ),
+    case(
+        "map",
+        &["map_new", "map_insert", "map_get", "map_len", "map_free"],
+        r#"
+        var m Map[str, i64] = collections.map_new(0)
+        var k Map[i32, P] = collections.map_new(1)
+        for var i i32 = 0; i < 20; i += 1 {
+            m.insert(arena_str("k", i % 7), i64(i))
+            k.insert(i % 3, P { n: i, s: "v" })
+        }
+        m.insert("", 99)
+        io.println(m.len(), " ", k.len())
+        match m.get("k3") {
+            Ok(v) { io.println(v) }
+            Err(e) { io.println(e) }
+        }
+        match m.get("") {
+            Ok(v) { io.println(v) }
+            Err(e) { io.println(e) }
+        }
+        match k.get(9) {
+            Ok(v) { io.println(v.n) }
+            Err(e) { io.println(e) }
+        }"#,
+    ),
+    case(
+        "slotmap",
+        &[
+            "slotmap_new",
+            "slotmap_insert",
+            "slotmap_get",
+            "slotmap_remove",
+            "slotmap_len",
+            "slotmap_free",
+        ],
+        r#"
+        var m SlotMap[P] = slotmap_new(2)
+        a := m.Insert(P { n: 1, s: "a" })
+        b := m.Insert(P { n: 2, s: "b" })
+        io.println(m.Len(), " ", a.index, " ", b.index, " ", a.generation)
+        m.Remove(a)
+        c := m.Insert(P { n: 3, s: "c" })
+        io.println(m.Len(), " ", c.index, " ", c.generation)
+        match m.Get(b) {
+            Ok(p) { io.println(p.n) }
+            Err(e) { io.println(e) }
+        }"#,
+    ),
+    case(
+        "slotmap_removed",
+        &["slotmap_get", "slotmap_remove"],
+        r#"
+        var m SlotMap[P] = slotmap_new(2)
+        a := m.Insert(P { n: 1, s: "a" })
+        io.println(m.Remove(a), m.Remove(a))
+        match m.Get(a) {
+            Ok(p) { io.println(p.n) }
+            Err(e) { io.println(e) }
+        }"#,
+    ),
+    case(
+        "slotmap_reused",
+        &["slotmap_get", "slotmap_insert"],
+        r#"
+        var m SlotMap[P] = slotmap_new(1)
+        a := m.Insert(P { n: 1, s: "a" })
+        _ = m.Remove(a)
+        _ = m.Insert(P { n: 2, s: "b" })
+        match m.Get(a) {
+            Ok(p) { io.println(p.n) }
+            Err(e) { io.println(e) }
+        }"#,
+    ),
+    case(
+        "slotmap_full",
+        &["slotmap_insert"],
+        r#"
+        var m SlotMap[i32] = slotmap_new(1)
+        _ = m.Insert(1)
+        _ = m.Insert(2)
+        io.println("unreachable")"#,
+    ),
+    case(
+        "vec_too_large",
+        &["vec_new"],
+        r#"
+        var v Vec[i64] = collections.vec_new(4611686018427387904)
+        io.println(v.len())"#,
+    ),
+    case(
+        "map_too_large",
+        &["map_new"],
+        r#"
+        var m Map[i64, i64] = collections.map_new(4611686018427387904)
+        io.println(m.len())"#,
+    ),
+];
+
+const ARENA: &[Case] = &[
+    case(
+        "arena_trace",
+        &[
+            "arena_enter",
+            "arena_alloc",
+            "arena_exit",
+            "arena_concat",
+            "arena_copy_str",
+        ],
+        r#"
+        var a []i64 = arena_alloc(3)
+        @arena(64, zero_on_free) {
+            var b []u8 = arena_alloc(5)
+            var c []i64 = arena_alloc(1)
+            b[0] = 1
+            c[0] = 2
+            _ = arena_str("abc")
+        }
+        a[0] = 1
+        io.println(a[0], a[1], arena_str("x", 1))"#,
+    )
+    .trace_arena(),
+    case(
+        "arena_full",
+        &["arena_alloc"],
+        r#"
+        @arena(16) {
+            var b []i64 = arena_alloc(3)
+            io.println(b.len)
+        }"#,
+    ),
+    case(
+        "arena_full_second",
+        &["arena_alloc"],
+        r#"
+        @arena(16) {
+            var a []i64 = arena_alloc(1)
+            io.println(a.len)
+            var b []i64 = arena_alloc(2)
+            io.println(b.len)
+        }"#,
+    ),
+    case(
+        "arena_string_full",
+        &["arena_concat"],
+        r#"
+        @arena(4) {
+            io.println(arena_str("abc"))
+            io.println(arena_str("a", 123))
+        }"#,
+    ),
+    case(
+        "arena_bytes_full",
+        &["text_from_utf8"],
+        r#"
+        var b []u8 = arena_alloc(8)
+        @arena(4) {
+            show(text.from_utf8(b, 0, 8))
+        }"#,
+    ),
+    case(
+        "arena_huge",
+        &["arena_enter"],
+        r#"
+        @arena(9223372036854775807) {
+            io.println(arena_str("unreachable"))
+        }"#,
+    ),
+];
+
+const PANIC: &[Case] = &[
+    case(
+        "overflow",
+        &["panic"],
+        "io.print(\"before\")\nvar x u8 = 255\nx += 1\nio.println(x)",
+    ),
+    case(
+        "overflow_thai",
+        &["panic"],
+        "var x u8 = 255\nx += 1\nio.println(x)",
+    )
+    .thai(),
+    case("division", &["panic"], "zero := 0\nio.println(1 / zero)"),
+    case(
+        "bounds",
+        &["panic"],
+        "var b []u8 = arena_alloc(1)\ni := usize(1)\nio.println(b[i])",
+    ),
+    case(
+        "split_character",
+        &["panic"],
+        "s := \"ก\"\nio.println(s[1:])",
+    ),
+    case(
+        "contract",
+        &["panic"],
+        "zero := 0\nio.println(ratio(1, zero))",
+    ),
+    case(
+        "error_value",
+        &["err_trace_clear", "err_trace_push"],
+        "match fail(20) {\nOk(v) { io.println(v) }\nErr(e) { io.println(e) }\n}",
+    ),
+];
+
+const SYSTEM: &[Case] = &[
+    case("read_empty", &["io_read_line"], "show(io.read_line())"),
+    case(
+        "read_lines",
+        &["io_read_line"],
+        "for var i i32 = 0; i < 5; i += 1 {\nshow(io.read_line())\n}",
+    )
+    .stdin("ไทย\r\n\n a\rb \nlast".as_bytes()),
+    case("read_final_cr", &["io_read_line"], "show(io.read_line())").stdin(b"end\r"),
+    case("read_nul", &["io_read_line"], "show(io.read_line())").stdin(b"a\0b\n"),
+    case(
+        "read_invalid",
+        &["io_read_line"],
+        "show(io.read_line())\nshow(io.read_line())",
+    )
+    .stdin(b"\xFF\nnext\n"),
+    case(
+        "getenv",
+        &["os_getenv"],
+        "show(os.getenv(\"VEX_PARITY_SET\"))",
+    ),
+    case(
+        "getenv_missing",
+        &["os_getenv"],
+        "show(os.getenv(\"VEX_PARITY_MISSING\"))",
+    ),
+    case("exit", &["os_exit"], "io.print(\"bye\")\nos.exit(7)"),
+    case("exit_wraps", &["os_exit"], "os.exit(-1)"),
+    case("args", &["os_args"], "io.println(os.args().len)"),
+    case(
+        "clock",
+        &["clock_now_ms"],
+        "a := clock.now_ms()\nio.println(a > 1700000000000, clock.now_ms() >= a)",
+    ),
+    case(
+        "network",
+        &["net_tcp_connect"],
+        "match net.tcp_connect(\"127.0.0.1:1\") {\nOk(_) { io.println(\"connected\") }\nErr(e) { io.println(e) }\n}",
+    ),
+];
+
+#[test]
+fn text_matches() {
+    check("text", TEXT);
+}
+
+#[test]
+fn printing_matches() {
+    check("print", PRINT);
+}
+
+#[test]
+fn collections_match() {
+    check("collections", COLLECTIONS);
+}
+
+#[test]
+fn arenas_match() {
+    check("arena", ARENA);
+}
+
+#[test]
+fn panics_match() {
+    check("panic", PANIC);
+}
+
+#[test]
+fn system_calls_match() {
+    check("system", SYSTEM);
+}
+
+const GROUPS: &[&[Case]] = &[TEXT, PRINT, COLLECTIONS, ARENA, PANIC, SYSTEM];
+
+/// โปรแกรมใน `tests/spec` เมื่อใช้ข้อความไทย รวม Error Return Trace
+///
+/// ข้อความอังกฤษเทียบแล้วใน `phase3_closeout_acceptance.rs`
+#[test]
+fn thai_spec_programs_match() {
+    let specs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/spec");
+    let dir = TempDir::new("spec");
+    let mut failures = Vec::new();
+    let mut traces = 0;
+    for entry in must(std::fs::read_dir(&specs), "read tests/spec") {
+        let file = must(entry, "read entry").path();
+        if file.extension().is_none_or(|e| e != "vex") {
+            continue;
+        }
+        let (run, native) = both(&dir.0, &file, case("spec", &[], "").thai());
+        traces += usize::from(run.stderr.contains("(Err)"));
+        if run != native {
+            failures.push(format!(
+                "{}\n   run: {run:?}\n build: {native:?}",
+                file.display()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(traces >= 2, "expected several error traces, saw {traces}");
+}
+
+/// ฟังก์ชัน runtime ใหม่ต้องมีกรณีเทียบก่อน merge
+#[test]
+fn every_runtime_function_is_compared() {
+    let lower = include_str!("../../vex-backend-cranelift/src/lower.rs");
+    let declared: BTreeSet<&str> = lower
+        .split("\"__vex_")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('"'))
+        .map(|(name, _)| name)
+        // ชื่อของโค้ดที่คอมไพล์เอง ไม่ใช่ runtime
+        .filter(|name| *name != "entry" && !name.contains('{'))
+        .collect();
+    assert!(declared.len() > 40, "found only {declared:?}");
+
+    let cases = || GROUPS.iter().copied().flatten();
+    let compared: BTreeSet<&str> = cases()
+        .flat_map(|c| c.calls)
+        .copied()
+        .chain(NOT_COMPARED.iter().map(|(name, _)| *name))
+        .collect();
+    assert_eq!(declared, compared);
+
+    let names: BTreeSet<&str> = cases().map(|c| c.name).collect();
+    assert_eq!(names.len(), cases().count(), "case names must be unique");
+    for (name, _) in KNOWN_DIFFERENCES {
+        assert!(names.contains(name), "unknown case `{name}`");
+    }
+}
