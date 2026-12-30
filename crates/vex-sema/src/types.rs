@@ -228,6 +228,18 @@ impl Type {
         }
     }
 
+    pub(crate) const fn is_pointer(&self) -> bool {
+        matches!(self, Self::ConstPtr(_) | Self::MutPtr(_))
+    }
+
+    /// ค่าชนิดนี้คือตัวชี้หน่วยความจำก้อนหนึ่งโดยตรง ไม่ใช่ struct ที่มีตัวชี้อยู่ข้างใน
+    pub(crate) const fn is_memory_handle(&self) -> bool {
+        matches!(
+            self,
+            Self::Str | Self::Slice(_) | Self::Vec(_) | Self::SlotMap(_) | Self::Map { .. }
+        )
+    }
+
     /// ตรวจว่าเป็นชนิด Copy หรือไม่ตาม `docs/spec/02-safety.md` §4.2
     ///
     /// `Slice` และ `SlotMap` เป็นชนิด non-Copy (owned) ส่วน `Result` และ `Struct`

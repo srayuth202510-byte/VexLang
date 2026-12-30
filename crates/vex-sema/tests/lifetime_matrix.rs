@@ -53,8 +53,8 @@ const SLICE_PATH: &str = "var a []%T = arena_alloc(1)\n a[0] = %X\n b := a[0:1]\
 const VEC_PATH: &str =
     "var a %T = %X\n var c Vec[%T] = collections.vec_new(1)\n c.push(a)\n v := first(c)";
 
-/// อ่านค่าอายุยาวออกจากที่เก็บชั้นในยังถูกปฏิเสธเกินจริง (`KL-008`)
-const TOO_STRICT_PATHS: &[&str] = &["slice", "vec"];
+/// `(ชนิด, เส้นทาง)` ที่ยังถูกปฏิเสธเกินจริง: ฟังก์ชันที่คืน raw pointer อาจชี้ของอาร์กิวเมนต์ใดก็ได้ (`D-036`)
+const TOO_STRICT: &[(&str, &str)] = &[("*mut u8", "vec")];
 
 /// ทางออก: `(ชื่อ, ชนิดที่ `f` คืน, คำสั่งที่พา `v` ออก, บรรทัดท้ายของ `f`)`
 const EXITS: &[(&str, &str, &str, &str)] = &[
@@ -144,7 +144,7 @@ func set_at(inout p *mut %T, v %T) { unsafe { *p = v } }
 func put(inout b []%T, v %T) { b[0] = v }
 func push(inout c Vec[%T], v %T) { c.push(v) }
 
-func f(pb []u8, ps []str, inout pss [][]str, inout pv %T, inout pe []%T) %R {
+func f(pb []u8, inout ps []str, inout pss [][]str, inout pv %T, inout pe []%T) %R {
     @arena(4096) {
         var ov %T = %L
         var oe []%T = arena_alloc(1)
@@ -221,10 +221,10 @@ fn every_exit_checks_every_type_and_path() {
                     failures.push(format!("escaped: {name}: {got:?}"));
                 }
                 let got = codes(&program(outer));
-                if TOO_STRICT_PATHS.contains(path_name) {
-                    // ผ่านแล้วแปลว่าข้อจำกัดหายไป ให้ลบเส้นทางนี้ออกจาก `TOO_STRICT_PATHS`
+                if TOO_STRICT.contains(&(*ty, *path_name)) {
+                    // ผ่านแล้วแปลว่าข้อจำกัดหายไป ให้ลบแถวนี้ออกจาก `TOO_STRICT`
                     if !is_escape(&got) {
-                        failures.push(format!("KL-008 no longer applies: {name}: {got:?}"));
+                        failures.push(format!("no longer too strict: {name}: {got:?}"));
                     }
                 } else if !got.is_empty() {
                     failures.push(format!("rejected safe twin: {name}: {got:?}"));
@@ -267,9 +267,19 @@ type N struct {
     h B
 }
 
+type K struct {
+    kids []K
+    m str
+}
+
+func adopt(a []K, inout b []K) []K {
+    b[0].kids = a
+    return b
+}
 func fail(s str) Result[i64, str] { return Err(s) }
 func wrap(b []str) Result[[]str, i64] { return Ok(b) }
 func same(p *mut str) *mut str { return p }
+func put(inout b []str, s str) { b[0] = s }
 func store(inout h B, s str) { h.b[0] = s }
 func store_deep(inout n N, s str) { n.h.b[0] = s }
 func store_vec(inout h V, s str) { h.v.push(s) }
@@ -325,6 +335,9 @@ fn unusual_exits_follow_the_same_rule() {
         "store_vec(inout v, s)",
         "c = grow(move c, s)",
         // นิพจน์ที่ส่งค่าเดิมต่อ
+        "ov = unsafe {\n t := s\n t\n }",
+        "ov = unsafe {\n t := s\n t[1:]\n }",
+        "o[0] = unsafe {\n var t []str = arena_alloc(1)\n t[0] = s\n t[0]\n }",
         "ov = unsafe { s }",
         "ov = dbg(s)",
         "ov = s[0:1]",
@@ -395,6 +408,8 @@ fn results_point_only_into_arguments_that_share_a_type() {
         ("[]str", "words", "B", true),
         ("[]u8", "bytes", "[]u8", true),
         ("*mut u8", "&bytes[0]", "str", true),
+        // ยังไม่มีข้อความใดถูกเก็บลงไป จึงไม่มีอะไรหลุด
+        ("[]str", "empty", "str", false),
         ("[]u8", "bytes", "str", false),
         ("[]u8", "bytes", "B", false),
         ("str", "s", "[]u8", false),
@@ -403,13 +418,130 @@ fn results_point_only_into_arguments_that_share_a_type() {
     ] {
         for exit in ["return make(ARG)", "v := make(ARG)\n return v"] {
             let src = format!(
-                "package main\ntype B struct {{\n    b []str\n}}\nfunc make(v {arg_ty}) {ret_ty} {{ return make(v) }}\nfunc f() {ret_ty} {{\n    @arena(1024) {{\n        s := arena_str(\"in\")\n        var words []str = arena_alloc(1)\n        var bytes []u8 = arena_alloc(1)\n        var nums []i64 = arena_alloc(1)\n        {}\n    }}\n}}\nfunc main() i32 {{ return 0 }}\n",
+                "package main\ntype B struct {{\n    b []str\n}}\nfunc make(v {arg_ty}) {ret_ty} {{ return make(v) }}\nfunc f() {ret_ty} {{\n    @arena(1024) {{\n        s := arena_str(\"in\")\n        var empty []str = arena_alloc(1)\n        var words []str = arena_alloc(1)\n        words[0] = s\n        var bytes []u8 = arena_alloc(1)\n        var nums []i64 = arena_alloc(1)\n        {}\n    }}\n}}\nfunc main() i32 {{ return 0 }}\n",
                 exit.replace("ARG", arg)
             );
             let got = codes(&src);
             if escapes != is_escape(&got) || !escapes && !got.is_empty() {
                 failures.push(format!("{arg_ty} -> {ret_ty} ({exit}): {got:?}"));
             }
+        }
+    }
+    assert_none(&failures);
+}
+
+/// ที่เก็บชั้นในคืนของชั้นนอกออกไปได้ แต่ถ้ามีของชั้นในปนอยู่แม้ชิ้นเดียวต้องปฏิเสธ
+#[test]
+fn reading_inner_storage_follows_what_was_stored() {
+    let mut failures = Vec::new();
+    for body in [
+        "var t []str = arena_alloc(2)\n t[0] = \"lit\"\n t[1] = s\n ov = t[0]",
+        "var t []str = arena_alloc(1)\n var u = t\n u[0] = s\n ov = t[0]",
+        "var t []str = arena_alloc(1)\n u := t[0:1]\n u[0] = s\n ov = t[0]",
+        "var t []str = arena_alloc(1)\n p := &t[0]\n unsafe { *p = s }\n ov = t[0]",
+        "var t []str = arena_alloc(1)\n p := &t\n unsafe { (*p)[0] = s }\n ov = t[0]",
+        "var t [][]str = arena_alloc(1)\n var u []str = arena_alloc(1)\n t[0] = u\n u[0] = s\n ov = t[0][0]",
+        "var t [][]str = arena_alloc(1)\n var u []str = arena_alloc(1)\n t[0] = u\n t[0][0] = s\n ov = u[0]",
+        "var t []S = arena_alloc(1)\n t[0].m = s\n ov = t[0].m",
+        "var t = B { b: arena_alloc(1) }\n t.b[0] = s\n ov = t.b[0]",
+        "var t = B { b: arena_alloc(1) }\n store(inout t, s)\n ov = t.b[0]",
+        "var t []str = arena_alloc(1)\n put(inout t, s)\n ov = t[0]",
+        "var t []str = arena_alloc(1)\n var u = t\n put(inout t, s)\n ov = u[0]",
+        "var t []str = arena_alloc(1)\n put(inout t[0:1], s)\n ov = t[0]",
+        "var t [][]str = arena_alloc(1)\n t[0] = arena_alloc(1)\n put(inout t[0], s)\n ov = t[0][0]",
+        "var u []str = arena_alloc(1)\n var t = B { b: u }\n store(inout t, s)\n ov = u[0]",
+        "var t Vec[str] = collections.vec_new(1)\n t.push(s)\n match t.get(0) {\n Ok(q) { ov = q }\n Err(e) { }\n }",
+        "var t Map[str, str] = collections.map_new(1)\n t.insert(\"k\", s)\n match t.get(\"k\") {\n Ok(q) { ov = q }\n Err(e) { }\n }",
+        "var t []str = arena_alloc(1)\n for var k i64 = 0; k < 2; k = k + 1 {\n ov = t[0]\n t[0] = s\n }",
+        "var t []str = arena_alloc(1)\n if s.len > 1 { t[0] = s }\n ov = t[0]",
+    ] {
+        for (value, escapes) in [("arena_str(\"in\")", true), ("\"lit\"", false)] {
+            let got = codes(&SPECIAL.replace("%BODY", body).replace("%X", value));
+            if escapes != is_escape(&got) || !escapes && !got.is_empty() {
+                failures.push(format!("s := {value}: {body}: {got:?}"));
+            }
+        }
+    }
+    assert_none(&failures);
+    // ชนิดที่ซ้อนตัวเอง: `a` ไปอยู่ลึกลงอีกชั้นหลังการเรียก (คู่ปลอดภัยยังถูกปฏิเสธเกินจริง `KL-008`)
+    let nested = "var a []K = arena_alloc(1)\n var t []K = arena_alloc(1)\n a[0].m = s\n t[0].m = \"lit\"\n u := adopt(a, inout t)\n ov = u[0].kids[0].m";
+    let got = codes(
+        &SPECIAL
+            .replace("%BODY", nested)
+            .replace("%X", "arena_str(\"in\")"),
+    );
+    assert!(is_escape(&got), "{got:?}");
+}
+
+/// กรณีที่ข้อมูลอายุมาจากที่อื่นนอกจากตัวแปร: ค่าท้ายบล็อก, pointer จาก C และค่าที่ฟังก์ชันห่อไว้
+#[test]
+fn values_without_a_named_owner_are_still_tracked() {
+    let program = |body: &str| {
+        format!(
+            r#"package main
+use std/collections
+
+type K struct {{
+    kids []K
+}}
+
+extern "C" {{
+    func foreign() *mut str
+}}
+
+func pack(b []str) Vec[[]str] {{
+    var v Vec[[]str] = collections.vec_new(1)
+    v.push(b)
+    return v
+}}
+func adopt(a []K, inout b []K) []K {{
+    b[0].kids = a
+    return b
+}}
+func make(x []u8) str {{ return "fixed" }}
+func label(b []str, x []u8) {{ b[0] = make(x) }}
+
+func main() i32 {{
+    @arena(4096) {{
+        var o []str = arena_alloc(1)
+        var ks []K = arena_alloc(1)
+        var ov str = "outer"
+        @arena(1024, zero_on_free) {{
+            s := arena_str("in")
+            {body}
+        }}
+    }}
+    return 0
+}}
+"#
+        )
+    };
+    assert_eq!(codes(&program("_ = s.len")), Vec::<&str>::new());
+    let mut failures = Vec::new();
+    for (body, code) in [
+        // ตัวแปรในบล็อกตายก่อน pointer ที่คืนออกมา (`BUG-031`)
+        ("p := unsafe {\n var t i64 = 1\n &t\n }\n _ = p", "E0209"),
+        (
+            "var p *mut i64 = unsafe {\n var t i64 = 1\n &t\n }\n _ = p",
+            "E0209",
+        ),
+        ("u := unsafe {\n t := s\n t\n }\n _ = dbg(u)", "E0221"),
+        (
+            "p := unsafe { foreign() }\n unsafe { *p = s }\n ov = unsafe { *p }",
+            "E0209",
+        ),
+        (
+            "var b []str = arena_alloc(1)\n r := pack(b)\n match r.get(0) {\n Ok(q) { o = q }\n Err(e) { }\n }",
+            "E0209",
+        ),
+        (
+            "var a []K = arena_alloc(1)\n var t []K = arena_alloc(1)\n u := adopt(a, inout t)\n ks = u[0].kids",
+            "E0209",
+        ),
+    ] {
+        let got = codes(&program(body));
+        if got.is_empty() || got.iter().any(|c| *c != code) {
+            failures.push(format!("expected {code}: {body}: {got:?}"));
         }
     }
     assert_none(&failures);

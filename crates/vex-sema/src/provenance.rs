@@ -19,7 +19,7 @@ pub(crate) type Reach = usize;
 /// ไม่ได้ชี้หน่วยความจำใด
 pub(crate) const REACH_NONE: Reach = usize::MAX;
 
-/// รากของค่าที่ตามไม่ได้ เช่น ชื่อที่ประกาศในบล็อกย่อยที่จบไปแล้ว ถือว่าอยู่ตลอดโปรแกรม (`P1`)
+/// รากของค่าที่ตามไม่ได้: เขียนลงไปถือว่าอยู่ตลอดโปรแกรม ส่วนการพาออกไปถือว่าหลุดเสมอ (`P1`)
 pub(crate) const UNKNOWN: &str = "memory of unknown origin";
 
 /// รากของ `os.args()` ซึ่งเป็นอาร์เรย์ชุดเดียวตลอดโปรแกรม
@@ -44,7 +44,7 @@ pub(crate) struct Source {
     /// ค่านี้ชี้หน่วยความจำที่เก็บค่าซึ่งมีอายุได้ เช่น `[]str` แต่ไม่ใช่ `str`
     memory: bool,
     /// อายุของหน่วยความจำนั้น; สิ่งที่อ่านออกมาอยู่นานอย่างน้อยเท่ากัน
-    reach: Reach,
+    pub(crate) reach: Reach,
     /// ชนิดของค่า ใช้แยกฟิลด์ของ struct ออกจาก struct ที่ห่อค่านี้อยู่ (`None` = ไม่รู้)
     ty: Option<Type>,
 }
@@ -91,14 +91,20 @@ impl Sources {
 
     /// `x[i]`, `*x` เมื่อ `x` มีชนิด `from` และผลมีชนิด `to`
     pub(crate) fn element(self, from: Option<&Type>, to: Option<&Type>) -> Self {
-        self.map(|mut s| {
+        let read = |mut s: Source| {
             if s.skip > 0 {
                 s.skip -= 1;
-                return s;
+                return Some(s);
             }
-            s.vague |= from.is_none() || s.ty.as_ref() != from;
-            s.push(Step::Elem, to)
-        })
+            let known = !s.vague && from.is_some() && s.ty.as_ref() == from;
+            // ทุกอย่างที่เก็บลงการจองของฟังก์ชันนี้มีรายการของตัวเองที่ `skip` ลึกกว่าอยู่แล้ว
+            if known && s.is_allocation() {
+                return None;
+            }
+            s.vague |= !known;
+            Some(s.push(Step::Elem, to))
+        };
+        Self(self.0.into_iter().filter_map(read).collect())
     }
 
     /// `x.name` เมื่อ `x` มีชนิด `from` และผลมีชนิด `to`
@@ -145,14 +151,25 @@ impl Sources {
     }
 
     /// ค่าที่ฟังก์ชันอาจคืนเมื่อรับค่านี้ไป; `plain` คือรู้ว่ามีหน่วยความจำชั้นเดียว
-    pub(crate) fn returned(self, plain: bool) -> Self {
+    /// `fits` บอกว่าปลายทางรับการจองชนิดนั้นได้หรือไม่ และ `exact` บอกว่าชนิดนั้นอยู่ได้ชั้นเดียวในปลายทาง
+    pub(crate) fn returned(
+        self,
+        plain: bool,
+        fits: impl Fn(&Type) -> bool,
+        exact: impl Fn(&Type) -> bool,
+    ) -> Self {
         let mut out = Self::default();
         for s in self.0 {
+            let allocation = s.ty.as_ref().filter(|_| s.is_allocation() && !s.vague);
+            if allocation.is_some_and(|t| !fits(t)) {
+                continue;
+            }
+            let keep_type = plain || allocation.is_some_and(&exact);
             // สิ่งที่อยู่ลึกกว่าอาจถูกหยิบขึ้นมาที่ชั้นใดก็ได้
             for skip in 0..=s.skip {
                 let mut found = s.clone();
                 found.skip = skip;
-                if !plain {
+                if !keep_type {
                     found.vague = true;
                     found.ty = None;
                 }
@@ -185,6 +202,13 @@ impl Sources {
         )
     }
 
+    /// สิ่งที่หมดอายุก่อน `target` จึงเก็บไว้ที่นั่นไม่ได้
+    pub(crate) fn escaping(&self, target: Reach) -> impl Iterator<Item = &Source> {
+        self.0
+            .iter()
+            .filter(move |s| s.reach > target || s.root == UNKNOWN)
+    }
+
     /// อายุที่ยืนที่สุดในบรรดาหน่วยความจำเหล่านี้
     pub(crate) fn reach(&self) -> Option<Reach> {
         self.0.iter().map(|s| s.reach).min()
@@ -205,6 +229,11 @@ impl Sources {
 }
 
 impl Source {
+    /// การจองของฟังก์ชันนี้เอง จึงรู้ทุกอย่างที่ถูกเก็บลงไป
+    fn is_allocation(&self) -> bool {
+        self.root.starts_with('#')
+    }
+
     fn push(mut self, step: Step, ty: Option<&Type>) -> Self {
         self.ty = ty.cloned();
         if self.path.len() < MAX_STEPS {
