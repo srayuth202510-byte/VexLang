@@ -3,6 +3,7 @@
 //!
 //! ยึด ABI ของ runtime ภาษา Zig (`rt/vexrt.zig`, `D-039`) ตรงกับ `vex-backend-cranelift`
 
+use crate::dwarf::{DwarfEmitter, attach_dbg_to_range};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use vex_backend_cranelift::proven_bounds_checks;
@@ -170,11 +171,26 @@ enum SlotAlloca {
     Raw { ptr: String },
 }
 
-/// แปลง `IrModule<Verified>` ทั้งโมดูลเป็นข้อความ LLVM IR
-pub(crate) fn emit_module_ir(ir: &IrModule<Verified>) -> Result<String, Box<Diagnostic>> {
+/// แปลง `IrModule<Verified>` ทั้งโมดูลเป็นข้อความ LLVM IR พร้อมตัวเลือก DWARF และ target triple
+pub(crate) fn emit_module_ir_with_options(
+    ir: &IrModule<Verified>,
+    debug_info: bool,
+    target_triple: Option<&str>,
+) -> Result<String, Box<Diagnostic>> {
     let main_fn = find_main_func(ir)?;
     let main_id = main_fn.id;
     let main_ret = main_fn.ret;
+    let main_file = main_fn.span.file.clone();
+    let main_line = main_fn.span.line;
+
+    let dwarf = if debug_info {
+        Some(DwarfEmitter::new(
+            &ir.span().file,
+            ir.profile() == BuildProfile::Release,
+        ))
+    } else {
+        None
+    };
 
     let mut emitter = ModuleEmitter {
         ir,
@@ -183,6 +199,7 @@ pub(crate) fn emit_module_ir(ir: &IrModule<Verified>) -> Result<String, Box<Diag
         string_syms: Vec::with_capacity(ir.strings().len()),
         overflow_decls: BTreeSet::new(),
         funcs_ir: String::new(),
+        dwarf,
     };
 
     for s in ir.strings() {
@@ -214,7 +231,11 @@ pub(crate) fn emit_module_ir(ir: &IrModule<Verified>) -> Result<String, Box<Diag
         fn_emit.emit_function()?;
     }
 
-    let entry_ir = emit_entry_wrapper(ir, main_id, main_ret)?;
+    let entry_dbg = emitter
+        .dwarf
+        .as_mut()
+        .map(|d| d.entry_wrapper_dbg(&main_file, main_line, ir));
+    let entry_ir = emit_entry_wrapper(ir, main_id, main_ret, entry_dbg)?;
 
     let mut out = String::new();
     let _ = writeln!(out, "; ModuleID = '{}'", ir.package().replace('\'', "_"));
@@ -223,6 +244,9 @@ pub(crate) fn emit_module_ir(ir: &IrModule<Verified>) -> Result<String, Box<Diag
         "source_filename = \"{}\"",
         ir.package().replace('"', "_")
     );
+    if let Some(triple) = target_triple {
+        let _ = writeln!(out, "target triple = \"{triple}\"");
+    }
     let _ = writeln!(out);
 
     out.push_str(&emitter.rodata_defs);
@@ -231,13 +255,17 @@ pub(crate) fn emit_module_ir(ir: &IrModule<Verified>) -> Result<String, Box<Diag
     }
 
     emit_runtime_decls(&mut out);
-    emit_intrinsic_decls(&mut out, &emitter.overflow_decls);
+    emit_intrinsic_decls(&mut out, &emitter.overflow_decls, debug_info);
     emit_extern_decls(&mut out, ir.externs())?;
 
     out.push('\n');
     out.push_str(&emitter.funcs_ir);
     out.push_str(&entry_ir);
     out.push_str("\nattributes #0 = { cold noreturn }\n");
+    if let Some(dwarf) = emitter.dwarf {
+        out.push('\n');
+        out.push_str(&dwarf.finish());
+    }
 
     Ok(out)
 }
@@ -301,7 +329,11 @@ declare void @__vex_map_free(ptr)\n\n",
 }
 
 /// ประกาศ LLVM intrinsics ที่ใช้งานจริง
-fn emit_intrinsic_decls(out: &mut String, overflow_decls: &BTreeSet<(&'static str, &'static str)>) {
+fn emit_intrinsic_decls(
+    out: &mut String,
+    overflow_decls: &BTreeSet<(&'static str, &'static str)>,
+    debug_info: bool,
+) {
     out.push_str(
         "declare void @llvm.memcpy.p0.p0.i64(ptr writeonly, ptr readonly, i64, i1 immarg)\n\
 declare void @llvm.trap()\n\
@@ -314,6 +346,9 @@ declare i32 @llvm.fptoui.sat.i32.f64(double)\n\
 declare i64 @llvm.fptoui.sat.i64.f32(float)\n\
 declare i64 @llvm.fptoui.sat.i64.f64(double)\n",
     );
+    if debug_info {
+        out.push_str("declare void @llvm.dbg.declare(metadata, metadata, metadata)\n");
+    }
     for &(op, ty) in overflow_decls {
         let _ = writeln!(
             out,
@@ -378,10 +413,15 @@ fn emit_entry_wrapper(
     ir: &IrModule<Verified>,
     main_id: FuncId,
     main_ret: IrType,
+    dbg: Option<(u32, u32)>,
 ) -> Result<String, Box<Diagnostic>> {
     let mut out = String::new();
-    let _ = writeln!(out, "define dso_local i32 @__vex_entry() {{");
+    let sp_attr = dbg
+        .map(|(sp, _)| format!(" !dbg !{sp}"))
+        .unwrap_or_default();
+    let _ = writeln!(out, "define dso_local i32 @__vex_entry(){sp_attr} {{");
     let _ = writeln!(out, "entry:");
+    let body_start = out.len();
     match main_ret {
         IrType::I32 => {
             let _ = writeln!(out, "  %code = call i32 @__vex_fn_{}()", main_id.0);
@@ -430,6 +470,9 @@ fn emit_entry_wrapper(
             ));
         }
     }
+    if let Some((_, loc_id)) = dbg {
+        attach_dbg_to_range(&mut out, body_start, loc_id);
+    }
     let _ = writeln!(out, "}}");
     Ok(out)
 }
@@ -442,6 +485,7 @@ struct ModuleEmitter<'a> {
     string_syms: Vec<(String, u64)>,
     overflow_decls: BTreeSet<(&'static str, &'static str)>,
     funcs_ir: String,
+    dwarf: Option<DwarfEmitter>,
 }
 
 impl ModuleEmitter<'_> {
@@ -459,6 +503,16 @@ impl ModuleEmitter<'_> {
         );
         self.rodata_cache.insert(bytes.to_vec(), sym.clone());
         sym
+    }
+}
+
+/// ดึง `Span` จาก `IrTerminator` สำหรับ DWARF line location
+const fn terminator_span(term: &IrTerminator) -> &Span {
+    match term {
+        IrTerminator::Br { span, .. }
+        | IrTerminator::CondBr { span, .. }
+        | IrTerminator::Ret { span, .. }
+        | IrTerminator::Panic { span, .. } => span,
     }
 }
 
@@ -926,6 +980,24 @@ impl FnEmitter<'_, '_> {
             }
         }
 
+        let ir = self.mod_emit.ir;
+        let dbg_fn = self
+            .mod_emit
+            .dwarf
+            .as_mut()
+            .map(|d| d.begin_function(self.func, ir));
+        let fn_loc = dbg_fn.and_then(|(sp_id, _)| {
+            self.mod_emit.dwarf.as_mut().map(|d| {
+                d.location_id(
+                    sp_id,
+                    &self.func.span.file,
+                    self.func.span.line,
+                    &self.func.span,
+                )
+            })
+        });
+        let mut dbg_vars: Vec<u32> = Vec::new();
+
         // จอง alloca ของทุก local slot ไว้ใน entry_allocas เสมอ (เพื่อให้ mem2reg/SROA ทำงานเต็มที่)
         for slot in &self.func.slots {
             let (sz, al) = slot.ty.size_and_align_with(
@@ -954,6 +1026,42 @@ impl FnEmitter<'_, '_> {
                     ptr: self.alloc_raw(sz, al),
                 }
             };
+            if let Some((sp_id, _)) = dbg_fn
+                && !slot.name.is_empty()
+                && !slot.name.starts_with('$')
+                && let Some(dwarf) = self.mod_emit.dwarf.as_mut()
+                && let Some(ty_id) = dwarf.type_id(slot.ty, ir)
+            {
+                let var_id = dwarf.local_var_id(
+                    sp_id,
+                    &slot.name,
+                    &slot.span,
+                    &self.func.span.file,
+                    self.func.span.line,
+                    ty_id,
+                );
+                let loc_id =
+                    dwarf.location_id(sp_id, &self.func.span.file, self.func.span.line, &slot.span);
+                dbg_vars.push(var_id);
+                match &alloc {
+                    SlotAlloca::Scalar { ptr, .. } | SlotAlloca::Raw { ptr } => {
+                        let _ = writeln!(
+                            self.entry_allocas,
+                            "  call void @llvm.dbg.declare(metadata ptr {ptr}, metadata !{var_id}, metadata !DIExpression()), !dbg !{loc_id}"
+                        );
+                    }
+                    SlotAlloca::Pair { p_ptr, l_ptr } => {
+                        let _ = writeln!(
+                            self.entry_allocas,
+                            "  call void @llvm.dbg.declare(metadata ptr {p_ptr}, metadata !{var_id}, metadata !DIExpression(DW_OP_LLVM_fragment, 0, 64)), !dbg !{loc_id}"
+                        );
+                        let _ = writeln!(
+                            self.entry_allocas,
+                            "  call void @llvm.dbg.declare(metadata ptr {l_ptr}, metadata !{var_id}, metadata !DIExpression(DW_OP_LLVM_fragment, 64, 64)), !dbg !{loc_id}"
+                        );
+                    }
+                }
+            }
             self.slots.insert(slot.id, alloc);
         }
 
@@ -966,33 +1074,71 @@ impl FnEmitter<'_, '_> {
                     break;
                 }
                 self.in_bounds = proven.contains(&(blk.id, inst_idx));
+                let inst_loc = dbg_fn.and_then(|(sp_id, _)| {
+                    self.mod_emit.dwarf.as_mut().map(|d| {
+                        d.location_id(sp_id, &self.func.span.file, self.func.span.line, &inst.span)
+                    })
+                });
+                let start = self.body.len();
                 self.lower_inst(inst)?;
+                if let Some(loc_id) = inst_loc {
+                    attach_dbg_to_range(&mut self.body, start, loc_id);
+                }
             }
             if !self.block_terminated {
                 if let Some(term) = &blk.terminator {
+                    let term_loc = dbg_fn.and_then(|(sp_id, _)| {
+                        self.mod_emit.dwarf.as_mut().map(|d| {
+                            d.location_id(
+                                sp_id,
+                                &self.func.span.file,
+                                self.func.span.line,
+                                terminator_span(term),
+                            )
+                        })
+                    });
+                    let start = self.body.len();
                     self.lower_terminator(term)?;
+                    if let Some(loc_id) = term_loc {
+                        attach_dbg_to_range(&mut self.body, start, loc_id);
+                    }
                 } else {
-                    let _ = writeln!(self.body, "  unreachable");
+                    if let Some(loc_id) = fn_loc {
+                        let _ = writeln!(self.body, "  unreachable, !dbg !{loc_id}");
+                    } else {
+                        let _ = writeln!(self.body, "  unreachable");
+                    }
                     self.block_terminated = true;
                 }
             }
         }
 
+        let dbg_attr = dbg_fn
+            .map(|(sp_id, _)| format!(" !dbg !{sp_id}"))
+            .unwrap_or_default();
         let _ = writeln!(
             self.mod_emit.funcs_ir,
-            "define internal {ret_ty} @__vex_fn_{}({}) {{",
+            "define internal {ret_ty} @__vex_fn_{}({}){dbg_attr} {{",
             self.func.id.0,
             params_sig.join(", ")
         );
         let _ = writeln!(self.mod_emit.funcs_ir, "entry_allocas:");
         self.mod_emit.funcs_ir.push_str(&self.entry_allocas);
+        let entry_term_dbg = fn_loc
+            .map(|loc_id| format!(", !dbg !{loc_id}"))
+            .unwrap_or_default();
         if self.func.blocks.iter().any(|b| b.id == BlockId(0)) {
-            let _ = writeln!(self.mod_emit.funcs_ir, "  br label %bb0");
+            let _ = writeln!(self.mod_emit.funcs_ir, "  br label %bb0{entry_term_dbg}");
         } else {
-            let _ = writeln!(self.mod_emit.funcs_ir, "  unreachable");
+            let _ = writeln!(self.mod_emit.funcs_ir, "  unreachable{entry_term_dbg}");
         }
         self.mod_emit.funcs_ir.push_str(&self.body);
         let _ = writeln!(self.mod_emit.funcs_ir, "}}\n");
+        if let Some((_, retained_id)) = dbg_fn
+            && let Some(dwarf) = self.mod_emit.dwarf.as_mut()
+        {
+            dwarf.finish_function(retained_id, &dbg_vars);
+        }
         Ok(())
     }
 

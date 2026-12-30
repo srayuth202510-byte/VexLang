@@ -1,4 +1,4 @@
-.PHONY: help setup-zig toolchain-check toolchain-self-test fmt fmt-check lint check test audit audit-self-test vac-check vex-vac-check bench-compile scripts-self-test install-hooks verify
+.PHONY: help setup-zig toolchain-check toolchain-self-test fmt fmt-check lint check test audit audit-self-test vac-check vex-vac-check bench-compile bench-runtime scripts-self-test install-hooks verify
 
 VAC_CHECK ?= /home/akhlys/เอกสาร/TesWayAiHa/target/debug/vac-check
 VAC_BASE ?= HEAD~1
@@ -17,6 +17,7 @@ help:
 	@echo "  make vac-check       Run Testimony vac-check --lang rust (VAC_BASE=HEAD~1)"
 	@echo "  make vex-vac-check   Check readiness for vac-check --lang vex"
 	@echo "  make bench-compile   Measure vex check throughput (LOC/sec)"
+	@echo "  make bench-runtime   Measure dev vs release LLVM vs C -O3 runtime"
 	@echo "  make install-hooks   Configure git core.hooksPath=.githooks"
 
 setup-zig:
@@ -56,6 +57,7 @@ vac-check:
 scripts-self-test:
 	bash scripts/vac-check-vex.sh --self-test
 	bash scripts/bench-compile.sh --self-test
+	bash scripts/bench-runtime.sh --self-test
 	bash scripts/ci-vac-check.sh --self-test
 	bash scripts/setup-zig.sh --self-test
 
@@ -66,6 +68,10 @@ vex-vac-check:
 bench-compile:
 	cargo build --locked --release -p vex-cli
 	bash scripts/bench-compile.sh
+
+bench-runtime:
+	cargo build --locked --release -p vex-cli
+	bash scripts/bench-runtime.sh
 
 install-hooks:
 	git config core.hooksPath .githooks

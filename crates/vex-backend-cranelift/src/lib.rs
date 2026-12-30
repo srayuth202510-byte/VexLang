@@ -118,6 +118,12 @@ pub fn build_executable(
     object::build_executable(ir, output_path, lang)
 }
 
+/// เวอร์ชัน Zig ที่ตรึงไว้สำหรับคอมไพล์ runtime ภาษา Zig (`D-039`, ตรงกับ `build.rs`)
+pub const RUNTIME_ZIG_VERSION: &str = "0.17.1";
+
+/// ซอร์สโค้ดต้นฉบับของ runtime ภาษา Zig (`rt/vexrt.zig`, `D-039`) สำหรับ cross-compile ด้วย Zig
+pub const RUNTIME_ZIG_SOURCE: &str = include_str!("../rt/vexrt.zig");
+
 /// คืนไบต์ของ static library `libvexrt.a` ภาษา Zig (`D-039`) เพื่อให้ backend อื่นใช้ runtime เดียวกัน
 #[must_use]
 pub fn runtime_static_lib() -> &'static [u8] {
@@ -378,5 +384,16 @@ func main() i32 {
         let trace = trace_opt.unwrap();
         assert_eq!(trace.events.len(), TRACE_RING_CAPACITY);
         assert!(trace.dropped > 0);
+    }
+
+    #[test]
+    fn runtime_zig_version_matches_build_rs() {
+        let build_rs = include_str!("../build.rs");
+        let expected = format!("const ZIG_VERSION: &str = \"{RUNTIME_ZIG_VERSION}\";");
+        assert!(
+            build_rs.contains(&expected),
+            "RUNTIME_ZIG_VERSION ({RUNTIME_ZIG_VERSION}) does not match build.rs"
+        );
+        assert!(!RUNTIME_ZIG_SOURCE.is_empty());
     }
 }

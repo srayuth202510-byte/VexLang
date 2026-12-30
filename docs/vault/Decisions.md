@@ -1,4 +1,4 @@
-# VexLang — Architecture Decisions (`D-001`–`D-026`)
+# VexLang — Architecture Decisions (`D-001`–`D-040`)
 
 > ห้ามรื้อการตัดสินใจที่บันทึกไว้แล้ว หากเห็นว่าควรเปลี่ยน ให้เสนอเป็น decision ใหม่ต่อท้ายรายการ
 
@@ -341,3 +341,14 @@
 - **ข้อยกเว้นของ `D-014`:** อนุมัติ `build.rs` เฉพาะ `crates/vex-backend-cranelift/build.rs`
 - **ทางที่ไม่เลือก:** Rust `no_std` (ไลบรารีต้นแบบราว 5 MB); Rust แบบมี `std` (โปรแกรมที่สร้างใหญ่ราว 1.9 MB); C ชุดเดียว (ไม่มีการตรวจขอบเขต)
 - **ผลเสียที่ยอมรับ:** ผู้คอมไพล์ `vex` ต้องมี Zig (แตกแล้วราว 400 MB); vac-check ไม่ตรวจการลดความเข้มงวดในโค้ด Zig จึงต้องพึ่งเทสต์เทียบ; การเพิ่มหรือแก้ `build.rs` ทำให้ vac-check เป็น `NEEDS_HUMAN`; `vex build` ยังต้องมี `cc` เพื่อลิงก์
+
+## D-040 — LLVM Release Backend (Textual IR + `clang`, Full DWARF, Cross-Compilation via Zig)
+- **สถานะ:** Accepted (Phase 4)
+- **ตัดสินใจ:**
+  1. **Textual LLVM IR + `clang` แทน `inkwell`/`llvm-sys`:** `crates/vex-backend-llvm` สร้างข้อความ LLVM IR แบบ opaque pointers (`ptr`, รองรับ LLVM 15–23) แล้วคอมไพล์ด้วย `clang -O3` (dev: `-O0`) และลิงก์กับ `libvexrt.a` ชุดเดียวกับ Cranelift (`D-039`); คง `#![forbid(unsafe_code)]`, 0 external Rust crates และไม่มี `build.rs` เพิ่ม (`D-012`, `D-014`)
+  2. **DWARF เต็มรูปแบบ (`vex build --release --debug`):** ออก metadata `!DICompileUnit`, `!DISubprogram`, `!DILocation`, `!DILocalVariable` และ `!DICompositeType` (`vex_str`/`vex_slice`/struct/Result/enum) พร้อม `call void @llvm.dbg.declare(...)` เพื่อให้ใช้งานได้ทั้งบน LLVM 18 (CI Ubuntu 24.04) และ LLVM 23; แนบ `!dbg` ให้ `@__vex_entry()` ด้วยเพื่อไม่ให้ LLVM ลบ debug unit เมื่อ inline `main`
+  3. **Cross-Compilation (`vex build --release --target <triple>`):** รองรับ 6 target 64-bit ตรงกับ `crates/vex-backend-cranelift/build.rs` (`x86_64`/`aarch64` × `linux-gnu`/`linux-musl`/`apple-darwin`); คอมไพล์ `.ll` ด้วย `clang --target=<llvm_triple> -fPIC -c`, คอมไพล์ `rt/vexrt.zig` (ดึงจาก `RUNTIME_ZIG_SOURCE` ของ `vex-backend-cranelift` โดยไม่คัดลอกซ้ำ) ด้วย Zig เวอร์ชันที่ตรึงไว้ (`RUNTIME_ZIG_VERSION = "0.17.1"`) และลิงก์ด้วย `zig cc -target <zig_target>` โดยเก็บ cache ถาวรไว้ที่ `$XDG_CACHE_HOME/vexlang/zig-cross-cache` (หรือ `~/.cache/vexlang/zig-cross-cache`)
+  4. **Fail-Closed CLI (`P1`):** `--debug` ใช้ได้เฉพาะกับ `vex build`; `--target` ใช้ได้เฉพาะกับ `vex build --release` และตรวจรายชื่อ target ทันที (`E0001`); ไม่พบ `clang`/Zig หรือเวอร์ชัน Zig ไม่ตรงคืน `E0402`
+  5. **Baseline Runtime Benchmark:** เพิ่ม `scripts/bench-runtime.sh` (มี `--self-test` ตาม `P5`, ตรวจ checksum ทุก workload) และบันทึกผลจริงเทียบ Cranelift dev vs LLVM `-O3` vs `clang -O3` ใน [phase4.md](../benchmarks/phase4.md)
+- **ทางที่ไม่เลือก:** ใช้ `inkwell`/`llvm-sys` (ผูกเวอร์ชัน LLVM เฉพาะเครื่องและเพิ่ม `unsafe` + dependency หนัก); ใช้ `zig cc -x ir` (Zig cc ไม่รองรับ `-x ir`)
+- **ผลเสียที่ยอมรับ:** ต้องมี `clang` ในเครื่องสำหรับ `--release` และต้องมี Zig `0.17.1` สำหรับ `--target` (cross-compile รอบแรกสร้าง sysroot cache); บน CI Linux ตรวจ cross-build `aarch64-linux-musl` จาก header ELF64 ได้ แต่ยังไม่ได้รันไบนารี AArch64 จริง (ใช้ `x86_64-linux-musl` รันจริงแทน)

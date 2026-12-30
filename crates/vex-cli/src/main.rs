@@ -15,7 +15,10 @@ use std::time::Instant;
 use vex_backend_cranelift::{
     ExecutionTrace, build_executable, run_jit_test_fn_with_trace, run_jit_with_args,
 };
-use vex_backend_llvm::build_executable as build_executable_llvm;
+use vex_backend_llvm::{
+    LlvmBuildOptions, build_executable_with_options as build_executable_llvm_with_options,
+    parse_target, supported_targets_list,
+};
 use vex_diag::{
     Diagnostic, DiagnosticsReport, Lang, Severity, escape_json_str, explain_code,
     known_guide_topics, lookup_guide_topic, render_guide_index_json, render_guide_index_text,
@@ -82,6 +85,8 @@ struct CliArgs {
     output: Option<String>,
     filter: Option<String>,
     release: bool,
+    debug_info: bool,
+    target: Option<String>,
     locked: bool,
     check_only: bool,
     write: bool,
@@ -119,7 +124,9 @@ fn usage_text() -> &'static str {
        --check              Check formatting without writing files (`vex fmt`)\n\
        -w, --write          Write formatted files in place (`vex fmt`)\n\
        --unsafe             Focus on unsafe/extern/zero_on_free entries (`vex inspect`)\n\
-       --release            Enable release rules (forbids `dbg(...)`)\n\
+       --release            Build optimized binary via LLVM backend (forbids `dbg(...)`)\n\
+       --debug              Emit full DWARF debug info with `vex build --release`\n\
+       --target <triple>    Cross-compile target triple for `vex build --release`\n\
        --locked             Require `vex.lock` to exist and match exactly (E0241)\n\
        --trace              Record IR-level function/branch ring buffer (256 events, no secrets)\n\
        --trace-arena        Emit @arena metadata JSON lines to stderr (never logs payloads)\n\
@@ -158,6 +165,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             output: None,
             filter: None,
             release: false,
+            debug_info: false,
+            target: None,
             locked: false,
             check_only: false,
             write: false,
@@ -175,6 +184,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
     let mut output: Option<String> = None;
     let mut filter: Option<String> = None;
     let mut release = false;
+    let mut debug_info = false;
+    let mut target: Option<String> = None;
     let mut locked = false;
     let mut check_only = false;
     let mut write = false;
@@ -197,6 +208,39 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             "-h" | "--help" => show_help = true,
             "-V" | "--version" => show_version = true,
             "--release" => release = true,
+            "--debug" => debug_info = true,
+            "--target" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err(cli_err(
+                        "E0001",
+                        "invalid_cli_argument",
+                        format!("missing target triple after `{arg}`"),
+                        format!("ไม่ได้ระบุ target triple หลัง `{arg}`"),
+                    ));
+                };
+                if val.is_empty() {
+                    return Err(cli_err(
+                        "E0001",
+                        "invalid_cli_argument",
+                        "target triple cannot be empty",
+                        "target triple ต้องไม่ว่าง",
+                    ));
+                }
+                target = Some(val.clone());
+            }
+            other if other.starts_with("--target=") => {
+                let val = &other["--target=".len()..];
+                if val.is_empty() {
+                    return Err(cli_err(
+                        "E0001",
+                        "invalid_cli_argument",
+                        "target triple cannot be empty",
+                        "target triple ต้องไม่ว่าง",
+                    ));
+                }
+                target = Some(val.to_string());
+            }
             "--locked" => locked = true,
             "--check" => check_only = true,
             "-w" | "--write" => write = true,
@@ -333,6 +377,45 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
         ));
     }
 
+    if debug_info && resolved != Command::Build {
+        return Err(cli_err(
+            "E0001",
+            "invalid_cli_argument",
+            "`--debug` is only supported with `vex build`",
+            "`--debug` ใช้ได้เฉพาะกับคำสั่ง `vex build` เท่านั้น",
+        ));
+    }
+
+    if let Some(ref spec) = target {
+        if resolved != Command::Build {
+            return Err(cli_err(
+                "E0001",
+                "invalid_cli_argument",
+                "`--target` is only supported with `vex build --release`",
+                "`--target` ใช้ได้เฉพาะกับคำสั่ง `vex build --release` เท่านั้น",
+            ));
+        }
+        if !release {
+            return Err(cli_err(
+                "E0001",
+                "invalid_cli_argument",
+                "`--target` requires `--release` to use the LLVM cross-compilation backend",
+                "`--target` ต้องใช้ร่วมกับ `--release` เพื่อเลือก LLVM cross-compilation backend",
+            ));
+        }
+        if let Err(msg) = parse_target(spec) {
+            return Err(cli_err(
+                "E0001",
+                "invalid_cli_argument",
+                msg,
+                format!(
+                    "ไม่รองรับ target `{spec}` (target ที่รองรับ: {})",
+                    supported_targets_list()
+                ),
+            ));
+        }
+    }
+
     Ok(CliArgs {
         command: resolved,
         inputs,
@@ -340,6 +423,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
         output,
         filter,
         release,
+        debug_info,
+        target,
         locked,
         check_only,
         write,
@@ -618,7 +703,35 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                 .as_deref()
                 .map_or_else(|| default_output_path(path), PathBuf::from);
             let build_res = if parsed.release {
-                build_executable_llvm(&ir, &out_path, parsed.lang)
+                let parsed_target = match parsed.target.as_deref() {
+                    Some(spec) => match parse_target(spec) {
+                        Ok(t) => Some(t),
+                        Err(msg) => {
+                            let diag = *cli_err(
+                                "E0001",
+                                "invalid_cli_argument",
+                                msg,
+                                format!(
+                                    "ไม่รองรับ target `{spec}` (target ที่รองรับ: {})",
+                                    supported_targets_list()
+                                ),
+                            );
+                            let to_stdout = parsed.format == OutputFormat::Json;
+                            return (
+                                EXIT_USAGE,
+                                render_diagnostics(vec![diag], parsed.format, parsed.lang),
+                                to_stdout,
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                let opts = LlvmBuildOptions {
+                    lang: parsed.lang,
+                    debug_info: parsed.debug_info,
+                    target: parsed_target,
+                };
+                build_executable_llvm_with_options(&ir, &out_path, &opts)
             } else {
                 build_executable(&ir, &out_path, parsed.lang)
             };

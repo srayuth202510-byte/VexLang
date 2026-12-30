@@ -26,10 +26,10 @@
 - **ข้อจำกัด:** การประกาศ `var` นอกฟังก์ชันถูกปฏิเสธแบบ fail-closed ด้วย `E0151` ส่งผลให้ไม่มีเส้นทาง region escape ผ่าน global variable
 - **แผนแก้ไข:** หาก Phase 3 ต้องการค่าคงที่ระดับโมดูล ให้เสนอ `const` แบบ compile-time ก่อน (หลีกเลี่ยง mutable global state)
 
-## KL-004 — `--release` ปิด Overflow Check แต่ยังคง Slice Bounds Check (`E0910`)
-- **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-backend-cranelift/src/lower.rs](../../crates/vex-backend-cranelift/src/lower.rs)
-- **ข้อจำกัด:** ใน Phase 2 `--release` ปิด checked integer overflow (ใช้ wrapping) แต่ยังคงตรวจ slice bounds check (`E0910`) เสมอเพื่อความปลอดภัยทางหน่วยความจำ (fail-safe)
-- **แผนแก้ไข:** Phase 4 (`vex-backend-llvm`) จะใช้การพิสูจน์ช่วงดัชนีเพื่อตัด bounds check ที่พิสูจน์ได้ว่าปลอดภัยโดยไม่ลดความปลอดภัย
+## KL-004 — `--release` ปิด Overflow Check และตัดเฉพาะ Bounds Check ที่พิสูจน์แล้ว (`E0910`)
+- **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-backend-cranelift/src/bounds.rs](../../crates/vex-backend-cranelift/src/bounds.rs), [crates/vex-backend-llvm/src/lower.rs](../../crates/vex-backend-llvm/src/lower.rs)
+- **ข้อจำกัด:** ใน `--release` คอมไพเลอร์ปิด checked integer overflow (ใช้ wrapping) และตัด slice bounds check เฉพาะจุดที่ `bounds::proven_checks` พิสูจน์ได้ว่าปลอดภัย (ใช้ร่วมกันทั้ง Cranelift และ LLVM); ดัชนีที่ยังพิสูจน์ไม่ได้ยังคงตรวจ `E0910` เสมอเพื่อความปลอดภัยทางหน่วยความจำ (fail-safe)
+- **แผนแก้ไข:** ขยายการพิสูจน์ช่วงดัชนีให้ครอบคลุมกรณีที่ซับซ้อนขึ้นหากพบคอขวดจริงใน benchmark โดยไม่ลดความปลอดภัย
 
 ## KL-005 — Explicit Pointer Cast Syntax (`*mut T → *const T`)
 - **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-sema/src/types.rs](../../crates/vex-sema/src/types.rs)
