@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use vex_ir::{
-    BlockId, CmpOp, IrBlock, IrFunction, IrInstKind, IrTerminator, IrType, SlotId, ValueId,
+    BinOpKind, BlockId, CmpOp, IrBlock, IrFunction, IrInstKind, IrTerminator, IrType, SlotId,
+    ValueId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -15,27 +16,55 @@ enum Key {
     Value(ValueId),
 }
 
-/// สิ่งที่รู้แน่ ณ จุดหนึ่งของโปรแกรม; ตัวหลังของคู่คือ slice หรือ `str`
+/// สิ่งที่รู้แน่ ณ จุดหนึ่งของโปรแกรม; ตัวหลังของคู่ใน `below`/`is_len`/`plus_one` คือ slice หรือ `str`
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Facts {
     /// จำนวนน้อยกว่าความยาว
     below: BTreeSet<(Key, Key)>,
     /// จำนวนเท่ากับความยาว
     is_len: BTreeSet<(Key, Key)>,
+    /// จำนวนน้อยกว่าหรือเท่ากับความยาว (`x <= slice.len`)
+    le_len: BTreeSet<(Key, Key)>,
+    /// `slice.len == n +% 1` (ยังไม่รู้ว่า `n + 1` ไม่ล้น จนกว่า `min_len[slice] >= 1`)
+    plus_one: BTreeSet<(Key, Key)>,
+    /// `a < b` (unsigned `usize`)
+    lt: BTreeSet<(Key, Key)>,
+    /// `a <= b` (unsigned `usize`)
+    le: BTreeSet<(Key, Key)>,
+    /// `x < u64::MAX` จึงบวก 1 แล้วไม่ล้น
+    not_max: BTreeSet<Key>,
     /// ความยาวอย่างน้อยเท่านี้
     min_len: BTreeMap<Key, u64>,
+    /// ค่า `usize` อย่างน้อยเท่านี้ (เก็บเฉพาะค่า >= 1)
+    min_val: BTreeMap<Key, u64>,
+    /// ค่า `usize` น้อยกว่าขอบบนนี้อย่างเคร่งครัด (`x < bound`)
+    upper: BTreeMap<Key, u64>,
 }
 
 impl Facts {
     fn retain(&mut self, keep: impl Fn(Key) -> bool) {
         self.below.retain(|(a, b)| keep(*a) && keep(*b));
         self.is_len.retain(|(a, b)| keep(*a) && keep(*b));
+        self.le_len.retain(|(a, b)| keep(*a) && keep(*b));
+        self.plus_one.retain(|(a, b)| keep(*a) && keep(*b));
+        self.lt.retain(|(a, b)| keep(*a) && keep(*b));
+        self.le.retain(|(a, b)| keep(*a) && keep(*b));
+        self.not_max.retain(|k| keep(*k));
         self.min_len.retain(|k, _| keep(*k));
+        self.min_val.retain(|k, _| keep(*k));
+        self.upper.retain(|k, _| keep(*k));
     }
 
     /// `to` มีค่าเท่ากับ `from` แล้ว
     fn copy(&mut self, from: Key, to: Key) {
-        for pairs in [&mut self.below, &mut self.is_len] {
+        for pairs in [
+            &mut self.below,
+            &mut self.is_len,
+            &mut self.le_len,
+            &mut self.plus_one,
+            &mut self.lt,
+            &mut self.le,
+        ] {
             let copied: Vec<(Key, Key)> = pairs
                 .iter()
                 .filter(|(a, b)| *a == from || *b == from)
@@ -43,23 +72,188 @@ impl Facts {
                 .collect();
             pairs.extend(copied);
         }
+        if self.not_max.contains(&from) {
+            self.not_max.insert(to);
+        }
         if let Some(&min) = self.min_len.get(&from) {
             self.min_len.insert(to, min);
         }
+        if let Some(&min) = self.min_val.get(&from) {
+            self.min_val.insert(to, min);
+        }
+        if let Some(&up) = self.upper.get(&from) {
+            self.upper.insert(to, up);
+        }
     }
 
-    fn at_least(&mut self, slice: Key, len: u64) {
+    fn at_least_len(&mut self, slice: Key, len: u64) {
+        if len == 0 {
+            return;
+        }
         let min = self.min_len.entry(slice).or_default();
         *min = len.max(*min);
+        if *min >= 1 {
+            let ready: Vec<Key> = self
+                .plus_one
+                .iter()
+                .filter(|(_, s)| *s == slice)
+                .map(|&(n, _)| n)
+                .collect();
+            for n in ready {
+                self.below.insert((n, slice));
+                if self.not_max.insert(n) {
+                    self.propagate_not_max(n);
+                }
+            }
+        }
+    }
+
+    fn propagate_not_max(&mut self, val: Key) {
+        let ready: Vec<Key> = self
+            .plus_one
+            .iter()
+            .filter(|(n, _)| *n == val)
+            .map(|&(_, s)| s)
+            .collect();
+        for s in ready {
+            self.below.insert((val, s));
+            let min = self.min_len.entry(s).or_default();
+            *min = (*min).max(1);
+        }
+    }
+
+    fn mark_not_max(&mut self, val: Key) {
+        if self.not_max.insert(val) {
+            self.propagate_not_max(val);
+        }
+    }
+
+    fn add_plus_one(&mut self, n: Key, slice: Key) {
+        self.plus_one.insert((n, slice));
+        if self.min_len.get(&slice).is_some_and(|&m| m >= 1) || self.is_not_max(n) {
+            self.below.insert((n, slice));
+            let min = self.min_len.entry(slice).or_default();
+            *min = (*min).max(1);
+            self.mark_not_max(n);
+        }
+    }
+
+    fn at_least_val(&mut self, val: Key, bound: u64) {
+        if bound == 0 {
+            return;
+        }
+        let min = self.min_val.entry(val).or_default();
+        *min = bound.max(*min);
+        // ถ้าเป็นความยาวของ slice ให้ดัน `min_len` เพื่อปลด `plus_one` ด้วย
+        let slices: Vec<Key> = self
+            .is_len
+            .iter()
+            .filter(|(n, _)| *n == val)
+            .map(|&(_, s)| s)
+            .collect();
+        for s in slices {
+            self.at_least_len(s, bound);
+        }
+    }
+
+    fn below_const(&mut self, val: Key, bound: u64) {
+        self.mark_not_max(val);
+        let entry = self.upper.entry(val).or_insert(bound);
+        *entry = bound.min(*entry);
+    }
+
+    fn is_not_max(&self, val: Key) -> bool {
+        self.not_max.contains(&val) || self.upper.contains_key(&val)
+    }
+
+    fn is_nonzero(&self, val: Key) -> bool {
+        self.min_val.get(&val).is_some_and(|&m| m >= 1)
+    }
+
+    fn is_le(&self, a: Key, b: Key) -> bool {
+        a == b || self.le.contains(&(a, b)) || self.lt.contains(&(a, b))
+    }
+
+    fn slices_with_len(&self, len: Key) -> Vec<Key> {
+        self.is_len
+            .iter()
+            .filter(|(n, _)| *n == len)
+            .map(|&(_, s)| s)
+            .collect()
+    }
+
+    /// slice ที่ `x <= b` โดยที่ `b` เป็นหรือ `<=` ความยาวของ slice
+    fn slices_bounded_by(&self, x: Key) -> Vec<Key> {
+        let mut out: Vec<Key> = self
+            .is_len
+            .iter()
+            .chain(self.le_len.iter())
+            .filter(|(len, _)| self.is_le(x, *len))
+            .map(|&(_, s)| s)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn is_below_slice(&self, x: Key, slice: Key) -> bool {
+        if self.below.contains(&(x, slice)) {
+            return true;
+        }
+        if let Some(&up) = self.upper.get(&x)
+            && self.min_len.get(&slice).is_some_and(|&len| up <= len)
+        {
+            return true;
+        }
+        if self
+            .below
+            .iter()
+            .any(|&(y, s)| s == slice && self.is_le(x, y))
+        {
+            return true;
+        }
+        if self.min_len.get(&slice).is_some_and(|&len| len >= 1)
+            && self
+                .plus_one
+                .iter()
+                .any(|&(n, s)| s == slice && self.is_le(x, n))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn mark_below(&mut self, small: Key, slice: Key) {
+        self.below.insert((small, slice));
+        self.le_len.insert((small, slice));
+        self.mark_not_max(small);
+        self.at_least_len(slice, 1);
     }
 
     /// เก็บเฉพาะสิ่งที่จริงทั้งสองทาง
     fn meet(&mut self, other: &Self) {
         self.below.retain(|pair| other.below.contains(pair));
         self.is_len.retain(|pair| other.is_len.contains(pair));
+        self.le_len.retain(|pair| other.le_len.contains(pair));
+        self.plus_one.retain(|pair| other.plus_one.contains(pair));
+        self.lt.retain(|pair| other.lt.contains(pair));
+        self.le.retain(|pair| other.le.contains(pair));
+        self.not_max.retain(|k| other.not_max.contains(k));
         self.min_len.retain(|key, min| {
             other.min_len.get(key).is_some_and(|other| {
                 *min = (*min).min(*other);
+                true
+            })
+        });
+        self.min_val.retain(|key, min| {
+            other.min_val.get(key).is_some_and(|other| {
+                *min = (*min).min(*other);
+                true
+            })
+        });
+        self.upper.retain(|key, up| {
+            other.upper.get(key).is_some_and(|other| {
+                *up = (*up).max(*other);
                 true
             })
         });
@@ -86,6 +280,9 @@ pub(crate) fn proven_checks(
         slots,
         consts,
         holds: BTreeMap::new(),
+        val_plus_one: BTreeMap::new(),
+        val_diff: BTreeMap::new(),
+        val_shrunk_diff: BTreeMap::new(),
         facts: Facts::default(),
         proven: Vec::new(),
     };
@@ -130,6 +327,12 @@ struct Walk<'a> {
     consts: BTreeMap<ValueId, u64>,
     /// ตัวแปรที่ยังเก็บค่านี้อยู่
     holds: BTreeMap<ValueId, SlotId>,
+    /// ค่า `x +% 1` ภายใน block ปัจจุบัน
+    val_plus_one: BTreeMap<ValueId, Key>,
+    /// ค่า `hi - lo` ภายใน block ปัจจุบันเมื่อรู้ว่า `lo < hi`
+    val_diff: BTreeMap<ValueId, (Key, Key)>,
+    /// ค่า `(hi - lo) / k` (`k >= 2`) หรือ `(hi - lo) >> k` (`1 <= k < 64`) เมื่อรู้ว่า `lo < hi`
+    val_shrunk_diff: BTreeMap<ValueId, (Key, Key)>,
     facts: Facts,
     proven: Vec<usize>,
 }
@@ -141,12 +344,27 @@ impl Walk<'_> {
             .map_or(Key::Value(val), |slot| Key::Slot(*slot))
     }
 
+    fn seed_const(&mut self, key: Key, bits: u64) {
+        if bits >= 1 {
+            self.facts.at_least_val(key, bits);
+        }
+        if bits < u64::MAX {
+            self.facts.below_const(key, bits + 1);
+        }
+    }
+
     fn block(&mut self, block: &IrBlock, facts: Facts) {
         self.holds.clear();
+        self.val_plus_one.clear();
+        self.val_diff.clear();
+        self.val_shrunk_diff.clear();
         self.proven.clear();
         self.facts = facts;
         for (at, inst) in block.insts.iter().enumerate() {
             match (&inst.kind, inst.result) {
+                (IrInstKind::ConstInt { ty, bits }, Some(val)) if *ty == IrType::Usize => {
+                    self.seed_const(Key::Value(val), *bits);
+                }
                 (IrInstKind::Load { ptr, .. }, Some(val)) => {
                     if let Some(slot) = self.slots.get(ptr) {
                         self.holds.insert(val, *slot);
@@ -157,17 +375,297 @@ impl Walk<'_> {
                         self.store(*slot, *val);
                     }
                 }
+                (
+                    IrInstKind::Select {
+                        ty,
+                        then_val,
+                        else_val,
+                        ..
+                    },
+                    Some(val),
+                ) if *ty == IrType::Usize => {
+                    let (t, e, res) = (self.key(*then_val), self.key(*else_val), Key::Value(val));
+                    let le_slices: Vec<Key> = self
+                        .facts
+                        .le_len
+                        .iter()
+                        .filter(|(k, s)| *k == t && self.facts.le_len.contains(&(e, *s)))
+                        .map(|&(_, s)| s)
+                        .collect();
+                    for s in le_slices {
+                        self.facts.le_len.insert((res, s));
+                    }
+                    let below_slices: Vec<Key> = self
+                        .facts
+                        .below
+                        .iter()
+                        .filter(|(k, s)| *k == t && self.facts.below.contains(&(e, *s)))
+                        .map(|&(_, s)| s)
+                        .collect();
+                    for s in below_slices {
+                        self.facts.mark_below(res, s);
+                    }
+                    if self.facts.is_not_max(t) && self.facts.is_not_max(e) {
+                        self.facts.mark_not_max(res);
+                    }
+                }
+                (IrInstKind::Cast { from, to, .. }, Some(val)) if *to == IrType::Usize => {
+                    let bound = match from {
+                        IrType::Bool => Some(2),
+                        IrType::U8 => Some(256),
+                        IrType::U16 => Some(65_536),
+                        IrType::U32 => Some(1u64 << 32),
+                        _ => None,
+                    };
+                    if let Some(bound) = bound {
+                        self.facts.below_const(Key::Value(val), bound);
+                    }
+                }
+                (
+                    IrInstKind::BinOp {
+                        op: BinOpKind::BitAnd,
+                        ty,
+                        lhs,
+                        rhs,
+                        ..
+                    },
+                    Some(val),
+                ) if *ty == IrType::Usize => {
+                    let mask = self.consts.get(lhs).or_else(|| self.consts.get(rhs));
+                    if let Some(&m) = mask
+                        && m < u64::MAX
+                    {
+                        self.facts.below_const(Key::Value(val), m + 1);
+                    }
+                }
+                (
+                    IrInstKind::BinOp {
+                        op: BinOpKind::Rem,
+                        ty,
+                        rhs,
+                        ..
+                    },
+                    Some(val),
+                ) if *ty == IrType::Usize => {
+                    let res = Key::Value(val);
+                    if let Some(&k) = self.consts.get(rhs)
+                        && k > 0
+                    {
+                        self.facts.below_const(res, k);
+                    }
+                    let rhs_key = self.key(*rhs);
+                    for slice in self.facts.slices_with_len(rhs_key) {
+                        self.facts.mark_below(res, slice);
+                    }
+                }
+                (
+                    IrInstKind::BinOp {
+                        op: BinOpKind::Div,
+                        ty,
+                        lhs,
+                        rhs,
+                        ..
+                    },
+                    Some(val),
+                ) if *ty == IrType::Usize => {
+                    let x = self.key(*lhs);
+                    let res = Key::Value(val);
+                    self.propagate_shrunk(x, res);
+                    if let Some(&k) = self.consts.get(rhs)
+                        && k >= 2
+                    {
+                        if let Some(&pair) = self.val_diff.get(lhs) {
+                            self.val_shrunk_diff.insert(val, pair);
+                        }
+                        self.propagate_strictly_shrunk(x, res);
+                    }
+                }
+                (
+                    IrInstKind::BinOp {
+                        op: BinOpKind::Shr,
+                        ty,
+                        lhs,
+                        rhs,
+                        ..
+                    },
+                    Some(val),
+                ) if *ty == IrType::Usize => {
+                    let x = self.key(*lhs);
+                    let res = Key::Value(val);
+                    self.propagate_shrunk(x, res);
+                    if let Some(&k) = self.consts.get(rhs)
+                        && (1..64).contains(&k)
+                    {
+                        if let Some(&pair) = self.val_diff.get(lhs) {
+                            self.val_shrunk_diff.insert(val, pair);
+                        }
+                        self.propagate_strictly_shrunk(x, res);
+                    }
+                }
+                (
+                    IrInstKind::BinOp {
+                        op: BinOpKind::Add,
+                        ty,
+                        lhs,
+                        rhs,
+                        ..
+                    },
+                    Some(val),
+                ) if *ty == IrType::Usize => {
+                    let res = Key::Value(val);
+                    let base = if self.consts.get(rhs) == Some(&1) {
+                        Some(self.key(*lhs))
+                    } else if self.consts.get(lhs) == Some(&1) {
+                        Some(self.key(*rhs))
+                    } else {
+                        None
+                    };
+                    if let Some(x) = base {
+                        self.val_plus_one.insert(val, x);
+                        if self.facts.is_not_max(x) {
+                            let min = self
+                                .facts
+                                .min_val
+                                .get(&x)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_add(1);
+                            self.facts.at_least_val(res, min);
+                            self.facts.lt.insert((x, res));
+                            self.facts.le.insert((x, res));
+                            let lower: Vec<Key> = self
+                                .facts
+                                .le
+                                .iter()
+                                .filter(|(_, b)| *b == x)
+                                .map(|&(a, _)| a)
+                                .chain(
+                                    self.facts
+                                        .lt
+                                        .iter()
+                                        .filter(|(_, b)| *b == x)
+                                        .map(|&(a, _)| a),
+                                )
+                                .collect();
+                            for c in lower {
+                                self.facts.le.insert((c, res));
+                            }
+                        }
+                    } else {
+                        // `lo + (hi - lo) / k` (`k >= 2`, `lo < hi`) => `lo <= mid < hi` ไม่ล้น
+                        let mid = self
+                            .val_shrunk_diff
+                            .get(rhs)
+                            .filter(|(lo, _)| *lo == self.key(*lhs))
+                            .or_else(|| {
+                                self.val_shrunk_diff
+                                    .get(lhs)
+                                    .filter(|(lo, _)| *lo == self.key(*rhs))
+                            })
+                            .copied();
+                        if let Some((lo, hi)) = mid {
+                            self.facts.lt.insert((res, hi));
+                            self.facts.le.insert((res, hi));
+                            self.facts.le.insert((lo, res));
+                            self.facts.mark_not_max(res);
+                            let below_slices: Vec<Key> = self
+                                .facts
+                                .below
+                                .iter()
+                                .filter(|(k, _)| *k == hi)
+                                .map(|&(_, s)| s)
+                                .collect();
+                            for s in below_slices {
+                                self.facts.mark_below(res, s);
+                            }
+                            for s in self.facts.slices_bounded_by(hi) {
+                                self.facts.mark_below(res, s);
+                            }
+                        }
+                    }
+                }
+                (
+                    IrInstKind::BinOp {
+                        op: BinOpKind::Sub,
+                        ty,
+                        lhs,
+                        rhs,
+                        ..
+                    },
+                    Some(val),
+                ) if *ty == IrType::Usize => {
+                    let x = self.key(*lhs);
+                    let res = Key::Value(val);
+                    if self.consts.get(rhs) == Some(&1) {
+                        if self.facts.is_nonzero(x) {
+                            self.facts.mark_not_max(res);
+                            self.facts.lt.insert((res, x));
+                            self.facts.le.insert((res, x));
+                            let below_slices: Vec<Key> = self
+                                .facts
+                                .below
+                                .iter()
+                                .filter(|(k, _)| *k == x)
+                                .map(|&(_, s)| s)
+                                .collect();
+                            for s in below_slices {
+                                self.facts.mark_below(res, s);
+                            }
+                            for s in self.facts.slices_bounded_by(x) {
+                                self.facts.mark_below(res, s);
+                            }
+                        }
+                        for s in self.facts.slices_with_len(x) {
+                            if self.facts.min_len.get(&s).is_some_and(|&m| m >= 1) {
+                                self.facts.mark_below(res, s);
+                            }
+                        }
+                    } else {
+                        let y = self.key(*rhs);
+                        if self.facts.lt.contains(&(y, x)) {
+                            self.val_diff.insert(val, (y, x));
+                            self.facts.at_least_val(res, 1);
+                        }
+                        if self.facts.is_le(y, x) {
+                            self.facts.le.insert((res, x));
+                            let below_slices: Vec<Key> = self
+                                .facts
+                                .below
+                                .iter()
+                                .filter(|(k, _)| *k == x)
+                                .map(|&(_, s)| s)
+                                .collect();
+                            for s in below_slices {
+                                self.facts.mark_below(res, s);
+                            }
+                            if self.facts.is_nonzero(y) {
+                                for s in self.facts.slices_bounded_by(x) {
+                                    self.facts.mark_below(res, s);
+                                }
+                            }
+                        }
+                    }
+                }
                 (IrInstKind::SliceLen { val } | IrInstKind::StrLen { val }, Some(len)) => {
                     let slice = self.key(*val);
-                    self.facts.is_len.insert((Key::Value(len), slice));
+                    let len_key = Key::Value(len);
+                    self.facts.is_len.insert((len_key, slice));
+                    self.facts.le_len.insert((len_key, slice));
+                    if let Some(&min) = self.facts.min_len.get(&slice) {
+                        self.facts.at_least_val(len_key, min);
+                    }
                 }
                 (IrInstKind::ArenaAlloc { len, .. }, Some(val)) => {
                     let slice = Key::Value(val);
                     match self.consts.get(len) {
-                        Some(&len) => self.facts.at_least(slice, len),
+                        Some(&len) => self.facts.at_least_len(slice, len),
                         None => {
-                            let len = self.key(*len);
-                            self.facts.is_len.insert((len, slice));
+                            let len_key = self.key(*len);
+                            self.facts.is_len.insert((len_key, slice));
+                            self.facts.le_len.insert((len_key, slice));
+                            if let Some(&n) = self.val_plus_one.get(len) {
+                                self.facts.add_plus_one(n, slice);
+                            }
                         }
                     }
                 }
@@ -186,6 +684,38 @@ impl Walk<'_> {
         }
     }
 
+    /// `res <= x` เช่น `x / rhs` หรือ `x >> rhs`
+    fn propagate_shrunk(&mut self, x: Key, res: Key) {
+        self.facts.le.insert((res, x));
+        if self.facts.is_not_max(x) {
+            self.facts.mark_not_max(res);
+        }
+        if let Some(&u) = self.facts.upper.get(&x) {
+            self.facts.below_const(res, u);
+        }
+        let below_slices: Vec<Key> = self
+            .facts
+            .below
+            .iter()
+            .filter(|(k, _)| *k == x)
+            .map(|&(_, s)| s)
+            .collect();
+        for s in below_slices {
+            self.facts.mark_below(res, s);
+        }
+    }
+
+    /// `res < x` เมื่อ `x > 0` และหารด้วยค่าคงที่ `>= 2` หรือ shift ขวา `1..64`
+    fn propagate_strictly_shrunk(&mut self, x: Key, res: Key) {
+        if self.facts.is_nonzero(x) {
+            self.facts.lt.insert((res, x));
+            self.facts.mark_not_max(res);
+            for s in self.facts.slices_bounded_by(x) {
+                self.facts.mark_below(res, s);
+            }
+        }
+    }
+
     fn store(&mut self, slot: SlotId, val: ValueId) {
         let (from, to) = (self.key(val), Key::Slot(slot));
         if from == to {
@@ -193,7 +723,15 @@ impl Walk<'_> {
         }
         self.facts.retain(|key| key != to);
         self.holds.retain(|_, held| *held != slot);
+        self.val_plus_one.retain(|_, base| *base != to);
+        self.val_diff.retain(|_, (lo, hi)| *lo != to && *hi != to);
+        self.val_shrunk_diff
+            .retain(|_, (lo, hi)| *lo != to && *hi != to);
         self.facts.copy(from, to);
+        if matches!(from, Key::Slot(_)) {
+            self.facts.le.insert((from, to));
+            self.facts.le.insert((to, from));
+        }
         self.holds.entry(val).or_insert(slot);
     }
 
@@ -206,11 +744,13 @@ impl Walk<'_> {
                 .min_len
                 .get(&slice)
                 .is_some_and(|len| index < *len);
-            self.facts.at_least(slice, index.saturating_add(1));
+            self.facts.at_least_len(slice, index.saturating_add(1));
             return known;
         }
         let index = self.key(index);
-        !self.facts.below.insert((index, slice))
+        let known = self.facts.is_below_slice(index, slice);
+        self.facts.mark_below(index, slice);
+        known
     }
 
     /// สิ่งที่รู้เมื่อออกไปแต่ละทาง; ค่าที่ไม่ได้อยู่ในตัวแปรไม่ข้าม block
@@ -229,31 +769,165 @@ impl Walk<'_> {
             }) => {
                 let mut then_facts = self.facts.clone();
                 let mut else_facts = self.facts.clone();
+                let mut take_then = true;
+                let mut take_else = true;
                 let cmp = block.insts.iter().find(|inst| inst.result == Some(*cond));
                 if let Some(IrInstKind::Cmp { op, ty, lhs, rhs }) = cmp.map(|inst| &inst.kind)
                     && *ty == IrType::Usize
                 {
-                    let (lhs, rhs) = (self.key(*lhs), self.key(*rhs));
-                    let (facts, small, len) = match op {
-                        CmpOp::Lt => (&mut then_facts, lhs, rhs),
-                        CmpOp::Ge => (&mut else_facts, lhs, rhs),
-                        CmpOp::Gt => (&mut then_facts, rhs, lhs),
-                        CmpOp::Le => (&mut else_facts, rhs, lhs),
-                        CmpOp::Eq | CmpOp::Ne => {
-                            return vec![
-                                (*then_bb, leave(then_facts)),
-                                (*else_bb, leave(else_facts)),
-                            ];
-                        }
-                    };
-                    let slices = facts.is_len.iter().filter(|(n, _)| *n == len);
-                    let below: Vec<_> = slices.map(|(_, slice)| (small, *slice)).collect();
-                    facts.below.extend(below);
+                    let lc = self.consts.get(lhs).copied();
+                    let rc = self.consts.get(rhs).copied();
+                    if let (Some(l), Some(r)) = (lc, rc) {
+                        let res = match op {
+                            CmpOp::Eq => l == r,
+                            CmpOp::Ne => l != r,
+                            CmpOp::Lt => l < r,
+                            CmpOp::Le => l <= r,
+                            CmpOp::Gt => l > r,
+                            CmpOp::Ge => l >= r,
+                        };
+                        take_then = res;
+                        take_else = !res;
+                    } else if (matches!(op, CmpOp::Lt) && rc == Some(0))
+                        || (matches!(op, CmpOp::Gt) && lc == Some(0))
+                    {
+                        take_then = false;
+                    } else if (matches!(op, CmpOp::Le) && lc == Some(0))
+                        || (matches!(op, CmpOp::Ge) && rc == Some(0))
+                    {
+                        take_else = false;
+                    }
+
+                    let (lk, rk) = (self.key(*lhs), self.key(*rhs));
+                    if take_then {
+                        apply_cmp(&mut then_facts, *op, lk, lc, rk, rc);
+                    }
+                    if take_else {
+                        let inv = match op {
+                            CmpOp::Eq => CmpOp::Ne,
+                            CmpOp::Ne => CmpOp::Eq,
+                            CmpOp::Lt => CmpOp::Ge,
+                            CmpOp::Le => CmpOp::Gt,
+                            CmpOp::Gt => CmpOp::Le,
+                            CmpOp::Ge => CmpOp::Lt,
+                        };
+                        apply_cmp(&mut else_facts, inv, lk, lc, rk, rc);
+                    }
                 }
-                vec![(*then_bb, leave(then_facts)), (*else_bb, leave(else_facts))]
+                let mut out = Vec::with_capacity(2);
+                if take_then {
+                    out.push((*then_bb, leave(then_facts)));
+                }
+                if take_else {
+                    out.push((*else_bb, leave(else_facts)));
+                }
+                out
             }
             Some(IrTerminator::Ret { .. } | IrTerminator::Panic { .. }) | None => Vec::new(),
         }
+    }
+}
+
+fn apply_cmp(
+    facts: &mut Facts,
+    op: CmpOp,
+    lhs: Key,
+    lhs_const: Option<u64>,
+    rhs: Key,
+    rhs_const: Option<u64>,
+) {
+    match op {
+        CmpOp::Lt => apply_lt(facts, lhs, rhs, rhs_const),
+        CmpOp::Gt => apply_lt(facts, rhs, lhs, lhs_const),
+        CmpOp::Le => apply_le(facts, lhs, rhs, rhs_const),
+        CmpOp::Ge => apply_le(facts, rhs, lhs, lhs_const),
+        CmpOp::Eq => {
+            facts.le.insert((lhs, rhs));
+            facts.le.insert((rhs, lhs));
+            if let Some(c) = rhs_const {
+                if c >= 1 {
+                    facts.at_least_val(lhs, c);
+                }
+                if c < u64::MAX {
+                    facts.below_const(lhs, c + 1);
+                }
+            }
+            if let Some(c) = lhs_const {
+                if c >= 1 {
+                    facts.at_least_val(rhs, c);
+                }
+                if c < u64::MAX {
+                    facts.below_const(rhs, c + 1);
+                }
+            }
+        }
+        CmpOp::Ne => {
+            if rhs_const == Some(0) {
+                facts.at_least_val(lhs, 1);
+            }
+            if lhs_const == Some(0) {
+                facts.at_least_val(rhs, 1);
+            }
+        }
+    }
+}
+
+fn apply_lt(facts: &mut Facts, small: Key, big: Key, big_const: Option<u64>) {
+    facts.lt.insert((small, big));
+    facts.le.insert((small, big));
+    facts.mark_not_max(small);
+    let min = facts
+        .min_val
+        .get(&small)
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
+    facts.at_least_val(big, min);
+    if let Some(k) = big_const {
+        facts.below_const(small, k);
+    }
+    for slice in facts.slices_with_len(big) {
+        facts.mark_below(small, slice);
+    }
+    let below_slices: Vec<Key> = facts
+        .below
+        .iter()
+        .filter(|(k, _)| *k == big)
+        .map(|&(_, s)| s)
+        .collect();
+    for slice in below_slices {
+        facts.mark_below(small, slice);
+    }
+}
+
+fn apply_le(facts: &mut Facts, small: Key, big: Key, big_const: Option<u64>) {
+    facts.le.insert((small, big));
+    if let Some(k) = big_const
+        && k < u64::MAX
+    {
+        facts.below_const(small, k + 1);
+    }
+    if facts.is_not_max(big) {
+        facts.mark_not_max(small);
+    }
+    let below_slices: Vec<Key> = facts
+        .below
+        .iter()
+        .filter(|(k, _)| *k == big)
+        .map(|&(_, s)| s)
+        .collect();
+    for slice in below_slices {
+        facts.mark_below(small, slice);
+    }
+    let plus_one_slices: Vec<Key> = facts
+        .plus_one
+        .iter()
+        .filter(|(n, s)| *n == big && facts.min_len.get(s).is_some_and(|&m| m >= 1))
+        .map(|&(_, s)| s)
+        .collect();
+    for slice in plus_one_slices {
+        facts.mark_not_max(big);
+        facts.mark_below(small, slice);
     }
 }
 
@@ -274,7 +948,7 @@ mod tests {
         let ast = parse("t.vex", &tokenize("t.vex", &src).unwrap()).unwrap();
         let ir = lower(check_with_options(ast, CheckOptions::release()).unwrap()).unwrap();
         let func = ir.functions().iter().find(|f| f.name == "f").unwrap();
-        let proven = proven_checks(func, &crate::lower::register_slots(func));
+        let proven = proven_checks(func, &vex_ir::register_slots(func));
         let mut lines = Vec::new();
         for block in &func.blocks {
             for (at, inst) in block.insts.iter().enumerate() {
@@ -296,7 +970,7 @@ mod tests {
 
     #[test]
     fn drops_checks_that_already_passed() {
-        let cases: [(&str, &[u32]); 8] = [
+        let cases: [(&str, &[u32]); 17] = [
             ("var i usize = n\np[i] = 1\np[i] = 2", &[2]),
             ("p[3] = 1\np[2] = 1\np[4] = 1", &[1, 3]),
             ("for var i usize = 0; i < p.len; i += 1 {\np[i] = 1\n}", &[]),
@@ -314,6 +988,48 @@ mod tests {
                 "var a []i64 = p\na[n] = 1\nvar b []i64 = a\nj := n\nb[j] = 1",
                 &[2],
             ),
+            // u8 -> usize (< 256) เข้า slice ขนาด 256
+            (
+                "@arena(4KB) {\nvar last []i64 = arena_alloc(256)\nvar b u8 = u8(n)\nlast[usize(b)] = 1\n}",
+                &[],
+            ),
+            // bitwise mask และ modulo ด้วย len
+            (
+                "@arena(4KB) {\nvar last []i64 = arena_alloc(256)\nlast[n & 255] = 1\n}",
+                &[],
+            ),
+            ("if p.len > 0 {\np[n % p.len] = 1\n}", &[]),
+            // two-pointer (Trapping Rain Water)
+            (
+                "if p.len == 0 { return 0 }\nvar l usize = 0\nvar r usize = p.len - 1\nfor l < r {\n_ = p[l] + p[r]\nif l < 3 { l += 1 } else { r -= 1 }\n}",
+                &[],
+            ),
+            // Coin Change: arena_alloc(amount + 1) + dp[0] + dp[a - c]
+            (
+                "@arena(4KB) {\nvar dp []i64 = arena_alloc(n + 1)\ndp[0] = 0\nc := usize(q[0])\nfor var a usize = c; a <= n; a += 1 {\ndp[a] = dp[a - c] + 1\n}\n}",
+                &[3, 4],
+            ),
+            // Edit Distance: prev/cur swap และ j - 1; หลังจบ `j <= n` รู้ว่า `n < j` จึง `n < usize::MAX`
+            // ทำให้ `cur[0]` และทุกการเข้าถึงในลูปในไม่ต้องตรวจ เหลือเฉพาะ `prev[j]` รอบแรก
+            (
+                "@arena(4KB) {\nvar prev []i64 = arena_alloc(n + 1)\nvar cur []i64 = arena_alloc(n + 1)\nfor var j usize = 0; j <= n; j += 1 {\nprev[j] = i64(j)\n}\nfor var i usize = 1; i <= p.len; i += 1 {\ncur[0] = i64(i)\nfor var j usize = 1; j <= n; j += 1 {\ncur[j] = prev[j - 1] + prev[j] + cur[j - 1]\n}\ntmp := prev\nprev = cur\ncur = tmp\n}\n}",
+                &[5],
+            ),
+            // Counting Bits: `dp[i / 2]` ในลูป `1..=n`
+            (
+                "@arena(4KB) {\nvar dp []i64 = arena_alloc(n + 1)\ndp[0] = 0\nfor var i usize = 1; i <= n; i += 1 {\ndp[i] = dp[i / 2] + 1\n}\n}",
+                &[3],
+            ),
+            // Counting Bits แบบ shift: `dp[i >> 1]` ในลูป `1..=n`
+            (
+                "@arena(4KB) {\nvar dp []i64 = arena_alloc(n + 1)\ndp[0] = 0\nfor var i usize = 1; i <= n; i += 1 {\ndp[i] = dp[i >> 1] + 1\n}\n}",
+                &[3],
+            ),
+            // Binary Search: `mid = lo + (hi - lo) / 2` เมื่อ `lo < hi <= p.len`
+            (
+                "var lo usize = 0\nvar hi usize = p.len\nfor lo < hi {\nmid := lo + (hi - lo) / 2\nif p[mid] < 5 { lo = mid + 1 } else { hi = mid }\n}",
+                &[],
+            ),
         ];
         for (body, lines) in cases {
             assert_eq!(checked_lines(body), lines, "{body}");
@@ -322,7 +1038,7 @@ mod tests {
 
     #[test]
     fn keeps_checks_that_might_fail() {
-        let cases: [(&str, &[u32]); 11] = [
+        let cases: [(&str, &[u32]); 20] = [
             ("var i usize = n\np[i] = 1\ni += 1\np[i] = 1", &[2, 4]),
             ("var a []i64 = p\na[n] = 1\na = q\na[n] = 1", &[2, 4]),
             ("p[n] = 1\nq[n] = 1", &[1, 2]),
@@ -351,6 +1067,45 @@ mod tests {
             (
                 "var a []i64 = p\na[0] = 1\ntouch(inout a)\na[0] = 1",
                 &[2, 4],
+            ),
+            // ยังไม่รู้ว่า `n + 1` ไม่ล้นเพราะยังไม่เคยยืนยัน `dp.len >= 1`
+            (
+                "@arena(4KB) {\nvar dp []i64 = arena_alloc(n + 1)\ndp[n] = 1\n}",
+                &[3],
+            ),
+            // `b.len` อาจเป็น `usize::MAX` จึงพิสูจน์ `j <= b.len` ไม่ได้
+            (
+                "for var j usize = 1; j <= p.len; j += 1 {\n_ = p[j - 1]\n}",
+                &[2],
+            ),
+            // ไม่ได้ตรวจ `p.len > 0` ก่อน `r = p.len - 1`
+            ("var r usize = p.len - 1\n_ = p[r]", &[2]),
+            // `a` เริ่มที่ 0 จึง `a - c` อาจ wrap
+            (
+                "@arena(4KB) {\nvar dp []i64 = arena_alloc(n + 1)\ndp[0] = 0\nc := usize(q[0])\nfor var a usize = 0; a <= n; a += 1 {\ndp[a] = dp[a - c]\n}\n}",
+                &[3, 4, 6],
+            ),
+            // u8 มีค่าได้ถึง 255 จึงเกิน slice ขนาด 255
+            (
+                "@arena(4KB) {\nvar last []i64 = arena_alloc(255)\nvar b u8 = u8(n)\nlast[usize(b)] = 1\n}",
+                &[4],
+            ),
+            // `r -= 1` ภายใต้ `l <= r` อาจทำให้ `r == 0` ถูก wrap เป็น `usize::MAX`
+            (
+                "if p.len == 0 { return 0 }\nvar l usize = 0\nvar r usize = p.len - 1\nfor l <= r {\n_ = p[r]\nr -= 1\n}",
+                &[5],
+            ),
+            // ไม่รู้ช่วงของ `n` จึงตัด `p[n / 2]` ไม่ได้
+            ("_ = p[n / 2]", &[1]),
+            // `lo <= hi` อาจเท่ากับ `p.len` เมื่อ `lo == hi == p.len`
+            (
+                "var lo usize = 0\nvar hi usize = p.len\nfor lo <= hi {\nmid := lo + (hi - lo) / 2\n_ = p[mid]\n}",
+                &[5],
+            ),
+            // ไม่ได้หารด้วยค่าคงที่ `>= 2` จึง `lo + (hi - lo) == hi` อาจเท่ากับ `p.len`
+            (
+                "var lo usize = 0\nvar hi usize = p.len\nfor lo < hi {\nmid := lo + (hi - lo)\n_ = p[mid]\n}",
+                &[5],
             ),
         ];
         for (body, lines) in cases {

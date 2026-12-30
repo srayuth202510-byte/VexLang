@@ -118,6 +118,21 @@ pub fn build_executable(
     object::build_executable(ir, output_path, lang)
 }
 
+/// คืนไบต์ของ static library `libvexrt.a` ภาษา Zig (`D-039`) เพื่อให้ backend อื่นใช้ runtime เดียวกัน
+#[must_use]
+pub fn runtime_static_lib() -> &'static [u8] {
+    runtime::STATIC_LIB
+}
+
+/// คืนเซตของ `(BlockId, inst_idx)` ที่พิสูจน์แล้วว่าไม่ต้องตรวจ bounds check
+#[must_use]
+pub fn proven_bounds_checks(
+    func: &vex_ir::IrFunction,
+    addrs: &std::collections::BTreeMap<vex_ir::ValueId, vex_ir::SlotId>,
+) -> std::collections::BTreeSet<(vex_ir::BlockId, usize)> {
+    bounds::proven_checks(func, addrs)
+}
+
 /// คอมไพล์ `IrModule<Verified>` ตามโหมดที่ระบุโดยไม่รันโค้ด
 ///
 /// - `BackendMode::Object`: คืนไบต์ของไฟล์ `.o`

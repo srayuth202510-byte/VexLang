@@ -439,10 +439,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "vex-backend-llvm"
+version = "0.1.0"
+dependencies = [
+ "vex-backend-cranelift",
+ "vex-diag",
+ "vex-ir",
+ "vex-lexer",
+ "vex-parser",
+ "vex-sema",
+]
+
+[[package]]
 name = "vex-cli"
 version = "0.1.0"
 dependencies = [
  "vex-backend-cranelift",
+ "vex-backend-llvm",
  "vex-diag",
  "vex-ir",
  "vex-lexer",

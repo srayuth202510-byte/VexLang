@@ -4,6 +4,7 @@
 //! รับเฉพาะ [`TypedAst`] จาก `vex-sema` และต้องผ่าน verifier (`verify::verify_raw_module`)
 //! ครบทุก invariant ก่อนคืน `IrModule<Verified>` ที่ฟิลด์ภายในทั้งหมดเป็น private
 
+mod if_convert;
 mod inline;
 mod ir;
 mod lower;
@@ -14,7 +15,7 @@ pub use ir::{
     BinOpKind, BlockId, CmpOp, EnumId, ExternId, FuncId, IrBlock, IrEnum, IrEnumVariant,
     IrExternFn, IrField, IrFunction, IrInst, IrInstKind, IrLocalSlot, IrParam, IrResult, IrStruct,
     IrTerminator, IrType, OverflowMode, ResultId, SlotId, StdOp, StringId, StructId, TextKind,
-    TraceEventKind, ValueId,
+    TraceEventKind, ValueId, register_slots,
 };
 
 use std::marker::PhantomData;
@@ -236,6 +237,24 @@ pub fn inline_small_functions(
         return Ok(module);
     }
     reverify(module)
+}
+
+/// แปลง `if`/`else` แบบสั้นที่ไม่มีผลข้างเคียงเป็น `Select` (`cmov`) พร้อม re-verify (`P8`)
+///
+/// ทำเฉพาะโปรไฟล์ `Release` และห้ามเรียกหลัง [`instrument_trace`] เพราะ event ผูกกับ block เดิม
+pub fn if_convert(mut module: IrModule<Verified>) -> Result<IrModule<Verified>, Vec<Diagnostic>> {
+    if module.profile != BuildProfile::Release {
+        return Ok(module);
+    }
+    let mut changed = false;
+    for func in &mut module.functions {
+        changed |= if_convert::run(func);
+    }
+    if changed {
+        reverify(module)
+    } else {
+        Ok(module)
+    }
 }
 
 /// ย้ายการตรวจเงื่อนไขไปท้ายลูป พร้อม re-verify (`P8`)
@@ -827,5 +846,283 @@ func main() i32 {
                 Err(diags) => assert!(diags.iter().any(|d| d.kind == want), "{want}: {diags:?}"),
             }
         }
+    }
+
+    #[test]
+    fn inlines_nested_small_helpers_across_multiple_rounds() {
+        let src = r#"package main
+func min2(a i64, b i64) i64 {
+    if a < b { return a }
+    return b
+}
+func min3(a i64, b i64, c i64) i64 {
+    return min2(a, min2(b, c))
+}
+func main() i32 {
+    return i32(min3(9, 4, 7))
+}
+"#;
+        let ir = inline_small_functions(lower_src(src, CheckOptions::release()).unwrap()).unwrap();
+        let main_fn = ir.functions().iter().find(|f| f.name == "main").unwrap();
+        let call_count = main_fn
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i.kind, IrInstKind::Call { .. }))
+            .count();
+        assert_eq!(call_count, 0);
+    }
+
+    #[test]
+    fn if_convert_turns_pure_diamonds_into_select_only_in_release() {
+        let src = r#"package main
+func min2(a i64, b i64) i64 {
+    if a < b { return a }
+    return b
+}
+func pure_cases(a i64, b i64, c i64) i64 {
+    var left i64 = 0
+    if a >= left {
+        left = a + 1
+    }
+    var pick i64 = 0
+    if b > c {
+        t := b + 2
+        pick = t
+    } else {
+        pick = c - 1
+    }
+    return left + pick + min2(a, min2(b, c))
+}
+func main() i32 {
+    return i32(pure_cases(3, 5, 2))
+}
+"#;
+        let count_selects = |ir: &IrModule<Verified>, name: &str| {
+            let f = ir.functions().iter().find(|f| f.name == name).unwrap();
+            f.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| matches!(i.kind, IrInstKind::Select { .. }))
+                .count()
+        };
+
+        let dev_ir = if_convert(lower_src(src, CheckOptions::dev()).unwrap()).unwrap();
+        assert_eq!(count_selects(&dev_ir, "pure_cases"), 0);
+
+        let rel_ir = lower_src(src, CheckOptions::release())
+            .and_then(inline_small_functions)
+            .and_then(if_convert)
+            .unwrap();
+        // 1-sided if + 2-sided if/else + 2 inlined min2 diamonds
+        assert_eq!(count_selects(&rel_ir, "pure_cases"), 4);
+    }
+
+    #[test]
+    fn if_convert_skips_impure_arms_and_arm_local_uninitialized_reads() {
+        let src = r#"package main
+func helper(x i64) i64 { return x + 1 }
+func impure(s []i64, a i64, b i64) i64 {
+    var out i64 = 0
+    if a > 0 {
+        out = a / b
+    }
+    if a > 1 {
+        out = a % b
+    }
+    if a > 2 {
+        out = s[0]
+    }
+    if a > 3 {
+        out = helper(a)
+    }
+    return out
+}
+func main() i32 { return 0 }
+"#;
+        let rel_ir = if_convert(lower_src(src, CheckOptions::release()).unwrap()).unwrap();
+        let f = rel_ir
+            .functions()
+            .iter()
+            .find(|f| f.name == "impure")
+            .unwrap();
+        let selects = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i.kind, IrInstKind::Select { .. }))
+            .count();
+        assert_eq!(selects, 0);
+    }
+
+    #[test]
+    fn if_convert_reuses_head_slice_reads_but_skips_different_index_or_store() {
+        let src = r#"package main
+func reuse_ok(h []i64, l usize) i64 {
+    var ml i64 = 0
+    var water i64 = 0
+    if h[l] >= ml {
+        ml = h[l]
+    } else {
+        water += ml - h[l]
+    }
+    return ml + water
+}
+func diff_index(h []i64, l usize, r usize) i64 {
+    var out i64 = 0
+    if h[l] >= out {
+        out = h[r]
+    }
+    return out
+}
+func writes_slice(inout h []i64, l usize) i64 {
+    var out i64 = 0
+    if h[l] >= out {
+        h[l] = 1
+        out = h[l]
+    }
+    return out
+}
+func main() i32 { return 0 }
+"#;
+        let ir = if_convert(lower_src(src, CheckOptions::release()).unwrap()).unwrap();
+        let count_selects = |name: &str| {
+            let f = ir.functions().iter().find(|f| f.name == name).unwrap();
+            f.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| matches!(i.kind, IrInstKind::Select { .. }))
+                .count()
+        };
+        assert_eq!(count_selects("reuse_ok"), 2);
+        assert_eq!(count_selects("diff_index"), 0);
+        assert_eq!(count_selects("writes_slice"), 0);
+    }
+
+    #[test]
+    fn verifier_rejects_invalid_select_instructions() {
+        let src = r#"package main
+func main() i32 {
+    var a i64 = 1
+    var b i64 = 2
+    if a < b {
+        a = b
+    }
+    return i32(a)
+}
+"#;
+        let make_base = || {
+            lower_src(src, CheckOptions::release())
+                .and_then(if_convert)
+                .unwrap()
+        };
+
+        // 1. cond ไม่ใช่ Bool
+        let mut ir = make_base();
+        let span = ir.span().clone();
+        let func = &mut ir.functions[0];
+        let v_int = ValueId(func.next_value());
+        let v_sel = ValueId(v_int.0 + 1);
+        let blk = &mut func.blocks[0];
+        blk.insts.push(IrInst {
+            result: Some(v_int),
+            result_ty: IrType::I64,
+            kind: IrInstKind::ConstInt {
+                ty: IrType::I64,
+                bits: 1,
+            },
+            span: span.clone(),
+        });
+        blk.insts.push(IrInst {
+            result: Some(v_sel),
+            result_ty: IrType::I64,
+            kind: IrInstKind::Select {
+                ty: IrType::I64,
+                cond: v_int,
+                then_val: v_int,
+                else_val: v_int,
+            },
+            span: span.clone(),
+        });
+        assert!(reverify(ir).is_err());
+
+        // 2. ชนิด `IrType::Str` ใช้ Select ไม่ได้
+        let mut ir = make_base();
+        let func = &mut ir.functions[0];
+        let v_cond = ValueId(func.next_value());
+        let v_str = ValueId(v_cond.0 + 1);
+        let v_sel = ValueId(v_str.0 + 1);
+        let sid = StringId(ir.strings.len() as u32);
+        ir.strings.push("x".to_string());
+        let blk = &mut func.blocks[0];
+        blk.insts.push(IrInst {
+            result: Some(v_cond),
+            result_ty: IrType::Bool,
+            kind: IrInstKind::ConstBool(true),
+            span: span.clone(),
+        });
+        blk.insts.push(IrInst {
+            result: Some(v_str),
+            result_ty: IrType::Str,
+            kind: IrInstKind::ConstStr { string_id: sid },
+            span: span.clone(),
+        });
+        blk.insts.push(IrInst {
+            result: Some(v_sel),
+            result_ty: IrType::Str,
+            kind: IrInstKind::Select {
+                ty: IrType::Str,
+                cond: v_cond,
+                then_val: v_str,
+                else_val: v_str,
+            },
+            span: span.clone(),
+        });
+        assert!(reverify(ir).is_err());
+
+        // 3. then_val กับ else_val ชนิดไม่ตรงกัน
+        let mut ir = make_base();
+        let func = &mut ir.functions[0];
+        let v_cond = ValueId(func.next_value());
+        let v_i64 = ValueId(v_cond.0 + 1);
+        let v_i32 = ValueId(v_i64.0 + 1);
+        let v_sel = ValueId(v_i32.0 + 1);
+        let blk = &mut func.blocks[0];
+        blk.insts.push(IrInst {
+            result: Some(v_cond),
+            result_ty: IrType::Bool,
+            kind: IrInstKind::ConstBool(true),
+            span: span.clone(),
+        });
+        blk.insts.push(IrInst {
+            result: Some(v_i64),
+            result_ty: IrType::I64,
+            kind: IrInstKind::ConstInt {
+                ty: IrType::I64,
+                bits: 1,
+            },
+            span: span.clone(),
+        });
+        blk.insts.push(IrInst {
+            result: Some(v_i32),
+            result_ty: IrType::I32,
+            kind: IrInstKind::ConstInt {
+                ty: IrType::I32,
+                bits: 2,
+            },
+            span: span.clone(),
+        });
+        blk.insts.push(IrInst {
+            result: Some(v_sel),
+            result_ty: IrType::I64,
+            kind: IrInstKind::Select {
+                ty: IrType::I64,
+                cond: v_cond,
+                then_val: v_i64,
+                else_val: v_i32,
+            },
+            span,
+        });
+        assert!(reverify(ir).is_err());
     }
 }

@@ -1415,3 +1415,530 @@ fn every_runtime_function_is_compared() {
         assert!(names.contains(name), "unknown case `{name}`");
     }
 }
+
+/// ตรวจว่า release optimizations (`inline`, `if_convert`, `rotate_loops`, `bounds`, `div/rem`)
+/// คืนผลตรงกับ dev และยัง panic พร้อมตำแหน่งจริงเมื่อเกินขอบเขตหรือหารด้วยศูนย์
+#[test]
+fn release_optimizations_match_dev_and_keep_panics() {
+    let dir = TempDir::new("release_opts");
+    let vex = env!("CARGO_BIN_EXE_vex");
+
+    let prog = r#"package main
+use std/io
+func min2(a i64, b i64) i64 {
+    if a < b { return a }
+    return b
+}
+func trap(h []i64) i64 {
+    if h.len == 0 { return 0 }
+    var l usize = 0
+    var r usize = h.len - 1
+    var ml i64 = 0
+    var mr i64 = 0
+    var water i64 = 0
+    for l < r {
+        if h[l] < h[r] {
+            if h[l] >= ml { ml = h[l] } else { water += ml - h[l] }
+            l += 1
+        } else {
+            if h[r] >= mr { mr = h[r] } else { water += mr - h[r] }
+            r -= 1
+        }
+    }
+    return water
+}
+func longest(s []u8) i64 {
+    @arena(4KB) {
+        var last []i64 = arena_alloc(256)
+        for var i usize = 0; i < 256; i += 1 { last[i] = -1 }
+        var left i64 = 0
+        var best i64 = 0
+        for var r usize = 0; r < s.len; r += 1 {
+            c := usize(s[r])
+            p := last[c]
+            if p >= left { left = p + 1 }
+            last[c] = i64(r)
+            cur := i64(r) - left + 1
+            if cur > best { best = cur }
+        }
+        return best
+    }
+}
+func count_primes(n usize) i64 {
+    @arena(4KB) {
+        var comp []u8 = arena_alloc(n)
+        var i usize = 2
+        for i * i < n {
+            if comp[i] == 0 {
+                var j usize = i * i
+                for j < n {
+                    comp[j] = 1
+                    j += i
+                }
+            }
+            i += 1
+        }
+        var count i64 = 0
+        for var k usize = 2; k < n; k += 1 {
+            if comp[k] == 0 { count += 1 }
+        }
+        return count
+    }
+}
+func coin_change(coins []usize, amount usize) i64 {
+    @arena(4KB) {
+        var dp []i64 = arena_alloc(amount + 1)
+        dp[0] = 0
+        for var i usize = 1; i <= amount; i += 1 { dp[i] = i64(amount) + 1 }
+        for var ci usize = 0; ci < coins.len; ci += 1 {
+            c := coins[ci]
+            for var a usize = c; a <= amount; a += 1 {
+                cand := dp[a - c] + 1
+                if cand < dp[a] { dp[a] = cand }
+            }
+        }
+        return dp[amount]
+    }
+}
+func edit_dist(a []u8, b []u8) i64 {
+    @arena(16KB) {
+        var prev []i64 = arena_alloc(b.len + 1)
+        var cur []i64 = arena_alloc(b.len + 1)
+        for var j usize = 0; j <= b.len; j += 1 { prev[j] = i64(j) }
+        for var i usize = 1; i <= a.len; i += 1 {
+            cur[0] = i64(i)
+            ai := a[i - 1]
+            for var j usize = 1; j <= b.len; j += 1 {
+                if ai == b[j - 1] {
+                    cur[j] = prev[j - 1]
+                } else {
+                    cur[j] = 1 + min2(prev[j - 1], min2(prev[j], cur[j - 1]))
+                }
+            }
+            tmp := prev
+            prev = cur
+            cur = tmp
+        }
+        return prev[b.len]
+    }
+}
+func main() i32 {
+    @arena(16KB) {
+        var h []i64 = arena_alloc(12)
+        h[0] = 0
+        h[1] = 1
+        h[2] = 0
+        h[3] = 2
+        h[4] = 1
+        h[5] = 0
+        h[6] = 1
+        h[7] = 3
+        h[8] = 2
+        h[9] = 1
+        h[10] = 2
+        h[11] = 1
+        var s []u8 = arena_alloc(8)
+        s[0] = 'a'
+        s[1] = 'b'
+        s[2] = 'c'
+        s[3] = 'a'
+        s[4] = 'b'
+        s[5] = 'c'
+        s[6] = 'b'
+        s[7] = 'b'
+        var t []u8 = arena_alloc(5)
+        t[0] = 'a'
+        t[1] = 'x'
+        t[2] = 'c'
+        t[3] = 'b'
+        t[4] = 'z'
+        var coins []usize = arena_alloc(3)
+        coins[0] = 1
+        coins[1] = 2
+        coins[2] = 5
+        var u u64 = 100
+        var d i64 = -9
+        io.println(trap(h), " ", longest(s), " ", count_primes(100), " ", coin_change(coins, 11), " ", edit_dist(s, t))
+        io.println(u / u64(8), " ", u % u64(8), " ", d / 2, " ", d % 2, " ", u / u64(1), " ", u % u64(1))
+    }
+    return 0
+}
+"#;
+    let file = "opts.vex";
+    must(std::fs::write(dir.0.join(file), prog), "write");
+    let built = must(
+        Command::new(vex)
+            .args(["build", "--release", "--lang=en", file, "-o", "opts"])
+            .current_dir(&dir.0)
+            .output(),
+        "vex build --release",
+    );
+    assert!(built.status.success(), "{built:?}");
+
+    let dev = observe(
+        Command::new(vex)
+            .args(["run", "--lang=en", file])
+            .current_dir(&dir.0),
+        b"",
+    );
+    let rel_jit = observe(
+        Command::new(vex)
+            .args(["run", "--release", "--lang=en", file])
+            .current_dir(&dir.0),
+        b"",
+    );
+    let rel_bin = observe(Command::new("./opts").current_dir(&dir.0), b"");
+    assert_eq!(dev.code, Some(0), "{dev:?}");
+    assert_eq!(rel_jit, dev, "release JIT vs dev");
+    assert_eq!(rel_bin, dev, "release AOT vs dev");
+    assert_eq!(dev.stdout, "6 3 25 3 5\n12 4 -4 -1 100 0\n");
+
+    // ตรวจว่า OOB และหารด้วยศูนย์ยัง panic พร้อมเลขบรรทัดจริงใน `--release`
+    let oob_src = "package main\nfunc main() i32 {\n@arena(1KB) {\nvar a []i64 = arena_alloc(3)\n_ = a[3]\n}\nreturn 0\n}\n";
+    let div0_src = "package main\nfunc main() i32 {\nvar x i64 = 10\n_ = x / 0\nreturn 0\n}\n";
+    for (name, src, needle, line) in [
+        ("oob.vex", oob_src, "out of bounds", "5"),
+        ("div0.vex", div0_src, "division by zero", "4"),
+    ] {
+        must(std::fs::write(dir.0.join(name), src), "write");
+        let bin = name.replace(".vex", "");
+        let b = must(
+            Command::new(vex)
+                .args(["build", "--release", "--lang=en", name, "-o", &bin])
+                .current_dir(&dir.0)
+                .output(),
+            "build panic",
+        );
+        assert!(b.status.success(), "{b:?}");
+        let r = observe(
+            Command::new(vex)
+                .args(["run", "--release", "--lang=en", name])
+                .current_dir(&dir.0),
+            b"",
+        );
+        let a = observe(Command::new(format!("./{bin}")).current_dir(&dir.0), b"");
+        assert_eq!(r, a, "{name}");
+        assert_eq!(r.code, Some(1), "{r:?}");
+        assert!(r.stderr.contains(needle), "{r:?}");
+        assert!(r.stderr.contains(&format!("--> {name}:{line}:")), "{r:?}");
+    }
+}
+
+/// ตรวจว่าแคชบัฟเฟอร์ของ `@arena` ที่ไม่ใช่ `zero_on_free`:
+/// 1) ล้างค่าเก่าเป็นศูนย์ทุกครั้งที่เข้า scope ใหม่
+/// 2) บังคับขนาด `size` เดิมอย่างเคร่งครัดแม้เคยแคชบัฟเฟอร์ที่ใหญ่กว่า
+/// 3) ไม่กระทบ `@arena(..., zero_on_free)` ทั้ง JIT และ AOT
+#[test]
+fn cached_arena_rezeros_and_enforces_exact_capacity() {
+    let dir = TempDir::new("arena_cache");
+    let vex = env!("CARGO_BIN_EXE_vex");
+
+    let zero_src = r#"package main
+use std/io
+func dirty_big() {
+    @arena(32KB) {
+        var a []u8 = arena_alloc(32768)
+        for var i usize = 0; i < 32768; i += 1 {
+            a[i] = 99
+        }
+    }
+}
+func check_small() i64 {
+    @arena(8KB) {
+        var b []u8 = arena_alloc(8192)
+        var sum i64 = 0
+        for var i usize = 0; i < 8192; i += 1 {
+            sum += i64(b[i])
+        }
+        b[0] = 77
+        b[8191] = 88
+        return sum
+    }
+}
+func check_secret() i64 {
+    @arena(8KB, zero_on_free) {
+        var s []u8 = arena_alloc(64)
+        var sum i64 = 0
+        for var i usize = 0; i < 64; i += 1 {
+            sum += i64(s[i])
+            s[i] = 42
+        }
+        return sum
+    }
+}
+func main() i32 {
+    dirty_big()
+    var total i64 = 0
+    for var rep i64 = 0; rep < 20; rep += 1 {
+        total += check_small()
+        total += check_secret()
+    }
+    io.println(total)
+    return 0
+}
+"#;
+    let file = "cache.vex";
+    must(std::fs::write(dir.0.join(file), zero_src), "write");
+    let built = must(
+        Command::new(vex)
+            .args(["build", "--release", "--lang=en", file, "-o", "cache"])
+            .current_dir(&dir.0)
+            .output(),
+        "build cache",
+    );
+    assert!(built.status.success(), "{built:?}");
+    let run = observe(
+        Command::new(vex)
+            .args(["run", "--release", "--lang=en", file])
+            .current_dir(&dir.0),
+        b"",
+    );
+    let bin = observe(Command::new("./cache").current_dir(&dir.0), b"");
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert_eq!(run, bin, "JIT vs AOT");
+    assert_eq!(run.stdout, "0\n");
+
+    let cap_src = r#"package main
+func main() i32 {
+    @arena(32KB) {
+        var a []u8 = arena_alloc(32768)
+        a[0] = 1
+    }
+    @arena(8KB) {
+        var b []u8 = arena_alloc(8193)
+        b[0] = 2
+    }
+    return 0
+}
+"#;
+    let cap_file = "cap.vex";
+    must(std::fs::write(dir.0.join(cap_file), cap_src), "write");
+    let built = must(
+        Command::new(vex)
+            .args(["build", "--release", "--lang=en", cap_file, "-o", "cap"])
+            .current_dir(&dir.0)
+            .output(),
+        "build cap",
+    );
+    assert!(built.status.success(), "{built:?}");
+    let run = observe(
+        Command::new(vex)
+            .args(["run", "--release", "--lang=en", cap_file])
+            .current_dir(&dir.0),
+        b"",
+    );
+    let bin = observe(Command::new("./cap").current_dir(&dir.0), b"");
+    assert_eq!(run, bin, "cap JIT vs AOT");
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(run.stderr.contains("arena capacity exceeded"), "{run:?}");
+}
+
+/// ตรวจ widening load fusion (`u8`/`i8`/`u16`/`i16`/`u32`/`i32` จาก slice/`str`)
+/// และ unsigned constant `div`/`rem` (`umulhi` magic multiply) ให้ตรงกันทั้ง dev, release JIT และ AOT
+#[test]
+fn widening_loads_and_magic_unsigned_div_match_dev_and_release() {
+    let dir = TempDir::new("l1_opts");
+    let vex = env!("CARGO_BIN_EXE_vex");
+
+    let src = r#"package main
+use std/io
+func check_div(n u64) {
+    var max_u64 u64 = 18446744073709551615
+    io.println(
+        n / u64(3), " ", n % u64(3), " ",
+        n / u64(7), " ", n % u64(7), " ",
+        n / u64(26), " ", n % u64(26), " ",
+        n / u64(95), " ", n % u64(95), " ",
+        n / u64(10000), " ", n % u64(10000), " ",
+        n / max_u64, " ", n % max_u64
+    )
+}
+func main() i32 {
+    @arena(4KB) {
+        var bu []u8 = arena_alloc(2)
+        bu[0] = u8(255)
+        bu[1] = u8(127)
+        var bi []i8 = arena_alloc(2)
+        bi[0] = i8(-5)
+        bi[1] = i8(42)
+        var hu []u16 = arena_alloc(1)
+        hu[0] = u16(50000)
+        var hi []i16 = arena_alloc(1)
+        hi[0] = i16(-1234)
+        var wu []u32 = arena_alloc(1)
+        wu[0] = u32(3000000000)
+        var wi []i32 = arena_alloc(1)
+        wi[0] = i32(-70000)
+        s := "AZ"
+        io.println(
+            usize(bu[0]), " ", i64(bu[1]), " ",
+            i64(bi[0]), " ", i64(bi[1]), " ",
+            u64(hu[0]), " ", i64(hi[0]), " ",
+            u64(wu[0]), " ", i64(wi[0]), " ",
+            usize(s[0]), " ", i64(s[1])
+        )
+    }
+    var near_max u64 = 18446744073709551614
+    var full_max u64 = 18446744073709551615
+    check_div(u64(0))
+    check_div(u64(641))
+    check_div(u64(1234567890123456789))
+    check_div(near_max)
+    check_div(full_max)
+    return 0
+}
+"#;
+    let file = "l1.vex";
+    must(std::fs::write(dir.0.join(file), src), "write");
+    let built = must(
+        Command::new(vex)
+            .args(["build", "--release", "--lang=en", file, "-o", "l1"])
+            .current_dir(&dir.0)
+            .output(),
+        "build l1",
+    );
+    assert!(built.status.success(), "{built:?}");
+
+    let dev = observe(
+        Command::new(vex)
+            .args(["run", "--lang=en", file])
+            .current_dir(&dir.0),
+        b"",
+    );
+    let rel_jit = observe(
+        Command::new(vex)
+            .args(["run", "--release", "--lang=en", file])
+            .current_dir(&dir.0),
+        b"",
+    );
+    let rel_bin = observe(Command::new("./l1").current_dir(&dir.0), b"");
+    assert_eq!(dev.code, Some(0), "{dev:?}");
+    assert_eq!(rel_jit, dev, "release JIT vs dev");
+    assert_eq!(rel_bin, dev, "release AOT vs dev");
+    assert_eq!(
+        dev.stdout,
+        concat!(
+            "255 127 -5 42 50000 -1234 3000000000 -70000 65 90\n",
+            "0 0 0 0 0 0 0 0 0 0 0 0\n",
+            "213 2 91 4 24 17 6 71 0 641 0 641\n",
+            "411522630041152263 0 176366841446208112 5 47483380389363722 17 12995451474983755 64 123456789012345 6789 0 1234567890123456789\n",
+            "6148914691236517204 2 2635249153387078802 0 709490156681136600 14 194176253407468964 34 1844674407370955 1614 0 18446744073709551614\n",
+            "6148914691236517205 0 2635249153387078802 1 709490156681136600 15 194176253407468964 35 1844674407370955 1615 1 0\n",
+        )
+    );
+}
+
+/// ตรวจว่า `vex build --release` (LLVM) คืนผลตรงกับ `vex run --release` (Cranelift) และ dev
+/// ทั้ง float NaN/sat-cast, shift masking, slice range UTF-8, `MIN / -1` panic, `os.args()`,
+/// `Result[void, str]` และ fail-closed เมื่อ `VEX_CLANG` ชี้ไปไฟล์ที่ไม่มีจริง
+#[test]
+fn release_llvm_matches_cranelift_and_dev_across_features() {
+    let dir = TempDir::new("llvm_parity");
+    let vex = env!("CARGO_BIN_EXE_vex");
+
+    let prog = r#"package main
+use std/io
+use std/os
+use std/text
+func run_checks() Result[void, str] {
+    var z f64 = 0.0
+    nan := z / z
+    io.println(nan == nan, " ", nan != nan, " ", nan < 1.0, " ", nan > 1.0)
+    var big f64 = 1000000000000.0
+    var neg f64 = -1000000000000.0
+    io.println(i32(big), " ", i32(neg), " ", u32(neg), " ", i8(300.0))
+    var x i64 = 1
+    var sh i64 = 65
+    var hi u64 = 0x8000000000000000
+    io.println(x << sh, " ", hi >> u64(64))
+    s := "กขค"
+    io.println(s[0:3], " ", text.utf8_byte_len(s[3:9]))
+    args := os.args()
+    io.println(args.len, " ", args[1])
+    return Ok()
+}
+func main() Result[void, str] {
+    run_checks()?
+    return Ok()
+}
+"#;
+    let file = "llvm_par.vex";
+    must(std::fs::write(dir.0.join(file), prog), "write");
+    let built = must(
+        Command::new(vex)
+            .args(["build", "--release", "--lang=en", file, "-o", "llvm_par"])
+            .current_dir(&dir.0)
+            .output(),
+        "vex build --release",
+    );
+    assert!(built.status.success(), "{built:?}");
+
+    let dev = observe(
+        Command::new(vex)
+            .args(["run", "--lang=en", file, "--", "alpha"])
+            .current_dir(&dir.0),
+        b"",
+    );
+    let rel_jit = observe(
+        Command::new(vex)
+            .args(["run", "--release", "--lang=en", file, "--", "alpha"])
+            .current_dir(&dir.0),
+        b"",
+    );
+    let rel_bin = observe(
+        Command::new("./llvm_par").arg("alpha").current_dir(&dir.0),
+        b"",
+    );
+    assert_eq!(dev.code, Some(0), "{dev:?}");
+    assert_eq!(rel_jit.code, Some(0), "{rel_jit:?}");
+    assert_eq!(rel_bin.code, Some(0), "{rel_bin:?}");
+    // ตัดชื่อ argv[0] ออกก่อนเทียบเพราะ path ของ `vex run` กับ `./llvm_par` ต่างกัน
+    let drop_argv0 = |s: &str| s.lines().take(4).collect::<Vec<_>>().join("\n");
+    assert_eq!(drop_argv0(&rel_jit.stdout), drop_argv0(&dev.stdout));
+    assert_eq!(drop_argv0(&rel_bin.stdout), drop_argv0(&dev.stdout));
+    assert!(rel_bin.stdout.contains("alpha"), "{rel_bin:?}");
+
+    // ตรวจ panic: ตัดกลางอักษร UTF-8 และ signed MIN / -1
+    let utf8_panic =
+        "package main\nfunc main() i32 {\ns := \"กข\"\nvar i usize = 1\n_ = s[i:3]\nreturn 0\n}\n";
+    let min_div = "package main\nfunc main() i32 {\nvar a i64 = -9223372036854775808\nvar b i64 = -1\n_ = a / b\nreturn 0\n}\n";
+    for (name, src, needle, line) in [
+        ("utf8p.vex", utf8_panic, "UTF-8", "5"),
+        ("mindiv.vex", min_div, "overflow", "5"),
+    ] {
+        must(std::fs::write(dir.0.join(name), src), "write");
+        let bin = name.replace(".vex", "");
+        let b = must(
+            Command::new(vex)
+                .args(["build", "--release", "--lang=en", name, "-o", &bin])
+                .current_dir(&dir.0)
+                .output(),
+            "build panic",
+        );
+        assert!(b.status.success(), "{b:?}");
+        let r = observe(
+            Command::new(vex)
+                .args(["run", "--release", "--lang=en", name])
+                .current_dir(&dir.0),
+            b"",
+        );
+        let a = observe(Command::new(format!("./{bin}")).current_dir(&dir.0), b"");
+        assert_eq!(r, a, "{name}");
+        assert_eq!(r.code, Some(1), "{r:?}");
+        assert!(r.stderr.contains(needle), "{r:?}");
+        assert!(r.stderr.contains(&format!("--> {name}:{line}:")), "{r:?}");
+    }
+
+    // ตรวจ fail-closed เมื่อ VEX_CLANG ไม่มีอยู่จริง
+    let missing = must(
+        Command::new(vex)
+            .env("VEX_CLANG", "/nonexistent/vex-clang")
+            .args(["build", "--release", "--lang=en", file, "-o", "nope"])
+            .current_dir(&dir.0)
+            .output(),
+        "vex build missing clang",
+    );
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("E0402"), "{stderr}");
+}

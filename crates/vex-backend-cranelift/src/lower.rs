@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::bounds::proven_checks;
 use vex_diag::{Diagnostic, Severity, Span};
+pub(crate) use vex_ir::register_slots;
 use vex_ir::{
     BinOpKind, BlockId, CmpOp, EnumId, ExternId, FuncId, IrEnum, IrFunction, IrInst, IrInstKind,
     IrModule, IrResult, IrStruct, IrTerminator, IrType, OverflowMode, ResultId, SlotId, StructId,
@@ -433,6 +434,7 @@ where
                 slots: BTreeMap::new(),
                 reg_locals: BTreeMap::new(),
                 values: BTreeMap::new(),
+                int_consts: BTreeMap::new(),
                 sret_ptr: None,
                 in_bounds: false,
             };
@@ -1017,50 +1019,11 @@ fn intern_rodata<M: Module>(
     Ok(data_id)
 }
 
-/// สถานะตัวแปลงคำสั่ง Vex IR ของฟังก์ชันหนึ่งตัวเป็น Cranelift IR
 /// ตัวแปรที่อยู่ใน register; `str` และ slice ใช้คู่ `(ptr, len)`
 #[derive(Clone, Copy)]
 enum RegLocal {
     Scalar(Variable),
     Pair(Variable, Variable),
-}
-
-/// ผลของ `SlotAddr` ที่ใช้เป็นที่อยู่ของ `Load`/`Store` ชนิดเดียวกับตัวแปรเท่านั้น จับคู่กับตัวแปรของมัน
-///
-/// ตัวแปรที่ถูกส่งที่อยู่ไปที่อื่น เช่น `inout` หรือ `&x` ต้องอยู่บน stack
-pub(crate) fn register_slots(func: &IrFunction) -> BTreeMap<ValueId, SlotId> {
-    let types: BTreeMap<SlotId, IrType> = func.slots.iter().map(|s| (s.id, s.ty)).collect();
-    let insts = || func.blocks.iter().flat_map(|b| &b.insts);
-    let mut addrs: BTreeMap<ValueId, SlotId> = insts()
-        .filter_map(|inst| match (&inst.kind, inst.result) {
-            (IrInstKind::SlotAddr { slot }, Some(val)) => Some((val, *slot)),
-            _ => None,
-        })
-        .collect();
-
-    let mut in_memory: BTreeSet<SlotId> = BTreeSet::new();
-    let mut escape = |val: ValueId| in_memory.extend(addrs.get(&val));
-    for inst in insts() {
-        match &inst.kind {
-            IrInstKind::Load { ptr, ty } | IrInstKind::Store { ptr, ty, .. }
-                if addrs.get(ptr).and_then(|slot| types.get(slot)) == Some(ty) =>
-            {
-                if let IrInstKind::Store { val, .. } = &inst.kind {
-                    escape(*val);
-                }
-            }
-            kind => kind.for_each_operand(&mut escape),
-        }
-    }
-    for block in &func.blocks {
-        match &block.terminator {
-            Some(IrTerminator::CondBr { cond, .. }) => escape(*cond),
-            Some(IrTerminator::Ret { value, .. }) => value.iter().copied().for_each(&mut escape),
-            Some(IrTerminator::Br { .. } | IrTerminator::Panic { .. }) | None => {}
-        }
-    }
-    addrs.retain(|_, slot| !in_memory.contains(slot));
-    addrs
 }
 
 struct FnLowerer<'a, 'b, M: Module> {
@@ -1080,6 +1043,8 @@ struct FnLowerer<'a, 'b, M: Module> {
     /// ที่อยู่จาก `SlotAddr` ของตัวแปรที่อยู่ใน register
     reg_locals: BTreeMap<ValueId, RegLocal>,
     values: BTreeMap<ValueId, LoweredVal>,
+    /// ค่าคงที่จำนวนเต็มที่รู้ล่วงหน้า ใช้ข้ามการตรวจหารด้วยศูนย์และปรับ `div`/`rem`
+    int_consts: BTreeMap<ValueId, u64>,
     sret_ptr: Option<ClValue>,
     /// คำสั่งที่กำลังแปลงไม่ต้องตรวจขอบเขต
     in_bounds: bool,
@@ -1230,13 +1195,23 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             self.values.insert(p.val, lv);
         }
 
+        let use_counts = count_value_uses(self.func);
         for blk in &self.func.blocks {
             let cl_bb = self.get_block(blk.id, &self.func.span)?;
             self.builder.switch_to_block(cl_bb);
-            for (at, inst) in blk.insts.iter().enumerate() {
+            let mut at = 0usize;
+            while at < blk.insts.len() {
+                let inst = &blk.insts[at];
                 self.in_bounds = proven.contains(&(blk.id, at));
                 self.builder.set_srcloc(SourceLoc::new(inst.span.line));
+                if let Some(next) = blk.insts.get(at + 1)
+                    && self.try_lower_widening_load(inst, next, &use_counts)?
+                {
+                    at += 2;
+                    continue;
+                }
                 self.lower_inst(inst)?;
+                at += 1;
             }
             if let Some(term) = &blk.terminator {
                 let term_span = match term {
@@ -1339,7 +1314,17 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         ty: IrType,
         span: &Span,
     ) -> Result<LoweredVal, Box<Diagnostic>> {
-        let flags = MemFlags::new();
+        self.emit_load_ty_flags(ptr, ty, MemFlags::new(), span)
+    }
+
+    /// โหลดค่าชนิด `ty` จากตำแหน่งหน่วยความจำ `ptr` พร้อม `MemFlags`
+    fn emit_load_ty_flags(
+        &mut self,
+        ptr: ClValue,
+        ty: IrType,
+        flags: MemFlags,
+        span: &Span,
+    ) -> Result<LoweredVal, Box<Diagnostic>> {
         match ty {
             IrType::Void => Ok(LoweredVal::Void),
             IrType::Str | IrType::Slice => {
@@ -1406,7 +1391,18 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         ty: IrType,
         span: &Span,
     ) -> Result<(), Box<Diagnostic>> {
-        let flags = MemFlags::new();
+        self.emit_store_ty_flags(ptr, val, ty, MemFlags::new(), span)
+    }
+
+    /// เก็บค่า `LoweredVal` ชนิด `ty` ลงตำแหน่งหน่วยความจำ `ptr` พร้อม `MemFlags`
+    fn emit_store_ty_flags(
+        &mut self,
+        ptr: ClValue,
+        val: LoweredVal,
+        ty: IrType,
+        flags: MemFlags,
+        span: &Span,
+    ) -> Result<(), Box<Diagnostic>> {
         match (ty, val) {
             (IrType::Void, _) => Ok(()),
             (IrType::Str | IrType::Slice, LoweredVal::Str(p, l)) => {
@@ -1691,6 +1687,9 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                         format!("ชนิดค่าคงที่จำนวนเต็มไม่ถูกต้อง: `{ty:?}`"),
                     ));
                 };
+                if let Some(res_id) = inst.result {
+                    self.int_consts.insert(res_id, *bits);
+                }
                 LoweredVal::Scalar(self.builder.ins().iconst(cl_ty, *bits as i64))
             }
             IrInstKind::ConstFloat { ty, bits } => match ty {
@@ -1840,14 +1839,23 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 lhs,
                 rhs,
             } => {
-                let lv = self.scalar(*lhs, &inst.span)?;
-                let rv = self.scalar(*rhs, &inst.span)?;
-                let res = self.lower_binop(*op, *ty, *overflow, lv, rv, &inst.span)?;
+                let res = self.lower_binop(*op, *ty, *overflow, *lhs, *rhs, &inst.span)?;
                 LoweredVal::Scalar(res)
             }
             IrInstKind::Cmp { op, ty, lhs, rhs } => {
                 let res = self.lower_cmp(*op, *ty, *lhs, *rhs, &inst.span)?;
                 LoweredVal::Scalar(res)
+            }
+            IrInstKind::Select {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                let c = self.scalar(*cond, &inst.span)?;
+                let tv = self.scalar(*then_val, &inst.span)?;
+                let ev = self.scalar(*else_val, &inst.span)?;
+                LoweredVal::Scalar(self.builder.ins().select(c, tv, ev))
             }
             IrInstKind::Cast {
                 from,
@@ -1857,6 +1865,33 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             } => {
                 let lv = self.scalar(*val, &inst.span)?;
                 let res = self.lower_cast(*from, *to, lv, *signed, &inst.span)?;
+                if from.is_int()
+                    && to.is_int()
+                    && let Some(res_id) = inst.result
+                    && let Some(&bits) = self.int_consts.get(val)
+                    && let (Some(from_cl), Some(to_cl)) = (
+                        scalar_cl_type(*from, self.ptr_ty),
+                        scalar_cl_type(*to, self.ptr_ty),
+                    )
+                {
+                    let from_mask = if from_cl.bits() >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << from_cl.bits()) - 1
+                    };
+                    let to_mask = if to_cl.bits() >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << to_cl.bits()) - 1
+                    };
+                    let extended = if *signed && from_cl.bits() < 64 {
+                        let shift = 64 - from_cl.bits();
+                        (((bits & from_mask) << shift) as i64 >> shift) as u64
+                    } else {
+                        bits & from_mask
+                    };
+                    self.int_consts.insert(res_id, extended & to_mask);
+                }
                 LoweredVal::Scalar(res)
             }
             IrInstKind::StructInit { struct_id, fields } => {
@@ -2142,7 +2177,12 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 let elem_sz_val = self.builder.ins().iconst(self.ptr_ty, i64::from(elem_size));
                 let off = self.builder.ins().imul(idx, elem_sz_val);
                 let elem_ptr = self.builder.ins().iadd(ptr, off);
-                self.emit_load_ty(elem_ptr, *elem_ty, &inst.span)?
+                self.emit_load_ty_flags(
+                    elem_ptr,
+                    *elem_ty,
+                    MemFlags::new().with_notrap(),
+                    &inst.span,
+                )?
             }
             IrInstKind::SliceRange {
                 base,
@@ -2247,7 +2287,13 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 let off = self.builder.ins().imul(idx, elem_sz_val);
                 let elem_ptr = self.builder.ins().iadd(ptr, off);
                 let lowered_val = self.val(*val, &inst.span)?;
-                self.emit_store_ty(elem_ptr, lowered_val, *elem_ty, &inst.span)?;
+                self.emit_store_ty_flags(
+                    elem_ptr,
+                    lowered_val,
+                    *elem_ty,
+                    MemFlags::new().with_notrap(),
+                    &inst.span,
+                )?;
                 LoweredVal::Void
             }
             IrInstKind::ArenaEnter {
@@ -2726,10 +2772,10 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     &inst.span,
                 )?;
                 let byte_ptr = self.builder.ins().iadd(ptr, idx);
-                let byte = self
-                    .builder
-                    .ins()
-                    .load(types::I8, MemFlags::new(), byte_ptr, 0);
+                let byte =
+                    self.builder
+                        .ins()
+                        .load(types::I8, MemFlags::new().with_notrap(), byte_ptr, 0);
                 LoweredVal::Scalar(byte)
             }
             IrInstKind::TestFail { msg } => {
@@ -3430,16 +3476,112 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         Ok(())
     }
 
+    /// รวม `SliceIndex`/`StrByteAt` ที่ใช้ครั้งเดียวกับ `Cast` ขยายความกว้างที่ติดกันเป็น `uload`/`sload` เดียว
+    fn try_lower_widening_load(
+        &mut self,
+        load_inst: &IrInst,
+        cast_inst: &IrInst,
+        use_counts: &BTreeMap<ValueId, usize>,
+    ) -> Result<bool, Box<Diagnostic>> {
+        let Some(load_res) = load_inst.result else {
+            return Ok(false);
+        };
+        if use_counts.get(&load_res).copied().unwrap_or(0) != 1 {
+            return Ok(false);
+        }
+        let Some(cast_res) = cast_inst.result else {
+            return Ok(false);
+        };
+        let (slice, index, src_ty, msg_en, msg_th) = match &load_inst.kind {
+            IrInstKind::SliceIndex {
+                slice,
+                index,
+                elem_ty,
+            } => (
+                *slice,
+                *index,
+                *elem_ty,
+                "slice index out of bounds",
+                "ดัชนีของ slice เกินขอบเขต",
+            ),
+            IrInstKind::StrByteAt { val, index } => (
+                *val,
+                *index,
+                IrType::U8,
+                "string index out of bounds",
+                "ดัชนีของสตริงเกินขอบเขต",
+            ),
+            _ => return Ok(false),
+        };
+        let IrInstKind::Cast {
+            from,
+            to,
+            val,
+            signed,
+        } = &cast_inst.kind
+        else {
+            return Ok(false);
+        };
+        if *val != load_res || *from != src_ty || *signed != src_ty.is_signed_int() || !to.is_int()
+        {
+            return Ok(false);
+        }
+        let Some(src_cl) = scalar_cl_type(src_ty, self.ptr_ty) else {
+            return Ok(false);
+        };
+        let Some(to_cl) = scalar_cl_type(*to, self.ptr_ty) else {
+            return Ok(false);
+        };
+        if to_cl.bits() <= src_cl.bits() {
+            return Ok(false);
+        }
+        // `uload32`/`sload32` ใน Cranelift คืน `I64` เท่านั้น
+        if src_cl == types::I32 && to_cl != types::I64 {
+            return Ok(false);
+        }
+        if !matches!(src_cl, types::I8 | types::I16 | types::I32) {
+            return Ok(false);
+        }
+
+        let (ptr, len) = self.str_pair(slice, &load_inst.span)?;
+        let idx = self.scalar(index, &load_inst.span)?;
+        self.emit_index_check(idx, len, msg_en, msg_th, &load_inst.span)?;
+        let (elem_size, _) =
+            src_ty.size_and_align_with(self.ir.structs(), self.ir.results(), self.ir.enums());
+        let elem_ptr = if elem_size == 1 {
+            self.builder.ins().iadd(ptr, idx)
+        } else {
+            let elem_sz_val = self.builder.ins().iconst(self.ptr_ty, i64::from(elem_size));
+            let off = self.builder.ins().imul(idx, elem_sz_val);
+            self.builder.ins().iadd(ptr, off)
+        };
+        let flags = MemFlags::new().with_notrap();
+        let loaded = match (src_cl, *signed) {
+            (types::I8, false) => self.builder.ins().uload8(to_cl, flags, elem_ptr, 0),
+            (types::I8, true) => self.builder.ins().sload8(to_cl, flags, elem_ptr, 0),
+            (types::I16, false) => self.builder.ins().uload16(to_cl, flags, elem_ptr, 0),
+            (types::I16, true) => self.builder.ins().sload16(to_cl, flags, elem_ptr, 0),
+            (types::I32, false) => self.builder.ins().uload32(flags, elem_ptr, 0),
+            (types::I32, true) => self.builder.ins().sload32(flags, elem_ptr, 0),
+            _ => return Ok(false),
+        };
+        self.values.insert(cast_res, LoweredVal::Scalar(loaded));
+        Ok(true)
+    }
+
     /// lower การคำนวณ binary พร้อม checked overflow / division-by-zero trap ในโหมด dev
     fn lower_binop(
         &mut self,
         op: BinOpKind,
         ty: IrType,
         overflow: OverflowMode,
-        lhs: ClValue,
-        rhs: ClValue,
+        lhs_id: ValueId,
+        rhs_id: ValueId,
         span: &Span,
     ) -> Result<ClValue, Box<Diagnostic>> {
+        let lhs = self.scalar(lhs_id, span)?;
+        let rhs = self.scalar(rhs_id, span)?;
+        let rhs_const = self.int_consts.get(&rhs_id).copied();
         if ty.is_float() {
             return match op {
                 BinOpKind::Add => Ok(self.builder.ins().fadd(lhs, rhs)),
@@ -3537,17 +3679,71 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             BinOpKind::Sub => Ok(self.builder.ins().isub(lhs, rhs)),
             BinOpKind::Mul => Ok(self.builder.ins().imul(lhs, rhs)),
             BinOpKind::Div | BinOpKind::Rem => {
-                let zero = self.builder.ins().iconst(cl_ty, 0);
-                let is_zero = self.builder.ins().icmp(IntCC::Equal, rhs, zero);
-                let (msg_en, msg_th) = if op == BinOpKind::Div {
-                    ("division by zero", "หารด้วยศูนย์")
+                let bits = cl_ty.bits();
+                let mask = if bits >= 64 {
+                    u64::MAX
                 } else {
-                    ("remainder by zero", "หารเอาเศษด้วยศูนย์")
+                    (1u64 << bits) - 1
                 };
-                self.emit_check_or_continue(is_zero, msg_en, msg_th, span)?;
+                let rhs_masked = rhs_const.map(|c| c & mask);
+                if rhs_masked.is_none_or(|c| c == 0) {
+                    let zero = self.builder.ins().iconst(cl_ty, 0);
+                    let is_zero = self.builder.ins().icmp(IntCC::Equal, rhs, zero);
+                    let (msg_en, msg_th) = if op == BinOpKind::Div {
+                        ("division by zero", "หารด้วยศูนย์")
+                    } else {
+                        ("remainder by zero", "หารเอาเศษด้วยศูนย์")
+                    };
+                    self.emit_check_or_continue(is_zero, msg_en, msg_th, span)?;
+                }
 
-                if signed {
-                    let min_bits: i64 = match cl_ty.bits() {
+                if !signed
+                    && let Some(k) = rhs_masked
+                    && k > 0
+                    && k.is_power_of_two()
+                {
+                    return Ok(match op {
+                        BinOpKind::Div => self
+                            .builder
+                            .ins()
+                            .ushr_imm(lhs, i64::from(k.trailing_zeros())),
+                        _ => self.builder.ins().band_imm(lhs, (k - 1) as i64),
+                    });
+                }
+
+                if !signed
+                    && self.ir.profile() == BuildProfile::Release
+                    && let Some(d) = rhs_masked
+                    && (bits == 32 || bits == 64)
+                    && d >= 3
+                    && !d.is_power_of_two()
+                    && let Some((magic, shift, needs_add)) = unsigned_div_magic(d, bits)
+                {
+                    let magic_val = self.builder.ins().iconst(cl_ty, magic as i64);
+                    let t = self.builder.ins().umulhi(lhs, magic_val);
+                    let combined = if needs_add {
+                        let diff = self.builder.ins().isub(lhs, t);
+                        let half = self.builder.ins().ushr_imm(diff, 1);
+                        self.builder.ins().iadd(t, half)
+                    } else {
+                        t
+                    };
+                    let q = if shift == 0 {
+                        combined
+                    } else {
+                        self.builder.ins().ushr_imm(combined, i64::from(shift))
+                    };
+                    return Ok(match op {
+                        BinOpKind::Div => q,
+                        _ => {
+                            let prod = self.builder.ins().imul_imm(q, d as i64);
+                            self.builder.ins().isub(lhs, prod)
+                        }
+                    });
+                }
+
+                if signed && rhs_masked.is_none_or(|c| c == mask) {
+                    let min_bits: i64 = match bits {
                         8 => i64::from(i8::MIN),
                         16 => i64::from(i16::MIN),
                         32 => i64::from(i32::MIN),
@@ -4100,9 +4296,143 @@ impl<M: Module> FnLowerer<'_, '_, M> {
     }
 }
 
+/// นับจำนวนครั้งที่แต่ละ `ValueId` ถูกใช้เป็น operand ในฟังก์ชัน
+fn count_value_uses(func: &IrFunction) -> BTreeMap<ValueId, usize> {
+    let mut uses: BTreeMap<ValueId, usize> = BTreeMap::new();
+    let mut bump = |val: ValueId| *uses.entry(val).or_default() += 1;
+    for blk in &func.blocks {
+        for inst in &blk.insts {
+            inst.kind.for_each_operand(&mut bump);
+        }
+        match &blk.terminator {
+            Some(IrTerminator::CondBr { cond, .. }) => bump(*cond),
+            Some(IrTerminator::Ret { value, .. }) => value.iter().copied().for_each(&mut bump),
+            Some(IrTerminator::Br { .. } | IrTerminator::Panic { .. }) | None => {}
+        }
+    }
+    uses
+}
+
+/// คำนวณ `floor(2^k / d)` และ `2^k % d` สำหรับ `0 <= k <= 128` โดยไม่ล้น `u128`
+fn pow2_div_mod(k: u32, d: u128) -> (u128, u128) {
+    if k < 128 {
+        let p = 1u128 << k;
+        (p / d, p % d)
+    } else {
+        let q = u128::MAX / d;
+        let r = u128::MAX % d;
+        if r + 1 == d { (q + 1, 0) } else { (q, r + 1) }
+    }
+}
+
+/// คำนวณตัวคูณ magic สำหรับ unsigned division ด้วยค่าคงที่ `d >= 3` ที่ไม่ใช่กำลังของ 2 (`bits` = 32 หรือ 64)
+///
+/// คืน `(magic, shift, needs_add)` โดยใช้สูตร Hacker's Delight (ไม่ล้น `u128` แม้ `bits == 64`)
+fn unsigned_div_magic(d: u64, bits: u32) -> Option<(u64, u32, bool)> {
+    if (bits != 32 && bits != 64) || d < 3 || d.is_power_of_two() {
+        return None;
+    }
+    let d128 = u128::from(d);
+    let two_w = 1u128 << bits;
+    if d128 >= two_w {
+        return None;
+    }
+    let l = if bits == 32 {
+        32 - ((d as u32) - 1).leading_zeros()
+    } else {
+        64 - (d - 1).leading_zeros()
+    };
+    let s = l - 1;
+    let nc = two_w - 1 - ((two_w - d128) % d128);
+
+    // กรณี 1: `m = floor(2^(w+s) / d) + 1 < 2^w` และ error `e * nc < 2^(w+s)`
+    let (q1, r1) = pow2_div_mod(bits + s, d128);
+    let m1 = q1 + 1;
+    let e1 = d128 - r1;
+    let limit = if bits + s < 128 {
+        1u128 << (bits + s)
+    } else {
+        u128::MAX
+    };
+    if m1 < two_w && e1.saturating_mul(nc) < limit {
+        return Some((m1 as u64, s, false));
+    }
+
+    // กรณี 2: ใช้สูตร add-overflow `(t + ((n - t) >> 1)) >> (l - 1)` โดย `m_full = floor(2^(w+l) / d) + 1`
+    let (q2, _r2) = pow2_div_mod(bits + l, d128);
+    let m_full = q2 + 1;
+    if m_full >= two_w && (m_full - two_w) < two_w {
+        return Some(((m_full - two_w) as u64, s, true));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply_magic(n: u64, magic: u64, shift: u32, needs_add: bool, bits: u32) -> u64 {
+        let mask = if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        let n = n & mask;
+        let t = ((u128::from(n) * u128::from(magic)) >> bits) as u64;
+        let combined = if needs_add {
+            t.wrapping_add(n.wrapping_sub(t) >> 1)
+        } else {
+            t
+        };
+        (if shift == 0 {
+            combined
+        } else {
+            combined >> shift
+        }) & mask
+    }
+
+    #[test]
+    fn unsigned_div_magic_is_exact_across_edge_divisors_and_dividends() {
+        for bits in [32u32, 64u32] {
+            let max = if bits == 64 {
+                u64::MAX
+            } else {
+                u64::from(u32::MAX)
+            };
+            let mut divisors: Vec<u64> = (3u64..=1000).filter(|d| !d.is_power_of_two()).collect();
+            divisors.extend([10_000, 999_999_937, max - 1, max]);
+            if bits == 64 {
+                divisors.push((1u64 << 63) + 1);
+            } else {
+                divisors.push((1u64 << 31) + 1);
+            }
+            for d in divisors {
+                let (magic, shift, needs_add) = unsigned_div_magic(d, bits)
+                    .unwrap_or_else(|| panic!("no magic for {d}/{bits}"));
+                let dividends = [
+                    0,
+                    1,
+                    d - 1,
+                    d,
+                    d.saturating_add(1).min(max),
+                    d.saturating_mul(2).saturating_sub(1).min(max),
+                    d.saturating_mul(2).min(max),
+                    max / 2,
+                    max / 2 + 1,
+                    max - 1,
+                    max,
+                ];
+                for n in dividends {
+                    let got = apply_magic(n, magic, shift, needs_add, bits);
+                    assert_eq!(
+                        got,
+                        n / d,
+                        "mismatch bits={bits} d={d} n={n} magic={magic} shift={shift} add={needs_add}"
+                    );
+                }
+            }
+        }
+    }
 
     /// เฉพาะตัวแปรที่ไม่มีใครถือที่อยู่จึงอยู่ใน register ได้
     #[test]

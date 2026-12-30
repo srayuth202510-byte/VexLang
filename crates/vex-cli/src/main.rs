@@ -15,12 +15,14 @@ use std::time::Instant;
 use vex_backend_cranelift::{
     ExecutionTrace, build_executable, run_jit_test_fn_with_trace, run_jit_with_args,
 };
+use vex_backend_llvm::build_executable as build_executable_llvm;
 use vex_diag::{
     Diagnostic, DiagnosticsReport, Lang, Severity, escape_json_str, explain_code,
     known_guide_topics, lookup_guide_topic, render_guide_index_json, render_guide_index_text,
 };
 use vex_ir::{
-    IrModule, IrType, Verified, inline_small_functions, instrument_trace, lower, rotate_loops,
+    IrModule, IrType, Verified, if_convert, inline_small_functions, instrument_trace, lower,
+    rotate_loops,
 };
 use vex_sema::{CheckOptions, check_with_options};
 
@@ -533,7 +535,9 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
             let prepared = if parsed.trace {
                 instrument_trace(ir)
             } else {
-                inline_small_functions(ir).and_then(rotate_loops)
+                inline_small_functions(ir)
+                    .and_then(if_convert)
+                    .and_then(rotate_loops)
             };
             ir = match prepared {
                 Ok(ir) => ir,
@@ -594,6 +598,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
             }
             let compiled = compile_to_ir(path, parsed.release, parsed.locked).and_then(|ir| {
                 inline_small_functions(ir)
+                    .and_then(if_convert)
                     .and_then(rotate_loops)
                     .map_err(|diags| (EXIT_COMPILE_ERROR, diags))
             });
@@ -612,7 +617,12 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                 .output
                 .as_deref()
                 .map_or_else(|| default_output_path(path), PathBuf::from);
-            match build_executable(&ir, &out_path, parsed.lang) {
+            let build_res = if parsed.release {
+                build_executable_llvm(&ir, &out_path, parsed.lang)
+            } else {
+                build_executable(&ir, &out_path, parsed.lang)
+            };
+            match build_res {
                 Ok(()) => {
                     let out = match parsed.format {
                         OutputFormat::Json => {

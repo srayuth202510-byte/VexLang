@@ -1,0 +1,20 @@
+[package]
+name = "vex-backend-llvm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+vex-backend-cranelift.workspace = true
+vex-diag.workspace = true
+vex-ir.workspace = true
+vex-sema.workspace = true
+
+[dev-dependencies]
+vex-lexer.workspace = true
+vex-parser.workspace = true
+
+[lints]
+workspace = true

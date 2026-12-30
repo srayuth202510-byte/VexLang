@@ -418,6 +418,41 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, IrType::Bool, span, "Cmp.result");
             }
+            IrInstKind::Select {
+                ty,
+                cond,
+                then_val,
+                else_val,
+            } => {
+                if inst.result.is_none() {
+                    self.emit(
+                        "E0301",
+                        "ir_missing_result",
+                        span,
+                        "Select instruction must produce a value",
+                        "คำสั่ง Select ต้องมีค่าผลลัพธ์",
+                    );
+                }
+                if !ty.is_selectable_scalar() {
+                    self.emit(
+                        "E0301",
+                        "ir_type_mismatch",
+                        span,
+                        format!("Select requires scalar type, found {ty:?}"),
+                        format!("Select ใช้ได้เฉพาะชนิด scalar แต่พบ {ty:?}"),
+                    );
+                }
+                if let Some(ct) = self.check_value_use(ctx, *cond, b_idx, use_pos, span) {
+                    self.verify_type_eq(ct, IrType::Bool, span, "Select.cond");
+                }
+                if let Some(tt) = self.check_value_use(ctx, *then_val, b_idx, use_pos, span) {
+                    self.verify_type_eq(tt, *ty, span, "Select.then_val");
+                }
+                if let Some(et) = self.check_value_use(ctx, *else_val, b_idx, use_pos, span) {
+                    self.verify_type_eq(et, *ty, span, "Select.else_val");
+                }
+                self.verify_type_eq(inst.result_ty, *ty, span, "Select.result");
+            }
             IrInstKind::Cast { from, to, val, .. } => {
                 if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
                     self.verify_type_eq(vt, *from, span, "Cast.val");

@@ -101,6 +101,12 @@ impl IrType {
         matches!(self, Self::F32 | Self::F64)
     }
 
+    /// ตรวจว่าเป็นชนิด scalar ที่ใช้กับ `Select` (`cmov`) ได้หรือไม่
+    #[must_use]
+    pub const fn is_selectable_scalar(self) -> bool {
+        self.is_numeric() || matches!(self, Self::Bool | Self::Ptr)
+    }
+
     /// ตรวจว่าเป็นชนิดตัวเลขหรือไม่
     #[must_use]
     pub const fn is_numeric(self) -> bool {
@@ -480,6 +486,13 @@ pub enum IrInstKind {
         lhs: ValueId,
         rhs: ValueId,
     },
+    /// เลือกระหว่าง `then_val` กับ `else_val` ตาม `cond` โดยไม่แตกกิ่ง (`cmov`)
+    Select {
+        ty: IrType,
+        cond: ValueId,
+        then_val: ValueId,
+        else_val: ValueId,
+    },
     Cast {
         from: IrType,
         to: IrType,
@@ -813,6 +826,16 @@ impl IrInstKind {
             } => {
                 f(lhs);
                 f(rhs);
+            }
+            Self::Select {
+                ty: _,
+                cond,
+                then_val,
+                else_val,
+            } => {
+                f(cond);
+                f(then_val);
+                f(else_val);
             }
             Self::Cast {
                 from: _,
@@ -1149,6 +1172,47 @@ pub(crate) struct RawIrModule {
     pub externs: Vec<IrExternFn>,
     pub functions: Vec<IrFunction>,
     pub strings: Vec<String>,
+}
+
+/// ผลของ `SlotAddr` ที่ใช้เป็นที่อยู่ของ `Load`/`Store` ชนิดเดียวกับตัวแปรเท่านั้น จับคู่กับตัวแปรของมัน
+///
+/// ตัวแปรที่ถูกส่งที่อยู่ไปที่อื่น เช่น `inout` หรือ `&x` ต้องอยู่บน stack
+#[must_use]
+pub fn register_slots(func: &IrFunction) -> std::collections::BTreeMap<ValueId, SlotId> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let types: BTreeMap<SlotId, IrType> = func.slots.iter().map(|s| (s.id, s.ty)).collect();
+    let insts = || func.blocks.iter().flat_map(|b| &b.insts);
+    let mut addrs: BTreeMap<ValueId, SlotId> = insts()
+        .filter_map(|inst| match (&inst.kind, inst.result) {
+            (IrInstKind::SlotAddr { slot }, Some(val)) => Some((val, *slot)),
+            _ => None,
+        })
+        .collect();
+
+    let mut in_memory: BTreeSet<SlotId> = BTreeSet::new();
+    let mut escape = |val: ValueId| in_memory.extend(addrs.get(&val));
+    for inst in insts() {
+        match &inst.kind {
+            IrInstKind::Load { ptr, ty } | IrInstKind::Store { ptr, ty, .. }
+                if addrs.get(ptr).and_then(|slot| types.get(slot)) == Some(ty) =>
+            {
+                if let IrInstKind::Store { val, .. } = &inst.kind {
+                    escape(*val);
+                }
+            }
+            kind => kind.for_each_operand(&mut escape),
+        }
+    }
+    for block in &func.blocks {
+        match &block.terminator {
+            Some(IrTerminator::CondBr { cond, .. }) => escape(*cond),
+            Some(IrTerminator::Ret { value, .. }) => value.iter().copied().for_each(&mut escape),
+            Some(IrTerminator::Br { .. } | IrTerminator::Panic { .. }) | None => {}
+        }
+    }
+    addrs.retain(|_, slot| !in_memory.contains(slot));
+    addrs
 }
 
 /// ปัด `offset` ขึ้นให้เป็นพหุคูณของ `align` (ป้องกัน overflow)

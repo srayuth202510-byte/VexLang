@@ -96,6 +96,7 @@ export fn __vex_rt_cleanup() void {
     testing = false;
     args = null;
     while (live) |node| node.destroy(node);
+    dropCachedArena();
     while (kept) |node| {
         kept = node.next;
         free(node.ptr);
@@ -383,11 +384,28 @@ const Bump = extern struct {
     fast_end: u64,
     base: [*]u8,
 };
+/// เก็บบัฟเฟอร์ `@arena` ที่ไม่ใช่ `zero_on_free` ไว้ใช้ซ้ำในเธรดเดิม เพื่อลด `mmap`/`munmap` ในลูป
+const CachedArena = struct {
+    base: [*]u8,
+    alloc_cap: usize,
+    dirty: usize,
+};
+const MAX_CACHED_ARENA_BYTES: usize = 32 * 1024 * 1024;
+threadlocal var cached_arena: ?CachedArena = null;
+
+fn dropCachedArena() void {
+    if (cached_arena) |c| {
+        free(c.base);
+        cached_arena = null;
+    }
+}
+
 /// ที่เก็บก้อนเดียวที่คืนพร้อมกันเมื่อจบขอบเขต; ห้าม log สิ่งที่เก็บ (`INH-002`)
 const Arena = struct {
     live: Live = .{ .destroy = destroy },
     bump: Bump,
     buf: []u8,
+    alloc_cap: usize,
     region_id: u32,
     zero_on_free: bool,
 
@@ -427,16 +445,46 @@ const Arena = struct {
 /// คืน null เมื่อจองไม่ได้
 export fn __vex_arena_enter(region_id: u32, cap: u64, zero_on_free: u8, file: ?[*]const u8, file_len: u64, line: u32, col: u32) ?*Bump {
     const size = std.math.cast(usize, cap) orelse return null;
-    // โค้ดที่คอมไพล์ถือว่าพื้นที่ใหม่เป็นศูนย์
-    const buf = calloc(@max(size, 1), 1) orelse return null;
+    var base: [*]u8 = undefined;
+    var alloc_cap: usize = undefined;
+    if (zero_on_free == 0) {
+        if (cached_arena) |c| {
+            if (c.alloc_cap >= size and c.alloc_cap <= @max(size *| 4, 65536)) {
+                cached_arena = null;
+                if (c.dirty > 0) @memset(c.base[0..c.dirty], 0);
+                base = c.base;
+                alloc_cap = c.alloc_cap;
+            } else {
+                const raw = calloc(@max(size, 1), 1) orelse fresh: {
+                    dropCachedArena();
+                    break :fresh calloc(@max(size, 1), 1) orelse return null;
+                };
+                base = @ptrCast(raw);
+                alloc_cap = @max(size, 1);
+            }
+        } else {
+            const raw = calloc(@max(size, 1), 1) orelse return null;
+            base = @ptrCast(raw);
+            alloc_cap = @max(size, 1);
+        }
+    } else {
+        // โค้ดที่คอมไพล์ถือว่าพื้นที่ใหม่เป็นศูนย์
+        const raw = calloc(@max(size, 1), 1) orelse fresh: {
+            if (cached_arena == null) return null;
+            dropCachedArena();
+            break :fresh calloc(@max(size, 1), 1) orelse return null;
+        };
+        base = @ptrCast(raw);
+        alloc_cap = @max(size, 1);
+    }
     const a = &(alloc(Arena, 1) orelse {
-        free(buf);
+        free(base);
         return null;
     })[0];
-    const base: [*]u8 = @ptrCast(buf);
     a.* = .{
         .bump = .{ .fast_end = if (trace_arena) 0 else size, .base = base },
         .buf = base[0..size],
+        .alloc_cap = alloc_cap,
         .region_id = region_id,
         .zero_on_free = zero_on_free != 0,
     };
@@ -471,8 +519,22 @@ export fn __vex_arena_exit(arena: ?*Bump, _: u32, _: u8, file: ?[*]const u8, fil
     if (a.zero_on_free) {
         wipe(a.filled());
         a.trace("arena_zero_wipe", at);
+        a.trace("arena_free", at);
+        Arena.destroy(&a.live);
+        return;
     }
     a.trace("arena_free", at);
+    if (a.alloc_cap <= MAX_CACHED_ARENA_BYTES) {
+        a.live.unlink();
+        dropCachedArena();
+        cached_arena = .{
+            .base = a.buf.ptr,
+            .alloc_cap = a.alloc_cap,
+            .dirty = @intCast(a.bump.used),
+        };
+        free(a);
+        return;
+    }
     Arena.destroy(&a.live);
 }
 

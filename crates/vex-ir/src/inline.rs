@@ -14,22 +14,41 @@ const MAX_CALLEE_INSTS: usize = 40;
 /// จำนวนคำสั่งที่ฟังก์ชันหนึ่งโตขึ้นได้ กันโค้ดและเวลาคอมไพล์บวม
 const MAX_GROWTH: usize = 2000;
 
+/// จำนวนรอบสูงสุดที่แทนฟังก์ชัน เพื่อให้ฟังก์ชันเล็กที่เรียกฟังก์ชันเล็กอีกชั้นถูกแทนครบ
+const MAX_INLINE_ROUNDS: usize = 3;
+
 /// คืน `true` เมื่อมีการแทนอย่างน้อยหนึ่งจุด
 pub(crate) fn run(functions: &mut [IrFunction]) -> bool {
-    let small: BTreeMap<FuncId, IrFunction> = functions
-        .iter()
-        .filter(|f| is_small_leaf(f))
-        .map(|f| (f.id, f.clone()))
-        .collect();
-    let mut changed = false;
-    for func in functions {
-        changed |= inline_calls(func, &small);
+    let mut any_changed = false;
+    for _ in 0..MAX_INLINE_ROUNDS {
+        let small: BTreeMap<FuncId, IrFunction> = functions
+            .iter()
+            .filter(|f| is_small_leaf(f))
+            .map(|f| (f.id, f.clone()))
+            .collect();
+        let mut changed = false;
+        for func in functions.iter_mut() {
+            changed |= inline_calls(func, &small);
+        }
+        any_changed |= changed;
+        if !changed {
+            break;
+        }
     }
-    changed
+    any_changed
 }
 
 fn size(func: &IrFunction) -> usize {
-    func.blocks.iter().map(|b| b.insts.len() + 1).sum()
+    func.blocks
+        .iter()
+        .map(|b| {
+            b.insts
+                .iter()
+                .filter(|i| !matches!(i.kind, IrInstKind::SlotAddr { .. }))
+                .count()
+                + 1
+        })
+        .sum()
 }
 
 /// ฟังก์ชันที่ไม่เรียกฟังก์ชัน Vex อื่นจึงไม่มีทางเรียกตัวเองวน

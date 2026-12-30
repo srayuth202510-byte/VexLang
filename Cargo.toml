@@ -16,6 +16,7 @@ vex-parser = { path = "crates/vex-parser" }
 vex-sema = { path = "crates/vex-sema" }
 vex-ir = { path = "crates/vex-ir" }
 vex-backend-cranelift = { path = "crates/vex-backend-cranelift" }
+vex-backend-llvm = { path = "crates/vex-backend-llvm" }
 cranelift-codegen = "0.118"
 cranelift-frontend = "0.118"
 cranelift-module = "0.118"

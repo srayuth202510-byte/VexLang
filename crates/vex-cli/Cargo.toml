@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 vex-backend-cranelift.workspace = true
+vex-backend-llvm.workspace = true
 vex-diag.workspace = true
 vex-ir.workspace = true
 vex-lexer.workspace = true
