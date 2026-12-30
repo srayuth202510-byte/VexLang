@@ -108,6 +108,7 @@ struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
+    /// สร้างตัวตัดคำเริ่มต้นที่บรรทัด 1 คอลัมน์ 1 และไบต์ที่ 0
     fn new(file: &'a str, src: &'a str) -> Self {
         Self {
             file,

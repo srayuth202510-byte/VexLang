@@ -54,36 +54,43 @@ pub struct TypedAst {
 }
 
 impl TypedAst {
+    /// ชื่อ package ของโมดูลที่ผ่านการตรวจแล้ว
     #[must_use]
     pub fn package(&self) -> &str {
         self.ast.package()
     }
 
+    /// ตำแหน่ง `Span` ของการประกาศ `package`
     #[must_use]
     pub fn span(&self) -> &Span {
         self.ast.span()
     }
 
+    /// คืน reference ไปยัง AST ที่ผ่านการ rewrite/inject contract แล้ว
     #[must_use]
     pub fn ast(&self) -> &Ast<Unchecked> {
         &self.ast
     }
 
+    /// ตารางนิยาม `struct` ทั้งหมดหลัง monomorphization
     #[must_use]
     pub fn structs(&self) -> &BTreeMap<String, StructInfo> {
         self.program.structs()
     }
 
+    /// ตารางนิยาม `enum` ทั้งหมดหลัง monomorphization
     #[must_use]
     pub fn enums(&self) -> &BTreeMap<String, EnumInfo> {
         self.program.enums()
     }
 
+    /// ตาราง signature ฟังก์ชันทั้งหมดในโปรแกรม (รวม `extern "C"` และ specialization)
     #[must_use]
     pub fn functions(&self) -> &BTreeMap<String, FuncSig> {
         self.program.functions()
     }
 
+    /// โปรไฟล์การคอมไพล์ (`Dev` หรือ `Release`)
     #[must_use]
     pub const fn profile(&self) -> BuildProfile {
         self.program.profile()
@@ -216,6 +223,7 @@ struct Checker {
 }
 
 impl Checker {
+    /// สร้างตัวตรวจชนิดเริ่มต้นตามตัวเลือก `options`
     fn new(options: CheckOptions) -> Self {
         Self {
             options,
@@ -300,6 +308,7 @@ impl Checker {
         true
     }
 
+    /// บันทึก diagnostic ระดับ Error ที่ไม่มีข้อเสนอแก้ไขอัตโนมัติ
     fn emit(
         &mut self,
         code: &'static str,
@@ -319,6 +328,7 @@ impl Checker {
         });
     }
 
+    /// ยิง `E0213` เมื่อใช้ `return`/`break`/`continue`/`?` ข้ามออกจากบล็อก `defer`
     fn emit_invalid_defer_control_flow(&mut self, span: Span, kw: &str) {
         let edit = SuggestedEdit {
             span: span.clone(),
@@ -335,6 +345,7 @@ impl Checker {
         );
     }
 
+    /// ยิง `E0210` พร้อมข้อเสนอครอบด้วย `unsafe { ... }` เมื่อใช้การกระทำที่ต้องอยู่ใน `unsafe`
     fn emit_unsafe_required(
         &mut self,
         span: Span,
@@ -357,6 +368,7 @@ impl Checker {
         );
     }
 
+    /// คืนชื่อตัวแปรรากจากสาย `a.b` หรือ `*p` เพื่อตรวจความเป็นเจ้าของและความสามารถในการแก้ไข
     fn root_ident_name(expr: &Expr) -> Option<&str> {
         match &expr.kind {
             ExprKind::Ident(name) => Some(name.as_str()),
@@ -369,6 +381,7 @@ impl Checker {
         }
     }
 
+    /// สร้างข้อความย่อ `*name` สำหรับใส่ในข้อเสนอแก้ไขของ `E0210`
     fn deref_snippet(operand: &Expr) -> String {
         match &operand.kind {
             ExprKind::Ident(name) => format!("*{name}"),
@@ -376,6 +389,7 @@ impl Checker {
         }
     }
 
+    /// บันทึก diagnostic ระดับ Error พร้อมรายการ `suggested_edits`
     fn emit_with_edits(
         &mut self,
         code: &'static str,
@@ -527,6 +541,7 @@ impl Checker {
         }
     }
 
+    /// ตรวจว่าชื่อ type parameter ใน `[T, U]` ไม่ซ้ำกันและคืนเซตชื่อ
     fn validate_generic_params(
         &mut self,
         generics: &[vex_parser::GenericParam],
@@ -687,6 +702,7 @@ impl Checker {
         }
     }
 
+    /// ตรวจว่าชื่อชนิดนี้ถูกประกาศไว้แล้วใน `struct`/`enum` (ทั้งแบบปกติและ generic)
     fn name_exists(&self, name: &str) -> bool {
         self.structs.contains_key(name)
             || self.enums.contains_key(name)
@@ -694,6 +710,7 @@ impl Checker {
             || self.generic_enums.contains_key(name)
     }
 
+    /// แปลงชนิดฟิลด์ของทุก variant ใน `enum` และกันชื่อ variant ซ้ำหรือชนิด `void`
     fn resolve_enum_variants(&mut self, en: &EnumDecl) {
         let mut seen = BTreeSet::new();
         let mut variants = Vec::new();
@@ -734,6 +751,7 @@ impl Checker {
             info.variants = variants;
         }
     }
+    /// แปลงชนิดฟิลด์ทั้งหมดใน `struct` และกันชื่อฟิลด์ซ้ำหรือชนิด `void`
     fn resolve_struct_fields(&mut self, st: &StructDecl) {
         let mut seen = BTreeSet::new();
         let mut fields = Vec::new();
@@ -772,6 +790,7 @@ impl Checker {
         }
     }
 
+    /// ลงทะเบียน signature ของฟังก์ชัน (แยกเก็บ template หากเป็น generic function)
     fn register_func_sig(&mut self, func: &FuncDecl) {
         if !func.generics.is_empty() {
             if self.functions.contains_key(&func.name)
@@ -856,6 +875,7 @@ impl Checker {
         );
     }
 
+    /// ตรวจ capability `ffi` และ ABI `"C"` แล้วลงทะเบียนฟังก์ชันในบล็อก `extern`
     fn register_extern_block(&mut self, ext: &ExternBlock) {
         self.require_capability(
             "ffi",
@@ -913,6 +933,7 @@ impl Checker {
         }
     }
 
+    /// แปลง `TypeExpr` เป็น `Type` พร้อม instantiate `Vec`/`Map` และ user generics เมื่อจำเป็น
     fn resolve_type_expr(&mut self, ty_expr: &TypeExpr) -> Option<Type> {
         match &ty_expr.kind {
             TypeKind::Named(name) => {
@@ -1089,6 +1110,7 @@ impl Checker {
         TypeExpr { kind, span }
     }
 
+    /// สร้างชื่อภายในแบบ deterministic สำหรับ specialization ของ generic type (`Name$arg1,arg2`)
     fn mangle_generic_name(name: &str, args: &[Type]) -> String {
         let joined = args
             .iter()
@@ -1098,6 +1120,7 @@ impl Checker {
         format!("{name}${joined}")
     }
 
+    /// สร้าง concrete `struct`/`enum` จาก template ของ generic type พร้อมกัน recursion ไม่สิ้นสุด
     fn instantiate_generic_type(
         &mut self,
         name: &str,
@@ -1243,6 +1266,7 @@ impl Checker {
         }
     }
 
+    /// เดินกราฟ DFS เพื่อตรวจจับ struct ที่อ้างถึงตัวเองแบบ value (ขนาดไม่สิ้นสุด)
     fn dfs_struct_cycle(&mut self, name: &str, color: &mut BTreeMap<String, u8>) {
         color.insert(name.to_string(), 1);
         let deps: Vec<(String, Span)> = self
@@ -1277,6 +1301,7 @@ impl Checker {
         color.insert(name.to_string(), 2);
     }
 
+    /// เก็บชื่อ `struct` ที่ถูกฝังเป็นค่าโดยตรงภายในชนิด `ty` (ไม่รวม pointer)
     fn collect_value_struct_deps(ty: &Type, span: &Span, out: &mut Vec<(String, Span)>) {
         match ty {
             Type::Struct(target) => out.push((target.clone(), span.clone())),
@@ -1326,6 +1351,7 @@ impl Checker {
         out
     }
 
+    /// ตรวจชนิดของพารามิเตอร์ contracts และ body ของฟังก์ชันหนึ่งตัวรวมถึง definite return (`E0203`)
     fn check_func_body(&mut self, func: &FuncDecl) {
         let Some(sig) = self.functions.get(&func.name).cloned() else {
             return;
@@ -1378,18 +1404,22 @@ impl Checker {
         self.pop_scope();
     }
 
+    /// เปิด lexical scope ใหม่ของตัวแปรท้องถิ่น
     fn push_scope(&mut self) {
         self.scopes.push(BTreeMap::new());
     }
 
+    /// ปิด lexical scope ปัจจุบัน
     fn pop_scope(&mut self) {
         let _ = self.scopes.pop();
     }
 
+    /// ผูกตัวแปรใหม่ลง scope ปัจจุบันโดยไม่ระบุ span ของ `:=`
     fn bind_var(&mut self, name: String, ty: Type, mutable: bool) {
         self.bind_var_with_span(name, ty, mutable, None);
     }
 
+    /// ผูกพารามิเตอร์ฟังก์ชันลง scope แรกพร้อมตำแหน่งประกาศสำหรับข้อเสนอแก้ไข
     fn bind_param(&mut self, name: String, ty: Type, mutable: bool, param_span: Span) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(
@@ -1405,6 +1435,7 @@ impl Checker {
         }
     }
 
+    /// ผูกตัวแปรใหม่พร้อมบันทึกตำแหน่ง `:=` สำหรับแนะนำเปลี่ยนเป็น `var` เมื่อแก้ค่า
     fn bind_var_with_span(
         &mut self,
         name: String,
@@ -1426,6 +1457,7 @@ impl Checker {
         }
     }
 
+    /// ค้นหาข้อมูลตัวแปรจาก scope ชั้นในสุดไล่ออกด้านนอก
     fn lookup_var(&self, name: &str) -> Option<&VarBinding> {
         for scope in self.scopes.iter().rev() {
             if let Some(binding) = scope.get(name) {
@@ -1452,6 +1484,7 @@ impl Checker {
         definite_return
     }
 
+    /// ตรวจคำสั่งหนึ่งคำสั่งและคืน `true` เมื่อเส้นทางนี้ `return` แน่นอน
     fn check_stmt(&mut self, stmt: &Stmt) -> bool {
         match stmt {
             Stmt::ShortVarDecl { name, value, span } => {
@@ -1856,6 +1889,7 @@ impl Checker {
         self.check_expr(expr, None)
     }
 
+    /// ตรวจความสามารถในการแก้ไขและคืนชนิดของเป้าหมายฝั่งซ้ายของ `=` / `op=`
     fn check_assign_target(&mut self, target: &Expr) -> Option<Type> {
         let is_supported_place = matches!(
             target.kind,
@@ -1997,6 +2031,7 @@ impl Checker {
         Some(ty)
     }
 
+    /// ตรวจเงื่อนไขและทุกแขนงของ `if`/`else if`/`else` คืน `true` เมื่อทุกแขนง `return`
     fn check_if_stmt(&mut self, if_stmt: &IfStmt) -> bool {
         if let Some(cond_ty) = self.check_expr(&if_stmt.cond, Some(&Type::Bool))
             && cond_ty != Type::Bool
@@ -2161,6 +2196,7 @@ impl Checker {
         all_return
     }
 
+    /// จัดรูปแบบรายชื่อชื่อเป็นสตริงคั่นด้วยจุลภาคพร้อม backtick สำหรับข้อความ error
     fn quoted_list<'n>(names: impl Iterator<Item = &'n str>) -> String {
         names
             .map(|n| format!("`{n}`"))
@@ -2168,6 +2204,7 @@ impl Checker {
             .join(", ")
     }
 
+    /// ตรวจลูป `for` ทั้ง 3 รูปแบบ พร้อมเพิ่ม/ลด `loop_depth` สำหรับ `break`/`continue`
     fn check_for_stmt(&mut self, for_stmt: &ForStmt) {
         match for_stmt {
             ForStmt::Infinite { body, .. } => {
@@ -2214,6 +2251,7 @@ impl Checker {
         }
     }
 
+    /// ตรวจว่าเป็น literal ที่ยังไม่มีชนิดตายตัว (จำนวนเต็ม หน่วย หรือทศนิยม)
     fn is_untyped_literal(expr: &Expr) -> bool {
         matches!(
             expr.kind,
@@ -2715,6 +2753,7 @@ impl Checker {
         Some(actual)
     }
 
+    /// ตรวจบล็อก `unsafe { ... }` แบบคืนค่า (expression block) ภายใต้ `unsafe_depth` ที่เพิ่มแล้ว
     fn check_unsafe_expr_block(&mut self, block: &Block, expected: Option<&Type>) -> Option<Type> {
         self.push_scope();
         let mut last_ty = Some(Type::Void);
@@ -2733,6 +2772,7 @@ impl Checker {
         last_ty
     }
 
+    /// ตรวจชนิดและสิทธิ์ `unsafe` ของตัวดำเนินการ unary (`-`, `!`, `*`, `&`)
     fn check_unary(
         &mut self,
         op: UnaryOp,
@@ -2833,6 +2873,7 @@ impl Checker {
         }
     }
 
+    /// ตรวจชนิดของตัวดำเนินการ binary พร้อมอนุมานชนิด untyped literal และกัน `"a" + "b"`
     fn check_binary(
         &mut self,
         op: BinaryOp,
@@ -2951,6 +2992,7 @@ impl Checker {
         }
     }
 
+    /// ตรวจการเรียก built-in (`arena_*`, `slotmap_new`, `Ok`/`Err`), cast, `std/*`, method และฟังก์ชันทั่วไป
     fn check_call(
         &mut self,
         callee: &Expr,
@@ -3431,6 +3473,7 @@ impl Checker {
         }
     }
 
+    /// อนุมาน type argument ของการเรียก generic function และเข้าคิว monomorphization
     fn check_generic_call(&mut self, name: &str, args: &[CallArg], span: &Span) -> Option<Type> {
         let template = self.generic_funcs.get(name).cloned()?;
         if template.params.len() != args.len() {
@@ -3568,6 +3611,7 @@ impl Checker {
         Some(sig.ret)
     }
 
+    /// ตรวจว่า `TypeExpr` ไม่มี type parameter ค้างอยู่หลังการแทนที่
     fn type_expr_fully_concrete(ty: &TypeExpr, params: &BTreeSet<String>) -> bool {
         match &ty.kind {
             TypeKind::Named(n) => !params.contains(n),
@@ -3587,6 +3631,7 @@ impl Checker {
         }
     }
 
+    /// ตรวจว่า expression เป็น literal หรือ unary negation ของ literal (ใช้ประกอบการ infer generic)
     fn is_literal_like(expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::IntLit(_)
@@ -3602,6 +3647,7 @@ impl Checker {
         }
     }
 
+    /// เปรียบเทียบโครงสร้าง `TypeExpr` สองตัวว่าแทนชนิดเดียวกันหรือไม่
     fn type_expr_equivalent(a: &TypeExpr, b: &TypeExpr) -> bool {
         match (&a.kind, &b.kind) {
             (TypeKind::Named(x), TypeKind::Named(y)) => x == y,
@@ -3628,6 +3674,7 @@ impl Checker {
         }
     }
 
+    /// จัดรูปแบบ `TypeExpr` แบบย่อสำหรับข้อความ diagnostic ของ generic unification
     fn format_type_expr_brief(ty: &TypeExpr) -> String {
         match &ty.kind {
             TypeKind::Named(n) => n.clone(),
@@ -3652,6 +3699,7 @@ impl Checker {
         }
     }
 
+    /// จับคู่ชนิดพารามิเตอร์ generic (`param_ty`) กับชนิดอาร์กิวเมนต์จริง (`arg_ty`) เพื่อเติม `subst`
     fn unify_generic_type(
         generic_args: &BTreeMap<String, Vec<Type>>,
         template: &TypeExpr,
@@ -3785,6 +3833,7 @@ impl Checker {
         }
     }
 
+    /// ตรวจและคืนชนิดของการเข้าถึงฟิลด์ (`s.field`, `.len`, `.ptr`, `.is_ok`, unit enum variant)
     fn check_field_type(&mut self, base: &Expr, field_name: &str, span: &Span) -> Option<Type> {
         let base_ty = self.check_expr(base, None)?;
         match base_ty {
@@ -3898,6 +3947,7 @@ impl Checker {
         }
     }
 
+    /// ตรวจการเรียก `vec_new(cap)` โดยอาศัยชนิด `expected` เป็น `Vec[T]`
     fn check_vec_new(
         &mut self,
         args: &[CallArg],
@@ -3928,6 +3978,7 @@ impl Checker {
         expected.cloned()
     }
 
+    /// ตรวจการเรียก `map_new(cap)` โดยอาศัยชนิด `expected` เป็น `Map[K, V]`
     fn check_map_new(
         &mut self,
         args: &[CallArg],
@@ -3973,6 +4024,7 @@ impl Checker {
         true
     }
 
+    /// ตรวจชนิด อาร์กิวเมนต์ ข้อกำหนด `@arena` และ capability ของฟังก์ชันใน `std/*`
     fn check_std_call(
         &mut self,
         module: &str,
@@ -4141,6 +4193,7 @@ impl Checker {
         }
     }
 
+    /// ตรวจว่าชนิดนี้เปรียบเทียบความเท่ากันใน `t.eq` ได้ (ปฏิเสธ enum ที่มีฟิลด์เทียบไม่ได้ตาม `BUG-007`)
     fn is_eq_comparable_type(&self, ty: &Type, visiting: &mut BTreeSet<String>) -> bool {
         if ty.is_numeric() || matches!(ty, Type::Bool | Type::Str) {
             return true;
@@ -4162,6 +4215,7 @@ impl Checker {
         ok
     }
 
+    /// ตรวจ method call ของ `testing.T`, `SlotMap[T]`, `Vec[T]` และ `Map[K, V]`
     fn check_slotmap_method(
         &mut self,
         base: &Expr,
@@ -4494,6 +4548,7 @@ impl Checker {
         }
     }
 
+    /// ตรวจชนิดและความครบถ้วนของฟิลด์ใน struct literal พร้อมสิทธิ์ `pub` ข้ามโมดูล
     fn check_struct_lit(
         &mut self,
         name: &str,

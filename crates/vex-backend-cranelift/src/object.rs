@@ -31,6 +31,7 @@ struct TempDirGuard {
 }
 
 impl Drop for TempDirGuard {
+    /// ลบทั้งโฟลเดอร์ชั่วคราวเมื่อ `TempDirGuard` ออกจากขอบเขต
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
@@ -94,6 +95,7 @@ pub(crate) fn compile_object(ir: &IrModule<Verified>) -> Result<Vec<u8>, Box<Dia
     })?;
     let mut module = ObjectModule::new(obj_builder);
 
+    /// บันทึกตำแหน่งบรรทัดของฟังก์ชันหนึ่งตัว (`func_id`, `symbol_len`, `file`, รายการ `(offset, line)`) สำหรับ DWARF
     type RawLineRecord = (ClFuncId, u32, String, Vec<(u32, u32)>);
     let mut raw_lines: Vec<RawLineRecord> = Vec::new();
     let func_ids = lower_module(

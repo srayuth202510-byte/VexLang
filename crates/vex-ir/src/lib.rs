@@ -47,46 +47,55 @@ pub struct IrModule<State> {
 }
 
 impl<State> IrModule<State> {
+    /// ชื่อ package ของโมดูล
     #[must_use]
     pub fn package(&self) -> &str {
         &self.package
     }
 
+    /// ตำแหน่ง `Span` ของการประกาศ `package`
     #[must_use]
     pub fn span(&self) -> &Span {
         &self.span
     }
 
+    /// โปรไฟล์การคอมไพล์ (`Dev` หรือ `Release`) ที่ใช้ตอนสร้างโมดูล
     #[must_use]
     pub const fn profile(&self) -> BuildProfile {
         self.profile
     }
 
+    /// รายการนิยาม `struct` พร้อม C-ABI layout ทั้งหมดในโมดูล
     #[must_use]
     pub fn structs(&self) -> &[IrStruct] {
         &self.structs
     }
 
+    /// รายการนิยาม `enum` (tagged union) พร้อม layout ทั้งหมดในโมดูล
     #[must_use]
     pub fn enums(&self) -> &[IrEnum] {
         &self.enums
     }
 
+    /// รายการ specialization ของ `Result[T, E]` ที่ใช้ในโมดูล
     #[must_use]
     pub fn results(&self) -> &[IrResult] {
         &self.results
     }
 
+    /// รายการฟังก์ชัน `extern "C"` ที่ประกาศในโมดูล
     #[must_use]
     pub fn externs(&self) -> &[IrExternFn] {
         &self.externs
     }
 
+    /// รายการฟังก์ชัน IR ทั้งหมดในโมดูล
     #[must_use]
     pub fn functions(&self) -> &[IrFunction] {
         &self.functions
     }
 
+    /// ตาราง string literal (rodata) ทั้งหมดในโมดูล
     #[must_use]
     pub fn strings(&self) -> &[String] {
         &self.strings

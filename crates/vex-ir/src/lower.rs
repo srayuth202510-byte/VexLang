@@ -61,6 +61,7 @@ pub(crate) fn lower_typed_ast(
     Ok((raw, ctx.enums))
 }
 
+/// สถานะและตารางกลางระหว่างแปลง `TypedAst` เป็น `RawIrModule`
 struct ModuleLowerer {
     profile: BuildProfile,
     ast_structs: BTreeMap<String, vex_sema::StructInfo>,
@@ -82,6 +83,7 @@ struct ModuleLowerer {
 }
 
 impl ModuleLowerer {
+    /// บันทึกข้อผิดพลาดระหว่าง IR lowering (`E0301`)
     fn emit(&mut self, span: &Span, en: impl Into<String>, th: impl Into<String>) {
         self.diagnostics.push(Diagnostic {
             code: "E0301",
@@ -94,6 +96,7 @@ impl ModuleLowerer {
         });
     }
 
+    /// ลงทะเบียน string literal ในตาราง rodata แบบไม่ซ้ำแล้วคืน `StringId`
     fn intern_string(&mut self, s: &str) -> StringId {
         if let Some(&id) = self.string_map.get(s) {
             return id;
@@ -104,6 +107,7 @@ impl ModuleLowerer {
         id
     }
 
+    /// ลงทะเบียนและคำนวณ layout `{ tag: u8, payload }` ของ `Result[ok, err]` แบบไม่ซ้ำ
     fn intern_result(&mut self, ok: IrType, err: IrType) -> ResultId {
         if let Some(&id) = self.result_map.get(&(ok, err)) {
             return id;
@@ -128,6 +132,7 @@ impl ModuleLowerer {
         id
     }
 
+    /// แปลงชนิดจาก `vex-sema` เป็น `IrType` พร้อม intern `Result` อัตโนมัติ
     fn sema_to_ir(&mut self, ty: &Type, span: &Span) -> Option<IrType> {
         if let Type::Result { ok, err } = ty {
             let ok_ir = self.sema_to_ir(ok, span)?;
@@ -151,6 +156,7 @@ impl ModuleLowerer {
         }
     }
 
+    /// ตรวจว่าชนิด `struct`/`enum`/`Result` ที่อ้างถึงภายในมี layout คำนวณเสร็จแล้วหรือไม่
     fn sema_type_deps_ready(&self, ty: &Type, struct_done: &[bool], enum_done: &[bool]) -> bool {
         match ty {
             Type::Struct(name) => self
@@ -169,6 +175,7 @@ impl ModuleLowerer {
         }
     }
 
+    /// แปลง declarations ทั้งโมดูล: จอง id → คำนวณ layout แบบ C-ABI → ลงทะเบียนฟังก์ชัน → lower body
     fn lower_decls(&mut self, decls: &[TopDecl]) {
         // 1) กำหนด StructId และ EnumId ให้ครบก่อนเพื่อให้ layout อ้างข้ามกันได้
         let struct_names: Vec<String> = self.ast_structs.keys().cloned().collect();
@@ -359,6 +366,7 @@ impl ModuleLowerer {
         }
     }
 
+    /// แปลงเนื้อหาฟังก์ชันหนึ่งตัวเป็น basic blocks, local slots และ cleanup scopes
     fn lower_func_body(&mut self, func: &FuncDecl) {
         let Some(&func_id) = self.func_ids.get(&func.name) else {
             return;
@@ -482,6 +490,7 @@ impl ModuleLowerer {
     }
 }
 
+/// ข้อมูลตัวแปรท้องถิ่นหรือพารามิเตอร์ที่ผูกไว้ใน stack slot ของฟังก์ชัน
 #[derive(Debug, Clone)]
 struct LocalVar {
     slot: SlotId,
@@ -505,6 +514,7 @@ struct OwnedSlot {
     span: Span,
 }
 
+/// เป้าหมายการกระโดดของ `break`/`continue` และระดับ cleanup/temp ที่ต้องคืนก่อนกระโดด
 #[derive(Debug, Clone, Copy)]
 struct LoopTarget {
     continue_bb: BlockId,
@@ -514,6 +524,7 @@ struct LoopTarget {
     temp_depth: usize,
 }
 
+/// ข้อมูล `@arena` ที่ผูกกับ lexical scope เพื่อปล่อย `ArenaExit` ตอนออกจาก scope
 #[derive(Debug, Clone)]
 struct ArenaScopeInfo {
     handle: ValueId,
@@ -522,6 +533,7 @@ struct ArenaScopeInfo {
     span: Span,
 }
 
+/// รายการทรัพยากรที่ต้องคืนเมื่อจบ scope ตามลำดับ `defer` → `owned` → `arena` (`D-013`)
 #[derive(Debug, Clone, Default)]
 struct ScopeCleanup {
     defers: Vec<DeferBody>,
@@ -530,6 +542,7 @@ struct ScopeCleanup {
     arena: Option<ArenaScopeInfo>,
 }
 
+/// สถานะตัวสร้าง SSA IR ภายในฟังก์ชันเดียว
 struct FnLowerer<'m> {
     module: &'m mut ModuleLowerer,
     next_val: u32,
@@ -552,12 +565,14 @@ struct FnLowerer<'m> {
 }
 
 impl<'m> FnLowerer<'m> {
+    /// ออกเลข `ValueId` ใหม่ที่ไม่ซ้ำภายในฟังก์ชัน
     fn fresh_val(&mut self) -> ValueId {
         let id = ValueId(self.next_val);
         self.next_val += 1;
         id
     }
 
+    /// สร้าง stack slot ใหม่สำหรับตัวแปรท้องถิ่นหรือค่าชั่วคราว
     fn new_slot(&mut self, name: &str, ty: IrType, span: &Span) -> SlotId {
         let id = SlotId(self.slots.len() as u32);
         self.slots.push(IrLocalSlot {
@@ -569,6 +584,7 @@ impl<'m> FnLowerer<'m> {
         id
     }
 
+    /// สร้าง basic block ใหม่ที่ยังไม่มี terminator
     fn new_block(&mut self) -> BlockId {
         let id = BlockId(self.blocks.len() as u32);
         self.blocks.push(IrBlock {
@@ -579,12 +595,14 @@ impl<'m> FnLowerer<'m> {
         id
     }
 
+    /// ตรวจว่า basic block ปัจจุบันปิดด้วย terminator แล้วหรือยัง
     fn is_terminated(&self) -> bool {
         self.blocks
             .get(self.cur_bb.0 as usize)
             .is_some_and(|b| b.terminator.is_some())
     }
 
+    /// ปล่อยคำสั่ง SSA ที่คืนค่าใหม่ลง block ปัจจุบัน (ข้ามหากปิด terminator แล้ว)
     fn emit_val(&mut self, ty: IrType, kind: IrInstKind, span: Span) -> ValueId {
         let id = self.fresh_val();
         if let Some(block) = self.blocks.get_mut(self.cur_bb.0 as usize)
@@ -600,6 +618,7 @@ impl<'m> FnLowerer<'m> {
         id
     }
 
+    /// ปล่อยคำสั่งที่ไม่คืนค่า (`Void`) ลง block ปัจจุบัน
     fn emit_void(&mut self, kind: IrInstKind, span: Span) {
         if let Some(block) = self.blocks.get_mut(self.cur_bb.0 as usize)
             && block.terminator.is_none()
@@ -613,6 +632,7 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// ปิด block ปัจจุบันด้วย terminator (ไม่เขียนทับหากมีอยู่แล้ว)
     fn terminate(&mut self, term: IrTerminator) {
         if let Some(block) = self.blocks.get_mut(self.cur_bb.0 as usize)
             && block.terminator.is_none()
@@ -621,11 +641,13 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// เปิด lexical scope ใหม่พร้อม stack `ScopeCleanup`
     fn push_scope(&mut self) {
         self.scopes.push(BTreeMap::new());
         self.cleanup_scopes.push(ScopeCleanup::default());
     }
 
+    /// ปิด lexical scope ปัจจุบัน
     fn pop_scope(&mut self) {
         let _ = self.scopes.pop();
         let _ = self.cleanup_scopes.pop();
@@ -651,6 +673,7 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// ปล่อยคำสั่ง cleanup ทั้งหมด (`defer` → `owned` → `arena`) ของ scope หนึ่ง
     fn emit_scope_cleanup(&mut self, scope: &ScopeCleanup) {
         // ขั้นที่ 1: รัน defer แบบ LIFO (ระหว่างนี้ SlotMap และ @arena ของ scope ยังมีชีวิตอยู่)
         self.emit_defer_list_lifo(&scope.defers);
@@ -676,6 +699,7 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// ปล่อยคำสั่งในรายการ `defer` ย้อนกลับแบบ LIFO
     fn emit_defer_list_lifo(&mut self, list: &[DeferBody]) {
         if list.is_empty() {
             return;
@@ -708,12 +732,14 @@ impl<'m> FnLowerer<'m> {
         self.cleanup_scopes = saved;
     }
 
+    /// ผูกชื่อตัวแปรเข้ากับ scope ชั้นในสุด
     fn bind_var(&mut self, name: String, var: LocalVar) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name, var);
         }
     }
 
+    /// ค้นหาตัวแปรจาก scope ชั้นในสุดไล่ออกด้านนอก
     fn lookup_var(&self, name: &str) -> Option<&LocalVar> {
         for scope in self.scopes.iter().rev() {
             if let Some(v) = scope.get(name) {
@@ -723,6 +749,7 @@ impl<'m> FnLowerer<'m> {
         None
     }
 
+    /// lower คำสั่งทั้งหมดในบล็อก พร้อมจัดการ push/pop scope และ cleanup เมื่อ `create_scope` เป็นจริง
     fn lower_block(&mut self, block: &Block, create_scope: bool) {
         if create_scope {
             self.push_scope();
@@ -741,19 +768,23 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// ตรวจว่าเป็น container บน heap โดยตรง (`SlotMap`/`Vec`/`Map`)
     fn is_owned_container(ty: &Type) -> bool {
         matches!(ty, Type::SlotMap(_) | Type::Vec(_) | Type::Map { .. })
     }
 
+    /// ตรวจว่าชนิดเป็นหรือมี owned container ซ้อนอยู่ภายใน (`D-025`)
     fn owns_container(&self, ty: &Type) -> bool {
         ty.owns_container(&self.module.ast_structs, &self.module.ast_enums)
     }
 
+    /// โหลดค่าจาก stack slot ที่ระบุ
     fn emit_slot_load(&mut self, slot: SlotId, ty: IrType, span: &Span) -> ValueId {
         let ptr = self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
         self.emit_val(ty, IrInstKind::Load { ptr, ty }, span.clone())
     }
 
+    /// เขียนสถานะ `live` ลงใน stack slot ของ drop flag
     fn emit_drop_flag(&mut self, flag: SlotId, live: bool, span: &Span) {
         let val = self.emit_val(IrType::Bool, IrInstKind::ConstBool(live), span.clone());
         let ptr = self.emit_val(
@@ -820,6 +851,7 @@ impl<'m> FnLowerer<'m> {
         self.cur_bb = cont_bb;
     }
 
+    /// สร้างเงื่อนไขเปรียบเทียบค่า tag ของ `Result`/`enum` กับค่าที่คาดหวัง
     fn emit_tag_eq(&mut self, tag: ValueId, ty: IrType, expected: u32, span: &Span) -> ValueId {
         let rhs = self.emit_val(
             ty,
@@ -994,6 +1026,7 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// คืนค่าชั่วคราวตั้งแต่ตำแหน่ง `mark` ขึ้นไปแล้วตัด `self.temps` กลับ
     fn finish_temps(&mut self, mark: usize) {
         self.emit_temps_from(mark);
         self.temps.truncate(mark);
@@ -1044,6 +1077,7 @@ impl<'m> FnLowerer<'m> {
     ///
     /// ผ่าน raw pointer ไม่รู้ว่า aggregate ปลายทางถูกย้ายออกแล้วหรือไม่ จึงยอม leak แทน double-free
     fn is_droppable_place(target: &Expr, ty: &Type) -> bool {
+        /// ตรวจว่า expression เดินผ่านการ dereference raw pointer หรือไม่
         fn through_ptr(expr: &Expr) -> bool {
             match &expr.kind {
                 ExprKind::Field { base, .. }
@@ -1064,6 +1098,7 @@ impl<'m> FnLowerer<'m> {
         direct_container || !through_ptr(target)
     }
 
+    /// เขียนค่า pointer เป็น null ลงใน stack slot ของ container ที่ถูกย้ายออกแล้ว
     fn emit_null_slot(&mut self, slot: SlotId, span: &Span) {
         let ptr = self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
         self.emit_null_place(ptr, span);
@@ -1100,6 +1135,7 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// เขียนค่า null pointer ลงที่อยู่ `ptr` เพื่อทำเครื่องหมายว่า container ถูกโอนไปแล้ว
     fn emit_null_place(&mut self, ptr: ValueId, span: &Span) {
         let zero_u = self.emit_val(
             IrType::Usize,
@@ -1129,6 +1165,7 @@ impl<'m> FnLowerer<'m> {
         );
     }
 
+    /// ปล่อยคำสั่งคืนหน่วยความจำของ container (`SlotMapFree`/`VecFree`/`MapFree`)
     fn emit_container_free(&mut self, ptr: ValueId, ty: &Type, span: &Span) {
         match ty {
             Type::SlotMap(_) => {
@@ -1184,6 +1221,7 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// เปรียบเทียบความเท่ากันของค่า (สำหรับ `enum` จะเทียบ tag ก่อนแล้วไล่เทียบ payload ทุกฟิลด์ตาม `BUG-007`)
     fn lower_eq_values(&mut self, ty: IrType, lhs: ValueId, rhs: ValueId, span: &Span) -> ValueId {
         let IrType::Enum(eid) = ty else {
             return self.emit_val(
@@ -1391,12 +1429,14 @@ impl<'m> FnLowerer<'m> {
         self.lower_place_addr(expr)
     }
 
+    /// lower คำสั่งหนึ่งคำสั่งแล้วคืนค่าชั่วคราวที่เกิดขึ้นเมื่อจบคำสั่ง (`D-026`)
     fn lower_stmt(&mut self, stmt: &Stmt) {
         let mark = self.temps.len();
         self.lower_stmt_inner(stmt);
         self.finish_temps(mark);
     }
 
+    /// lower รายละเอียดคำสั่งแต่ละชนิดใน AST
     fn lower_stmt_inner(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::ShortVarDecl { name, value, span } => {
@@ -1637,6 +1677,7 @@ impl<'m> FnLowerer<'m> {
         self.cur_bb = cont_bb;
     }
 
+    /// lower คำสั่ง `if`/`else if`/`else` เป็น basic block และ `CondBr`
     fn lower_if(&mut self, if_stmt: &IfStmt) {
         let Some(cond) = self.lower_cond(&if_stmt.cond) else {
             return;
@@ -1718,6 +1759,7 @@ impl<'m> FnLowerer<'m> {
         self.pop_scope();
     }
 
+    /// lower แขนทั้งหมดของ `match` เป็นห่วงโซ่เทียบ tag และรวมผลกลับ `merge_bb` (`D-028`)
     fn lower_match_arms(&mut self, m: &MatchStmt, val: ValueId, sema_ty: &Type, ir_ty: IrType) {
         let span = &m.scrutinee.span;
         let (tag_ty, tag_kind) = match ir_ty {
@@ -1872,6 +1914,7 @@ impl<'m> FnLowerer<'m> {
         );
     }
 
+    /// lower ลูป `for` ทั้ง 3 รูปแบบ (`Infinite`, `While`, `Classic`) พร้อมผูก `LoopTarget`
     fn lower_for(&mut self, for_stmt: &ForStmt) {
         match for_stmt {
             ForStmt::Infinite { body, span } => {
@@ -2009,6 +2052,7 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// แปลง `TypeExpr` จาก AST เป็น `Type` ของ `vex-sema` (รวมชื่อ generic แบบ mangled)
     fn resolve_ast_type(&self, ty_expr: &vex_parser::TypeExpr) -> Option<Type> {
         match &ty_expr.kind {
             vex_parser::TypeKind::Named(name) => {
@@ -2073,6 +2117,7 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// ตรวจว่าเป็น literal ที่ยังไม่มีชนิดตายตัว (จำนวนเต็ม หน่วย หรือทศนิยม)
     fn is_untyped_literal(expr: &Expr) -> bool {
         matches!(
             expr.kind,
@@ -2191,6 +2236,7 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// lower expression เป็น `(ValueId, sema_ty, ir_ty)` โดยใช้ `expected` เป็นคำใบ้ชนิดสำหรับ literal/constructor
     fn lower_expr(
         &mut self,
         expr: &Expr,
@@ -2702,6 +2748,7 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// lower ตัวดำเนินการ unary (`-`, `!`, `*`, `&`)
     fn lower_unary(
         &mut self,
         op: UnaryOp,
@@ -2770,6 +2817,7 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// lower ตัวดำเนินการ binary (รองรับ short-circuit `&&`/`||` และอนุมานชนิด literal)
     fn lower_binary(
         &mut self,
         op: BinaryOp,
@@ -2931,6 +2979,7 @@ impl<'m> FnLowerer<'m> {
         ))
     }
 
+    /// lower การเรียกฟังก์ชัน built-in (`arena_*`, `slotmap_new`, `Ok`/`Err`), cast, extern และฟังก์ชัน Vex
     fn lower_call(
         &mut self,
         callee: &Expr,
@@ -3168,6 +3217,7 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// lower การสร้าง `Vec[T]` พร้อมส่งขนาดและ alignment ของ element
     fn lower_vec_new(
         &mut self,
         args: &[CallArg],
@@ -3196,6 +3246,7 @@ impl<'m> FnLowerer<'m> {
         Some((val, exp.clone(), IrType::Ptr))
     }
 
+    /// lower การสร้าง `Map[K, V]` พร้อมขนาดและ alignment ของ key/value
     fn lower_map_new(
         &mut self,
         args: &[CallArg],
@@ -3232,6 +3283,7 @@ impl<'m> FnLowerer<'m> {
         Some((ptr, exp.clone(), IrType::Ptr))
     }
 
+    /// lower การเรียกฟังก์ชันใน `std/*` (`text`, `io`, `collections`, `os`, `clock`, `net`)
     fn lower_std_call(
         &mut self,
         module: &str,
@@ -3422,6 +3474,7 @@ impl<'m> FnLowerer<'m> {
         Some(())
     }
 
+    /// lower method call ของ `testing.T`, `SlotMap[T]`, `Vec[T]` และ `Map[K, V]`
     fn lower_slotmap_method(
         &mut self,
         base: &Expr,

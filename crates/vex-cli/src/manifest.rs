@@ -21,6 +21,7 @@ pub struct Manifest {
     pub dependencies: BTreeMap<String, PathBuf>,
 }
 
+/// สร้าง `Box<Diagnostic>` ระดับ Error สำหรับข้อผิดพลาดการอ่าน/ตรวจ `vex.toml` และ `vex.lock`
 fn manifest_err(
     code: &'static str,
     kind: &'static str,
@@ -68,6 +69,7 @@ pub fn discover_manifest(start_path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// หัวข้อ `[...]` ปัจจุบันระหว่าง parse `vex.toml` ทีละบรรทัด
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Section {
     Root,
@@ -76,6 +78,7 @@ enum Section {
     Dependency(String),
 }
 
+/// สร้าง `Span` ครอบทั้งบรรทัดสำหรับชี้ตำแหน่ง error ใน manifest
 fn line_span(file: &str, line_no: usize, line_start: usize, line_len: usize) -> Span {
     Span {
         file: file.to_string(),
@@ -86,6 +89,7 @@ fn line_span(file: &str, line_no: usize, line_start: usize, line_len: usize) -> 
     }
 }
 
+/// ตัด comment หลังเครื่องหมาย `#` ออก โดยละเว้น `#` ที่อยู่ภายในสตริง
 fn strip_comment(line: &str) -> &str {
     let mut in_str = false;
     let mut escaped = false;
@@ -107,6 +111,7 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
+/// อ่านค่าสตริงแบบ double-quoted พร้อมถอด escape sequence ที่รองรับ (`\"`, `\\`, `\n`, `\r`, `\t`)
 fn parse_quoted_string(raw: &str, file: &str, span: &Span) -> Result<String, Box<Diagnostic>> {
     let s = raw.trim();
     if s.len() < 2 || !s.starts_with('"') || !s.ends_with('"') {
@@ -163,6 +168,7 @@ fn parse_quoted_string(raw: &str, file: &str, span: &Span) -> Result<String, Box
     Ok(out)
 }
 
+/// อ่านอาร์เรย์ของสตริง `[ "...", "..." ]` แบบ fail-closed
 fn parse_string_array(raw: &str, file: &str, span: &Span) -> Result<Vec<String>, Box<Diagnostic>> {
     let s = raw.trim();
     if s.len() < 2 || !s.starts_with('[') || !s.ends_with(']') {
@@ -224,6 +230,7 @@ fn parse_string_array(raw: &str, file: &str, span: &Span) -> Result<Vec<String>,
     Ok(items)
 }
 
+/// อ่านตาราง inline `{ path = "..." }` ของ dependency โดยไม่อนุญาตคีย์อื่น
 fn parse_dep_inline_table(raw: &str, file: &str, span: &Span) -> Result<String, Box<Diagnostic>> {
     let s = raw.trim();
     if s.len() < 2 || !s.starts_with('{') || !s.ends_with('}') {
@@ -268,6 +275,7 @@ fn parse_dep_inline_table(raw: &str, file: &str, span: &Span) -> Result<String, 
     parse_quoted_string(val, file, span)
 }
 
+/// ตรวจว่าชื่อคีย์ใน `vex.toml` มีเฉพาะ `[A-Za-z0-9_-]` และไม่ว่าง
 fn is_valid_key(key: &str) -> bool {
     !key.is_empty()
         && key
@@ -275,6 +283,7 @@ fn is_valid_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// ตรวจรายชื่อ capability กับ `ALLOWED_CAPABILITIES` ก่อนเพิ่มลงชุดสิทธิ์ที่อนุญาต (`E0240`)
 fn validate_and_insert_caps(
     caps: Vec<String>,
     out: &mut BTreeSet<String>,

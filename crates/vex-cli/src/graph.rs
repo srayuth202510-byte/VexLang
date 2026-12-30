@@ -13,6 +13,7 @@ use crate::{OutputFormat, compile_to_ir, load_and_verify_manifest, modules, rend
 const EXIT_COMPILE_ERROR: u8 = 1;
 const EXIT_SOFTWARE: u8 = 70;
 
+/// โหนดในกราฟ (โมดูลหรือฟังก์ชัน) พร้อมตำแหน่งที่ประกาศ
 #[derive(Debug, Clone)]
 struct GraphNode {
     name: String,
@@ -20,6 +21,7 @@ struct GraphNode {
     span: Span,
 }
 
+/// เส้นเชื่อมในกราฟ (`import` ระหว่างโมดูล หรือ `call` ระหว่างฟังก์ชัน)
 #[derive(Debug, Clone)]
 struct GraphEdge {
     kind: &'static str,
@@ -28,6 +30,7 @@ struct GraphEdge {
     span: Span,
 }
 
+/// แปลง `Span` เป็น JSON object มาตรฐานสำหรับผลลัพธ์ `vex graph`
 fn span_json(span: &Span) -> String {
     format!(
         "{{\"file\":\"{}\",\"line\":{},\"col\":{},\"byte_start\":{},\"byte_end\":{}}}",
@@ -39,6 +42,7 @@ fn span_json(span: &Span) -> String {
     )
 }
 
+/// ค้นหาไฟล์ `.vex` ทั้งหมดภายใต้ path ที่ระบุ โดยข้ามโฟลเดอร์ `target` และโฟลเดอร์ซ่อน
 fn discover_vex_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::io::Error> {
     if root.is_file() {
         out.push(root.to_path_buf());
@@ -61,6 +65,7 @@ fn discover_vex_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::io
     Ok(())
 }
 
+/// แปลงผลลัพธ์กราฟ วงจร และ diagnostics เป็น JSON ตาม schema ของ `D-020`
 fn render_graph_json(
     ok: bool,
     nodes: &[GraphNode],
@@ -116,6 +121,7 @@ fn render_graph_json(
     )
 }
 
+/// จัดรูปแบบผลลัพธ์กราฟเป็นข้อความสำหรับแสดงผลบน terminal
 fn render_graph_text(
     ok: bool,
     nodes: &[GraphNode],

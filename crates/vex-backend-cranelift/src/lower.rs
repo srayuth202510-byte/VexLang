@@ -466,6 +466,7 @@ const fn text_kind_code(kind: TextKind) -> i64 {
     }
 }
 
+/// แปลง `IrType` ที่เป็นค่า scalar ตัวเดียวเป็น Cranelift type (คืน `None` สำหรับ aggregate/void)
 fn scalar_cl_type(ty: IrType, ptr_ty: ClType) -> Option<ClType> {
     match ty {
         IrType::I8 | IrType::U8 | IrType::Bool => Some(types::I8),
@@ -484,11 +485,13 @@ fn scalar_cl_type(ty: IrType, ptr_ty: ClType) -> Option<ClType> {
     }
 }
 
+/// คำนวณ `log2(align)` สำหรับ `MemFlags::with_log2_alignment`
 fn align_shift(align: u32) -> u8 {
     let pow2 = align.max(1).next_power_of_two();
     pow2.trailing_zeros().min(u32::from(u8::MAX)) as u8
 }
 
+/// สร้าง Cranelift `Signature` ของฟังก์ชัน Vex (ขยาย aggregate เป็น pointer/multi-value ตาม ABI)
 fn build_vex_sig<M: Module>(module: &M, func: &IrFunction, ptr_ty: ClType) -> Signature {
     let mut sig = module.make_signature();
     // กรณีคืน Struct หรือ Result ใช้ hidden sret pointer เป็นพารามิเตอร์ตัวแรก
@@ -530,6 +533,7 @@ fn build_vex_sig<M: Module>(module: &M, func: &IrFunction, ptr_ty: ClType) -> Si
     sig
 }
 
+/// สร้าง Cranelift `Signature` ของฟังก์ชัน `extern "C"` (รองรับ C calling convention และ variadic)
 fn build_extern_sig<M: Module>(
     module: &M,
     ext: &vex_ir::IrExternFn,
@@ -571,6 +575,7 @@ fn build_extern_sig<M: Module>(
     Ok(sig)
 }
 
+/// ประกาศสัญลักษณ์ runtime helper (`__vex_*`) ทั้งหมดลงใน `module`
 fn declare_runtime_helpers<M: Module>(
     module: &mut M,
     ptr_ty: ClType,
@@ -954,6 +959,7 @@ fn declare_runtime_helpers<M: Module>(
     })
 }
 
+/// ลงทะเบียน string literal หรือ byte slice คงที่ลง data section แบบไม่ซ้ำ
 fn intern_rodata<M: Module>(
     module: &mut M,
     cache: &mut BTreeMap<Vec<u8>, DataId>,
@@ -986,6 +992,7 @@ fn intern_rodata<M: Module>(
     Ok(data_id)
 }
 
+/// สถานะตัวแปลงคำสั่ง Vex IR ของฟังก์ชันหนึ่งตัวเป็น Cranelift IR
 struct FnLowerer<'a, 'b, M: Module> {
     module: &'a mut M,
     ir: &'a IrModule<Verified>,
@@ -1005,6 +1012,7 @@ struct FnLowerer<'a, 'b, M: Module> {
 }
 
 impl<M: Module> FnLowerer<'_, '_, M> {
+    /// ค้นหานิยาม `IrStruct` ตาม `StructId` (fail-closed ด้วย `E0401`)
     fn struct_def(&self, id: StructId, span: &Span) -> Result<&IrStruct, Box<Diagnostic>> {
         self.ir.structs().get(id.0 as usize).ok_or_else(|| {
             backend_err(
@@ -1015,6 +1023,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         })
     }
 
+    /// ค้นหานิยาม `IrResult` ตาม `ResultId` (fail-closed ด้วย `E0401`)
     fn result_def(&self, id: ResultId, span: &Span) -> Result<&IrResult, Box<Diagnostic>> {
         self.ir.results().get(id.0 as usize).ok_or_else(|| {
             backend_err(
@@ -1025,6 +1034,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         })
     }
 
+    /// ค้นหานิยาม `IrEnum` ตาม `EnumId` (fail-closed ด้วย `E0401`)
     fn enum_def(&self, id: EnumId, span: &Span) -> Result<&IrEnum, Box<Diagnostic>> {
         self.ir.enums().get(id.0 as usize).ok_or_else(|| {
             backend_err(
@@ -1035,6 +1045,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         })
     }
 
+    /// ดึงค่า `LoweredVal` ที่ผูกไว้กับ `ValueId`
     fn val(&self, id: ValueId, span: &Span) -> Result<LoweredVal, Box<Diagnostic>> {
         self.values.get(&id).copied().ok_or_else(|| {
             backend_err(
@@ -1045,6 +1056,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         })
     }
 
+    /// ดึงค่า scalar เดี่ยวของ `ValueId` (คืน `E0401` เมื่อไม่ใช่ `Scalar`)
     fn scalar(&self, id: ValueId, span: &Span) -> Result<ClValue, Box<Diagnostic>> {
         match self.val(id, span)? {
             LoweredVal::Scalar(v) => Ok(v),
@@ -1056,6 +1068,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         }
     }
 
+    /// ดึงคู่ `(ptr, len)` ของค่า `str` หรือ `[]T`
     fn str_pair(&self, id: ValueId, span: &Span) -> Result<(ClValue, ClValue), Box<Diagnostic>> {
         match self.val(id, span)? {
             LoweredVal::Str(p, l) => Ok((p, l)),
@@ -1067,6 +1080,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         }
     }
 
+    /// ดึง Cranelift `Block` ที่ตรงกับ `BlockId`
     fn get_block(&self, id: BlockId, span: &Span) -> Result<ClBlock, Box<Diagnostic>> {
         self.blocks.get(&id).copied().ok_or_else(|| {
             backend_err(
@@ -1077,6 +1091,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         })
     }
 
+    /// แปลงพารามิเตอร์ stack slots, instructions และ terminators ของทุก basic block แล้ว seal blocks
     fn lower_body(&mut self) -> Result<(), Box<Diagnostic>> {
         // สร้าง Cranelift block ครบทุกอันก่อนเพื่อให้ branch ข้ามไปข้างหน้า/ย้อนกลับได้
         for blk in &self.func.blocks {
@@ -1156,6 +1171,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         Ok(())
     }
 
+    /// คืน `(ptr, len)` ของข้อมูล rodata ที่ intern ไว้
     fn rodata_ptr_and_len(
         &mut self,
         bytes: &[u8],
@@ -1169,6 +1185,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         Ok((ptr, len_val))
     }
 
+    /// คัดลอกหน่วยความจำขนาด `size` ไบต์แบบคงที่ (8/4/2/1 ไบต์ตามลำดับ)
     fn emit_copy_bytes(&mut self, src: ClValue, dst: ClValue, size: u32) {
         let flags = MemFlags::new();
         let mut off: i32 = 0;
@@ -1197,6 +1214,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         }
     }
 
+    /// โหลดค่าชนิด `ty` จากตำแหน่งหน่วยความจำ `ptr`
     fn emit_load_ty(
         &mut self,
         ptr: ClValue,
@@ -1262,6 +1280,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         }
     }
 
+    /// เก็บค่า `LoweredVal` ชนิด `ty` ลงตำแหน่งหน่วยความจำ `ptr`
     fn emit_store_ty(
         &mut self,
         ptr: ClValue,
@@ -1304,6 +1323,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         }
     }
 
+    /// สร้างคำสั่ง `return` ค่าศูนย์/dummy ใช้เมื่อเกิด panic เพื่อออกจากฟังก์ชันอย่างปลอดภัย
     fn emit_zero_return(&mut self) {
         match self.func.ret {
             IrType::Void | IrType::Struct(_) | IrType::Result(_) | IrType::Enum(_) => {
@@ -1329,6 +1349,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         }
     }
 
+    /// เรียก `__vex_panic` พร้อมตำแหน่งซอร์ส แล้วออกจากฟังก์ชันทันทีด้วย `emit_zero_return`
     fn emit_panic_and_abort(
         &mut self,
         code: &str,
@@ -1367,6 +1388,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         Ok(())
     }
 
+    /// ตรวจเงื่อนไข runtime `ok_cond`: หากเป็นจริงให้ไปต่อ มิฉะนั้นเรียก `__vex_panic` แล้ว abort
     fn emit_check_or_continue(
         &mut self,
         cond_panic: ClValue,
@@ -1419,6 +1441,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         Ok(())
     }
 
+    /// ขยายค่าจำนวนเต็ม/bool ให้เป็น `I64` สำหรับส่งให้ helper พิมพ์/debug
     fn widen_to_i64(&mut self, v: ClValue) -> ClValue {
         if self.ptr_ty == types::I64 {
             v
@@ -1445,6 +1468,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         }
     }
 
+    /// แปลงคำสั่ง Vex IR หนึ่งคำสั่งเป็นคำสั่ง Cranelift
     fn lower_inst(&mut self, inst: &IrInst) -> Result<(), Box<Diagnostic>> {
         let lowered = match &inst.kind {
             IrInstKind::ConstInt { ty, bits } => {
@@ -3197,6 +3221,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         Ok(())
     }
 
+    /// lower การคำนวณ binary พร้อม checked overflow / division-by-zero trap ในโหมด dev
     fn lower_binop(
         &mut self,
         op: BinOpKind,
@@ -3353,6 +3378,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         }
     }
 
+    /// lower การเปรียบเทียบจำนวนเต็ม ทศนิยม bool pointer และ `str`
     fn lower_cmp(
         &mut self,
         op: CmpOp,
@@ -3410,6 +3436,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         }
     }
 
+    /// lower explicit cast ระหว่างชนิด scalar และ pointer
     fn lower_cast(
         &mut self,
         from: IrType,
@@ -3490,6 +3517,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         }
     }
 
+    /// lower การเรียกฟังก์ชันภาษา Vex พร้อมเช็กสถานะ `__vex_panicked()` หลังกลับจาก callee
     fn lower_vex_call(
         &mut self,
         func_id: FuncId,
@@ -3595,6 +3623,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         })
     }
 
+    /// lower การเรียกฟังก์ชัน `extern "C"` พร้อมขยาย varargs ตาม C ABI
     fn lower_extern_call(
         &mut self,
         extern_id: ExternId,
@@ -3657,6 +3686,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         }
     }
 
+    /// lower built-in `dbg(expr)` โดยเรียก helper `__vex_dbg_*` ตามชนิดและคืนค่าเดิม
     fn lower_dbg_print(
         &mut self,
         label_id: vex_ir::StringId,
@@ -3783,6 +3813,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         Ok(orig)
     }
 
+    /// lower terminator (`Br`, `CondBr`, `Ret`, `Panic`) ของ basic block
     fn lower_terminator(&mut self, term: &IrTerminator) -> Result<(), Box<Diagnostic>> {
         match term {
             IrTerminator::Br { target, span } => {

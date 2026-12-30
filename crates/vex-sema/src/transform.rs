@@ -69,6 +69,7 @@ pub(crate) fn substitute_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeE
     }
 }
 
+/// แทนที่ type parameter ใน expression ด้วย concrete `TypeExpr` จากตาราง `subst`
 fn substitute_expr(expr: &Expr, subst: &BTreeMap<String, TypeExpr>) -> Expr {
     let kind = match &expr.kind {
         ExprKind::Ident(_)
@@ -173,6 +174,7 @@ fn substitute_expr(expr: &Expr, subst: &BTreeMap<String, TypeExpr>) -> Expr {
     }
 }
 
+/// แทนที่ type parameter ในทุกคำสั่งของบล็อก
 fn substitute_block(block: &Block, subst: &BTreeMap<String, TypeExpr>) -> Block {
     Block {
         stmts: block
@@ -184,6 +186,7 @@ fn substitute_block(block: &Block, subst: &BTreeMap<String, TypeExpr>) -> Block 
     }
 }
 
+/// แทนที่ type parameter ในคำสั่งหนึ่งคำสั่ง
 fn substitute_stmt(stmt: &Stmt, subst: &BTreeMap<String, TypeExpr>) -> Stmt {
     match stmt {
         Stmt::ShortVarDecl { name, value, span } => Stmt::ShortVarDecl {
@@ -302,6 +305,7 @@ fn map_match_blocks(m: MatchStmt, f: impl Fn(Block) -> Block) -> MatchStmt {
     }
 }
 
+/// แทนที่ type parameter ในเงื่อนไขและทุกแขนงของ `if`/`else if`/`else`
 fn substitute_if(if_stmt: &IfStmt, subst: &BTreeMap<String, TypeExpr>) -> IfStmt {
     IfStmt {
         cond: substitute_expr(&if_stmt.cond, subst),
@@ -366,6 +370,7 @@ pub(crate) struct Rewrites {
 }
 
 impl Rewrites {
+    /// สร้างตาราง rewrite ว่างสำหรับหนึ่งรอบการตรวจฟังก์ชัน
     pub(crate) fn new() -> Self {
         Self {
             calls: Vec::new(),
@@ -376,6 +381,7 @@ impl Rewrites {
         }
     }
 
+    /// ล้างรายการ rewrite ของฟังก์ชันก่อนหน้าเพื่อนำกลับมาใช้ใหม่
     pub(crate) fn clear(&mut self) {
         self.calls.clear();
         self.literals.clear();
@@ -384,6 +390,7 @@ impl Rewrites {
     }
 }
 
+/// ปรับแก้ expression ตามตาราง rewrite (เช่น ชื่อ specialization และ `EnumVariant`)
 fn rewrite_expr(expr: Expr, rw: &Rewrites) -> Expr {
     if let ExprKind::GenericStructLit {
         fields,
@@ -539,6 +546,7 @@ fn rewrite_expr(expr: Expr, rw: &Rewrites) -> Expr {
     }
 }
 
+/// ปรับแก้ทุกคำสั่งในบล็อกและแทรก `rw.ensures` ก่อน `Stmt::Return` ทุกจุด
 fn rewrite_block(block: Block, rw: &Rewrites) -> Block {
     let mut stmts = Vec::with_capacity(block.stmts.len());
     for stmt in block.stmts {
@@ -553,6 +561,7 @@ fn rewrite_block(block: Block, rw: &Rewrites) -> Block {
     }
 }
 
+/// ปรับแก้คำสั่งหนึ่งคำสั่งตามตาราง rewrite
 fn rewrite_stmt(stmt: Stmt, rw: &Rewrites) -> Stmt {
     match stmt {
         Stmt::ShortVarDecl { name, value, span } => Stmt::ShortVarDecl {
@@ -650,6 +659,7 @@ fn rewrite_stmt(stmt: Stmt, rw: &Rewrites) -> Stmt {
     }
 }
 
+/// ปรับแก้เงื่อนไขและทุกแขนงของ `if`/`else if`/`else`
 fn rewrite_if(if_stmt: IfStmt, rw: &Rewrites) -> IfStmt {
     IfStmt {
         cond: rewrite_expr(if_stmt.cond, rw),

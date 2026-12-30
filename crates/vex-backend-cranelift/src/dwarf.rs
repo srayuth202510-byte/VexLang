@@ -156,6 +156,7 @@ pub(crate) fn emit_debug_line(object: &mut Object<'static>, funcs: &[FuncLineInf
     }
 }
 
+/// เข้ารหัสจำนวนเต็มไม่ติดเครื่องหมายแบบ ULEB128 สำหรับตาราง DWARF `.debug_line`
 fn push_uleb128(out: &mut Vec<u8>, mut value: u64) {
     loop {
         let mut byte = (value & 0x7f) as u8;
@@ -170,6 +171,7 @@ fn push_uleb128(out: &mut Vec<u8>, mut value: u64) {
     }
 }
 
+/// เข้ารหัสจำนวนเต็มติดเครื่องหมายแบบ SLEB128 สำหรับค่า line offset ใน DWARF `.debug_line`
 fn push_sleb128(out: &mut Vec<u8>, mut value: i64) {
     loop {
         let byte = (value & 0x7f) as u8;

@@ -311,6 +311,7 @@ pub enum TraceEventKind {
 }
 
 impl TraceEventKind {
+    /// แปลงชนิด trace event เป็นรหัส `u8` สำหรับส่งข้ามไปยัง runtime/ABI
     #[must_use]
     pub const fn as_u8(self) -> u8 {
         match self {
@@ -320,6 +321,7 @@ impl TraceEventKind {
         }
     }
 
+    /// คืนชื่อชนิด trace event สำหรับรายงาน JSON
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -407,6 +409,7 @@ pub enum TextKind {
 }
 
 impl TextKind {
+    /// คืน `IrType` ที่สอดคล้องกับค่าที่แปลงแล้วสำหรับส่งเข้า runtime
     #[must_use]
     pub const fn ir_type(self) -> IrType {
         match self {
