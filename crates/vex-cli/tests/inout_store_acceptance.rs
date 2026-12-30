@@ -1,4 +1,5 @@
-//! Acceptance tests ของ `D-033`: เก็บค่าจากพารามิเตอร์อื่นลงใน slice ต้องประกาศ `inout`
+//! Acceptance tests ของ `D-033`/`D-034`: เก็บค่าจากพารามิเตอร์อื่นลงใน slice หรือผ่าน pointer ต้องประกาศ `inout`
+//! และการส่งช่วงของ slice เป็น `inout`
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -118,6 +119,8 @@ fn storing_another_parameter_needs_inout() {
         "func f(b []str, a []str) { b[0] = first(a) }\nfunc first(a []str) str { return a[0] }",
         "func f(b []str, s str) { p := &b[0]\n unsafe { *p = s } }",
         "func f(b []str, s str) { p := &b\n unsafe { (*p)[0] = s } }",
+        "func f(p *mut str, s str) { unsafe { *p = s } }",
+        "func f(b []str, s str) { var t str = \"\"\n p := &t\n unsafe { *p = s }\n b[0] = t }",
         "func f(p P, s str) { p.b[0] = s }",
         "func f(p P) { p.b[0] = p.s }",
         "func f(p P) { q := p\n q.b[0] = q.s }",
@@ -164,6 +167,46 @@ fn inout_moves_the_check_to_the_caller() {
 }
 
 #[test]
+fn inout_pointers_are_checked_at_the_call() {
+    let dir = TempDir::new("pointer");
+    let set = "func set(inout p *mut str, s str) { unsafe { *p = s } }";
+    dir.expect_error(&program(set, "var q = &o[0]\n set(inout q, s)"), "E0209");
+    dir.expect_output(
+        &program(set, "var q = &o[0]\n set(inout q, \"x\")\n var r = &i[1]\n set(inout r, s)\n io.println(i[1])"),
+        "new\nxab\n",
+    );
+}
+
+#[test]
+fn passes_ranges_as_inout() {
+    let dir = TempDir::new("range");
+    let funcs = "func fill[T](inout b []T, v T) { for var k usize = 0; k < b.len; k = k + usize(1) { b[k] = v } }\nfunc two(inout a []str, b []str) { a[0] = b[0] }\nfunc txt(inout s str) { s = \"\" }\nfunc drop_it(inout b []str) { b = b[1:] }";
+    dir.expect_output(
+        &program(
+            funcs,
+            "var n []i64 = arena_alloc(4)\n fill(inout n[1:3], 7)\n fill(inout n[1:][2:], 5)\n io.println(n[0], n[1], n[2], n[3])\n fill(inout o[1:], \"x\")\n fill(inout i[0:1], s)\n drop_it(inout o[0:2])\n io.println(o.len, i[0])",
+        ),
+        "0775\n3new\ncxx\n",
+    );
+    for (call, code) in [
+        ("fill(inout o[1:], s)", "E0209"),
+        ("two(inout o[0:1], o[1:])", "E0204"),
+        ("c := o\n fill(inout c[0:1], \"x\")", "E0205"),
+        ("var t str = \"abc\"\n txt(inout t[0:1])", "E0205"),
+        ("fill(inout o[0:true], \"x\")", "E0202"),
+    ] {
+        dir.expect_error(&program(funcs, call), code);
+    }
+    dir.expect_error(
+        &program(
+            &format!("{funcs}\nfunc f(b []str) {{ fill(inout b[0:1], \"x\") }}"),
+            "",
+        ),
+        "E0205",
+    );
+}
+
+#[test]
 fn everyday_functions_do_not_need_inout() {
     let dir = TempDir::new("accept");
     for (funcs, call, stdout) in [
@@ -190,7 +233,7 @@ fn everyday_functions_do_not_need_inout() {
         ),
         // slice ชั่วคราวของฟังก์ชันเองเก็บค่าจากพารามิเตอร์หลายตัวได้
         (
-            "func f(a str, b str, rows []str) {\n @arena(256) {\n var t []str = arena_alloc(3)\n t[0] = a\n t[1] = b\n t[2] = rows[0]\n t[0] = t[1]\n u := t\n u[1] = a\n var n [][]str = arena_alloc(2)\n n[0] = rows\n n[1] = rows\n io.println(t[0], t[1], t[2], n[0][1])\n }\n }",
+            "func f(a str, b str, rows []str) {\n @arena(256) {\n var t []str = arena_alloc(3)\n t[0] = a\n t[1] = b\n t[2] = rows[0]\n t[0] = t[1]\n u := t\n u[1] = a\n var n [][]str = arena_alloc(2)\n n[0] = rows\n n[1] = t\n io.println(t[0], t[1], t[2], n[0][1])\n }\n }",
             "f(\"1\", s, o)",
             "new1ca\ncab\n",
         ),
@@ -199,6 +242,12 @@ fn everyday_functions_do_not_need_inout() {
             "func f(b []str, k str) {\n @arena(64) {\n q := P { b: arena_alloc(1), s: b[0] }\n q.b[0] = k\n io.println(q.b[0], q.s)\n }\n }",
             "f(o, s)",
             "newc\ncab\n",
+        ),
+        // struct ที่ห่อ `b` ไว้ยังชี้ `b` ตัวเดิม
+        (
+            "func f(b []str) { w := P { b: b, s: \"\" }\n w.b[0] = b[1] }",
+            "f(o)",
+            "aab\n",
         ),
         (
             "func f(p P) { p.b[0] = p.b[1] }",

@@ -1822,6 +1822,25 @@ impl Checker {
         }
     }
 
+    /// อาร์กิวเมนต์ `inout` คือ place ที่แก้ได้ หรือช่วงของ `[]T` ที่แก้ได้ ซึ่งส่งผ่านตัวแปรชั่วคราว (`D-034`)
+    fn check_inout_arg(&mut self, expr: &Expr) -> Option<Type> {
+        let ExprKind::Slice { base, .. } = &expr.kind else {
+            return self.check_assign_target(expr);
+        };
+        let base_ty = self.check_inout_arg(base)?;
+        if base_ty == Type::Str {
+            self.emit(
+                "E0205",
+                "assign_to_immutable",
+                expr.span.clone(),
+                "cannot pass a range of `str` as `inout`: text is read-only",
+                "ส่งช่วงของ `str` เป็น `inout` ไม่ได้ เพราะข้อความแก้ไขไม่ได้",
+            );
+            return None;
+        }
+        self.check_expr(expr, None)
+    }
+
     fn check_assign_target(&mut self, target: &Expr) -> Option<Type> {
         let is_supported_place = matches!(
             target.kind,
@@ -3350,7 +3369,7 @@ impl Checker {
                 // อาร์กิวเมนต์ `inout` ต้องเป็น mutable place (ป้องกัน *const laundering และการแก้ไข `:=`)
                 if !sig.is_extern && arg.mode == ParamMode::Inout && param_mode == ParamMode::Inout
                 {
-                    if let Some(actual_ty) = self.check_assign_target(&arg.expr)
+                    if let Some(actual_ty) = self.check_inout_arg(&arg.expr)
                         && &actual_ty != expected_ty
                     {
                         self.emit_type_mismatch(&arg.expr, expected_ty, &actual_ty);
@@ -3434,7 +3453,7 @@ impl Checker {
                 }
             }
             let actual = if p.mode == ParamMode::Inout && arg.mode == ParamMode::Inout {
-                self.check_assign_target(&arg.expr)
+                self.check_inout_arg(&arg.expr)
             } else if expected_concrete.is_some() {
                 self.check_expr(&arg.expr, expected_concrete.as_ref())
             } else {

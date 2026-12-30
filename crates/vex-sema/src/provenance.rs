@@ -1,12 +1,26 @@
-//! ที่มาของค่าภายในฟังก์ชันเดียว: ค่ามาจากพารามิเตอร์หรือการจองครั้งไหน และอยู่ลึกกี่ชั้น (`D-033`)
+//! ที่มาของค่าภายในฟังก์ชันเดียว: ชี้หน่วยความจำของใคร อยู่นานแค่ไหน และอยู่ลึกกี่ชั้น (`BUG-029`, `D-033`)
 //!
-//! ใช้ตอบสองคำถามตอน `b[0] = s`: หน่วยความจำที่เขียนลงไปเป็นของพารามิเตอร์ใด และ `s` มาจากที่ใด
+//! ใช้ตอบสองคำถามตอน `b[0] = s`: หน่วยความจำที่เขียนลงไปอยู่นานแค่ไหนและเป็นของพารามิเตอร์ใด
+//! และ `s` มาจากที่ใด
 
 use std::collections::BTreeSet;
+
+use crate::types::Type;
 
 /// เกินจำนวนนี้ถือว่าไม่รู้ตำแหน่งแน่ชัด (กันชนิดที่อ้างถึงตัวเองทำให้เส้นทางยาวไม่จบในลูป)
 const MAX_STEPS: usize = 6;
 const MAX_SKIP: u8 = 6;
+
+/// อายุของหน่วยความจำ: `0` = ของผู้เรียกหรืออยู่ตลอดโปรแกรม, `d + 1` = หมดอายุเมื่อ scope ลำดับ `d` จบ
+///
+/// ค่าน้อยอยู่นานกว่า
+pub(crate) type Reach = usize;
+
+/// ไม่ได้ชี้หน่วยความจำใด
+pub(crate) const REACH_NONE: Reach = usize::MAX;
+
+/// รากของค่าที่ตามไม่ได้ เช่น ชื่อที่ประกาศในบล็อกย่อยที่จบไปแล้ว ถือว่าอยู่ตลอดโปรแกรม (`P1`)
+pub(crate) const UNKNOWN: &str = "memory of unknown origin";
 
 /// รากของ `os.args()` ซึ่งเป็นอาร์เรย์ชุดเดียวตลอดโปรแกรม
 pub(crate) const OS_ARGS: &str = "os.args()";
@@ -22,27 +36,42 @@ pub(crate) enum Step {
 pub(crate) struct Source {
     /// ต้องอ่านผ่านหน่วยความจำอีกกี่ชั้นจึงจะถึงค่านี้ (`n[0] = b` ทำให้ `n` มี `b` ที่ชั้น 1)
     skip: u8,
-    /// ชื่อพารามิเตอร์, `OS_ARGS` หรือ `#ตำแหน่ง` ของการจองในฟังก์ชัน
+    /// ชื่อพารามิเตอร์, `OS_ARGS`, `UNKNOWN`, `#ตำแหน่ง` ของการจอง หรือ `&ตัวแปร` (ดู `address_of`)
     pub(crate) root: String,
     path: Vec<Step>,
     /// ค่าอาจเป็นส่วนใดก็ได้ของ `path`
     vague: bool,
     /// ค่านี้ชี้หน่วยความจำที่เก็บค่าซึ่งมีอายุได้ เช่น `[]str` แต่ไม่ใช่ `str`
     memory: bool,
+    /// อายุของหน่วยความจำนั้น; สิ่งที่อ่านออกมาอยู่นานอย่างน้อยเท่ากัน
+    reach: Reach,
+    /// ชนิดของค่า ใช้แยกฟิลด์ของ struct ออกจาก struct ที่ห่อค่านี้อยู่ (`None` = ไม่รู้)
+    ty: Option<Type>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Sources(BTreeSet<Source>);
 
 impl Sources {
-    pub(crate) fn root(name: &str, memory: bool) -> Self {
+    pub(crate) fn root(name: &str, ty: Option<Type>, memory: bool, reach: Reach) -> Self {
         Self(BTreeSet::from([Source {
             skip: 0,
             root: name.to_string(),
             path: Vec::new(),
             vague: false,
             memory,
+            reach,
+            ty,
         }]))
+    }
+
+    pub(crate) fn unknown() -> Self {
+        Self::root(UNKNOWN, None, true, 0)
+    }
+
+    /// `&name` ของตัวแปรใน scope ลำดับ `depth`
+    pub(crate) fn address_of(name: &str, depth: usize, ty: Option<Type>) -> Self {
+        Self::root(&format!("&{depth}:{name}"), ty, true, depth + 1)
     }
 
     fn map(self, f: impl FnMut(Source) -> Source) -> Self {
@@ -60,19 +89,48 @@ impl Sources {
         self.0.len() != before
     }
 
-    /// `x[i]`, `*x`
-    pub(crate) fn element(self) -> Self {
-        self.map(|s| s.step(Step::Elem))
+    /// `x[i]`, `*x` เมื่อ `x` มีชนิด `from` และผลมีชนิด `to`
+    pub(crate) fn element(self, from: Option<&Type>, to: Option<&Type>) -> Self {
+        self.map(|mut s| {
+            if s.skip > 0 {
+                s.skip -= 1;
+                return s;
+            }
+            s.vague |= from.is_none() || s.ty.as_ref() != from;
+            s.push(Step::Elem, to)
+        })
     }
 
-    /// `x.name`
-    pub(crate) fn field(self, name: &str) -> Self {
-        self.map(|s| {
-            if s.skip == 0 {
-                s.step(Step::Field(name.to_string()))
-            } else {
-                s
+    /// `x.name` เมื่อ `x` มีชนิด `from` และผลมีชนิด `to`
+    pub(crate) fn field(self, name: &str, from: Option<&Type>, to: Option<&Type>) -> Self {
+        self.map(|mut s| {
+            // ค่าที่ชนิดไม่ตรงกับ `x` คือสิ่งที่เก็บไว้ใน `x` จึงยังเป็นค่าเดิมหลังอ่านฟิลด์
+            if s.skip > 0 || s.ty.is_some() && from.is_some() && s.ty.as_ref() != from {
+                return s;
             }
+            s.vague |= s.ty.is_none() || from.is_none();
+            s.push(Step::Field(name.to_string()), to)
+        })
+    }
+
+    /// แปลงชนิด pointer: ชนิดเดิมใช้ตามต่อไม่ได้
+    pub(crate) fn untyped(self) -> Self {
+        self.map(|mut s| {
+            if s.skip == 0 {
+                s.ty = None;
+                s.vague = true;
+            }
+            s
+        })
+    }
+
+    /// เติมชนิดที่รู้จากการประกาศตัวแปรให้การจองที่ชนิดขึ้นกับบริบท
+    pub(crate) fn typed(self, ty: Option<&Type>) -> Self {
+        self.map(|mut s| {
+            if s.skip == 0 && !s.vague && s.ty.is_none() {
+                s.ty = ty.cloned();
+            }
+            s
         })
     }
 
@@ -88,12 +146,19 @@ impl Sources {
 
     /// ค่าที่ฟังก์ชันอาจคืนเมื่อรับค่านี้ไป; `plain` คือรู้ว่ามีหน่วยความจำชั้นเดียว
     pub(crate) fn returned(self, plain: bool) -> Self {
-        let mut out = self.clone().map(|mut s| {
-            s.skip = 0;
-            s.vague |= !plain;
-            s
-        });
-        out.absorb(&self);
+        let mut out = Self::default();
+        for s in self.0 {
+            // สิ่งที่อยู่ลึกกว่าอาจถูกหยิบขึ้นมาที่ชั้นใดก็ได้
+            for skip in 0..=s.skip {
+                let mut found = s.clone();
+                found.skip = skip;
+                if !plain {
+                    found.vague = true;
+                    found.ty = None;
+                }
+                let _ = out.0.insert(found);
+            }
+        }
         out
     }
 
@@ -120,6 +185,11 @@ impl Sources {
         )
     }
 
+    /// อายุที่ยืนที่สุดในบรรดาหน่วยความจำเหล่านี้
+    pub(crate) fn reach(&self) -> Option<Reach> {
+        self.0.iter().map(|s| s.reach).min()
+    }
+
     /// `values` ถูกเขียนลงใน `memory` แล้ว: ถ้าค่านี้มองเห็นหน่วยความจำนั้น คืนสิ่งที่อ่านเจอเพิ่ม
     pub(crate) fn after_store(&self, memory: &Self, values: &Self) -> Self {
         let mut out = Self::default();
@@ -135,15 +205,20 @@ impl Sources {
 }
 
 impl Source {
-    fn step(mut self, step: Step) -> Self {
-        if step == Step::Elem && self.skip > 0 {
-            self.skip -= 1;
-        } else if self.path.len() < MAX_STEPS {
+    fn push(mut self, step: Step, ty: Option<&Type>) -> Self {
+        self.ty = ty.cloned();
+        if self.path.len() < MAX_STEPS {
             self.path.push(step);
         } else {
             self.vague = true;
         }
         self
+    }
+
+    /// ตัวแปรที่หน่วยความจำนี้เป็นที่เก็บของมันเอง (`p := &x`) คืนลำดับ scope และชื่อ
+    pub(crate) fn variable(&self) -> Option<(usize, &str)> {
+        let (depth, name) = self.root.strip_prefix('&')?.split_once(':')?;
+        Some((depth.parse().ok()?, name))
     }
 
     /// ค่าที่อ่านเจอหลังเขียนลง `target` อยู่ลึกกี่ชั้นเมื่อเริ่มจากค่านี้
@@ -164,12 +239,14 @@ impl Source {
     /// หน่วยความจำที่อ่านออกมาอีกชั้น (`n[i]`) มีได้หลายก้อนที่อายุต่างกัน จึงยืนยันไม่ได้
     pub(crate) fn already_holds(&self, value: &Self) -> bool {
         !self.vague
-            && !value.vague
             && !self.path.contains(&Step::Elem)
             && self.root == value.root
             && value
                 .path
                 .strip_prefix(self.path.as_slice())
-                .is_some_and(|rest| matches!(rest.first(), None | Some(Step::Elem)))
+                .is_some_and(|rest| match rest.first() {
+                    None => !value.vague,
+                    Some(step) => *step == Step::Elem,
+                })
     }
 }

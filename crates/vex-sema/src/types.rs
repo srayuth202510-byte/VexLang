@@ -49,7 +49,7 @@ impl CheckOptions {
 }
 
 /// ชนิดข้อมูลระดับภาษา Vex ใน Phase 1–2 (`docs/spec/02-safety.md` §3)
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Type {
     I8,
     I16,

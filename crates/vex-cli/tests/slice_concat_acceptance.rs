@@ -209,7 +209,7 @@ fn slices_keep_arena_secret_and_exclusivity_rules() {
         ("out = arena_str(\"ab\")[0:1]", "E0209"),
         ("out = arena_str(\"a\", 1)", "E0209"),
         ("copy(inout buf, buf[1:])", "E0204"),
-        ("set(inout buf[0:2])", "E0205"),
+        ("set(inout out[0:0])", "E0205"),
         ("buf[0:2] = buf", "E0151"),
         ("_ = buf[0:true]", "E0202"),
         ("_ = buf[\"a\":]", "E0202"),

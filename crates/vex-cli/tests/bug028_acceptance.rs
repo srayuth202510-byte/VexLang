@@ -1,4 +1,5 @@
-//! Acceptance tests ของ `BUG-028`: ค่าจาก `@arena` ชั้นในหลุดออกไปผ่านชื่ออื่นของหน่วยความจำชั้นนอก
+//! Acceptance tests ของ `BUG-028`/`BUG-029`: ค่าจาก `@arena` ชั้นในหลุดออกไปผ่านชื่ออื่นของหน่วยความจำชั้นนอก
+//! และ slice ที่เก็บของหลายอายุปนกันต้องใช้ได้
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -77,6 +78,15 @@ type P struct {{
     b []str
 }}
 
+type Q struct {{
+    b []str
+    s str
+}}
+
+type W struct {{
+    n [][]str
+}}
+
 type E enum {{
     None
     Some([]str)
@@ -86,6 +96,8 @@ func id(b []str) []str {{ return b }}
 func wrap(b []str) Result[[]str, str] {{ return Ok(b) }}
 func put(inout b []str, s str) {{ b[0] = s }}
 func set(inout a []str, b []str) {{ a = b }}
+func row(n [][]str) []str {{ return n[0] }}
+func pull(inout t []str, n [][]str) {{ t = n[0] }}
 func keep(inout n [][]str, b []str) {{ n[0] = b }}
 
 pub func main() i32 {{
@@ -132,6 +144,17 @@ fn rejects_storing_inner_arena_values_through_any_alias() {
         "var n [][]str = arena_alloc(1)\n m := n\n n[0] = o\n m[0][0] = NEW".to_string(),
         "var n [][]str = arena_alloc(1)\n keep(inout n, o)\n n[0][0] = NEW".to_string(),
         "a := os.args()\n a[0] = NEW".to_string(),
+        // ของชั้นนอกที่เก็บปนกับของชั้นในยังเขียนทะลุไปไม่ได้
+        "var n [][]str = arena_alloc(2)\n n[0] = o\n n[1] = arena_alloc(1)\n n[0][0] = NEW".to_string(),
+        "var n [][]str = arena_alloc(1)\n n[0] = o\n r := row(n)\n r[0] = NEW".to_string(),
+        "var n [][]str = arena_alloc(1)\n n[0] = o\n var r []str = arena_alloc(1)\n pull(inout r, n)\n r[0] = NEW"
+            .to_string(),
+        "var ps []P = arena_alloc(1)\n ps[0].b = o\n ps[0].b[0] = NEW".to_string(),
+        // เขียนผ่านฟิลด์ของ struct ที่ห่อ `n` อยู่ คือเขียนลง `n` ตัวเดิม
+        "var n [][]str = arena_alloc(1)\n w := W{n: n}\n w.n[0] = o\n n[0][0] = NEW".to_string(),
+        "var c []str = arena_alloc(1)\n p := &c\n unsafe { *p = o }\n c[0] = NEW".to_string(),
+        "var t str = \"\"\n p := &t\n unsafe { *p = NEW }\n o[0] = t".to_string(),
+        "var c []str = o[1:]\n put(inout c[0:1], NEW)".to_string(),
         // รอบที่สองของลูปเห็นสิ่งที่รอบแรกตั้งไว้
         format!("{fresh}\n for var i i64 = 0; i < 2; i = i + 1 {{\n c[0] = NEW\n c = o\n }}"),
         "var s str = \"\"\n for var i i64 = 0; i < 2; i = i + 1 {\n o[0] = s\n s = NEW\n }"
@@ -157,6 +180,19 @@ fn accepts_writes_that_stay_inside_their_arena() {
                 "var c []str = arena_alloc(1)\n c[0] = {new}\n d := c\n d[0] = {new}\n put(inout c, d[0])\n io.println(d[0])"
             ),
             "new\nold one\n",
+        ),
+        // `BUG-029`: เก็บ slice ชั้นนอกและชั้นในไว้ด้วยกันได้ และเขียนลงตัวชั้นในได้
+        (
+            format!(
+                "var i []str = arena_alloc(1)\n var n [][]str = arena_alloc(3)\n n[0] = o\n n[1] = i\n m := n\n m[2] = i\n i[0] = {new}\n io.println(n[2][0], n[0][0])"
+            ),
+            "newold\nold one\n",
+        ),
+        (
+            format!(
+                "var ps []Q = arena_alloc(2)\n ps[0].b = o\n ps[1].s = {new}\n io.println(ps[1].s, ps[0].b[0])"
+            ),
+            "newold\nold one\n",
         ),
         // `c` ถูกชี้ไปที่อื่นก่อนเขียน จึงไม่ถึง `o` แล้ว
         (

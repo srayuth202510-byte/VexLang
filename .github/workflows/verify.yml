@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: verify-${{ github.ref }}
-  # commit บน main ต้องมีผลครบทุกตัว จึงยกเลิกรอบเก่าเฉพาะ branch อื่น
+  # commit บน main ต้องมีผลครบทุกตัว จึงแยกกลุ่มตาม commit (รอบที่รออนุมัติจะได้ไม่ขวางรอบถัดไป)
+  group: verify-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -30,6 +30,12 @@ jobs:
   vac-check:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      # อ่านว่า environment `spec-change` ตั้งผู้อนุมัติไว้จริง
+      actions: read
+    outputs:
+      result: ${{ steps.vac.outputs.result }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,7 +45,20 @@ jobs:
       - run: rustup toolchain install
       # ส่งค่าผ่าน env เท่านั้น เพราะชื่อ ref มาจากผู้ push
       - run: bash scripts/ci-vac-check.sh
+        id: vac
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           BEFORE: ${{ github.event.before }}
+
+  # รอคนกดอนุมัติเมื่อ PR ตั้งใจเปลี่ยนสเปกและผ่านทุกชั้นที่บล็อกได้ (D-035)
+  approve-spec-change:
+    needs: vac-check
+    if: needs.vac-check.outputs.result == 'NEEDS_HUMAN'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    environment: spec-change
+    steps:
+      - run: echo "อนุมัติการเปลี่ยนสเปกแล้ว"
