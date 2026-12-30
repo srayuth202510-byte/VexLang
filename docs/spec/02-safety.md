@@ -153,6 +153,7 @@ Ast<Unchecked> ──vex_sema::typecheck() (private)──► TypeCheckedAst (pr
   - **Local O(n) Type-Directed Call Rules (`D-016`):**
     - การเรียกฟังก์ชันที่คืนชนิด `can_hold_region_ref` (`str`, `[]T`, raw pointer, `SlotMap[T]`, `Result`/`struct` ที่บรรจุชนิดเหล่านี้) จะสืบทอด `RegionId` ที่ลึกที่สุดจากอาร์กิวเมนต์; ฟังก์ชันที่คืน Copy scalar ล้วน (`i32`, `usize`, `bool`, `Handle[T]`) ไม่สืบทอด
     - การส่งอาร์กิวเมนต์ที่ติด `RegionId(k)` คู่กับพารามิเตอร์ `inout` ซึ่งชนิด `can_hold_region_ref` (หรือ `m.Insert(...)` บน `SlotMap` ที่อยู่นอก region `k`) หากตัวแปรรากประกาศอยู่นอกขอบเขต `@arena` `k` → **`E0209`**
+    - การเขียนผ่าน `s[i]`, `*p` หรือ `inout` เทียบกับอายุของหน่วยความจำที่ชี้จริง ไม่ใช่ scope ของตัวแปรที่ใช้เขียน (`BUG-028`)
     - การตรวจ Exclusivity ของอาร์กิวเมนต์ `inout`/`move` แมพ `s[i]` และ `*p` กลับไปยังตัวแปรรากแบบ conservative; หากระบุ place รากของ `inout` ไม่ได้ให้ fail-closed ด้วย **`E0204`**
   - **อนุญาต** ให้คืนค่า **Copy scalar** ที่คำนวณจากข้อมูลใน arena ได้ (เช่น `return Ok(token.len == 64)` หรือ `return sum`)
 

@@ -75,7 +75,17 @@ struct OwnVar {
     declared_scope_depth: usize,
     escape_region: Option<RegionTag>,
     zero_on_free_tainted: bool,
+    /// อายุที่ยืนที่สุดของหน่วยความจำที่เขียนถึงได้ผ่านตัวแปรนี้ (`BUG-028`)
+    reach: Reach,
 }
+
+/// อายุของหน่วยความจำ: `0` = ของผู้เรียกหรืออยู่ตลอดโปรแกรม, `d + 1` = หมดอายุเมื่อ scope ลำดับ `d` จบ
+///
+/// ค่าน้อยอยู่นานกว่า; `c := o` ทำให้ `c` มีค่าไม่เกินของ `o` จึงรู้ว่าการเขียนผ่าน `c` ไปถึงที่เดียวกัน
+type Reach = usize;
+
+/// ค่าที่ไม่ได้ชี้หน่วยความจำของตัวแปรใด
+const REACH_NONE: Reach = usize::MAX;
 
 /// เส้นทางการเข้าถึงตำแหน่งหน่วยความจำสำหรับตรวจ Law of Exclusivity (`p`, `p.x`, `p.a.b`)
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +244,12 @@ impl OwnershipVerifier {
             return;
         }
         let scope_depth = self.scopes.len().saturating_sub(1);
+        // พารามิเตอร์ที่ชี้หน่วยความจำได้ ชี้ของผู้เรียกซึ่งอยู่นานกว่าทุกอย่างในฟังก์ชันนี้
+        let reach = if param_mode.is_some() && self.shares_ref_memory(ty.as_ref()) {
+            0
+        } else {
+            scope_depth + 1
+        };
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(
                 name,
@@ -248,6 +264,7 @@ impl OwnershipVerifier {
                     declared_scope_depth: scope_depth,
                     escape_region,
                     zero_on_free_tainted,
+                    reach,
                 },
             );
         }
@@ -336,7 +353,9 @@ impl OwnershipVerifier {
                 let region = self.expr_escape_region(value);
                 let tainted = self.expr_zero_on_free_tainted(value);
                 self.consume_into_binding(name, value);
+                let reach = self.expr_reach(value);
                 self.bind_var(name.clone(), ty, None, origin, region, tainted);
+                self.limit_reach(name, reach);
                 false
             }
             Stmt::VarDecl {
@@ -362,7 +381,9 @@ impl OwnershipVerifier {
                 if let Some(val) = value {
                     self.consume_into_binding(name, val);
                 }
+                let reach = value.as_ref().map_or(REACH_NONE, |v| self.expr_reach(v));
                 self.bind_var(name.clone(), var_ty, None, origin, region, tainted);
+                self.limit_reach(name, reach);
                 false
             }
             Stmt::Assign {
@@ -407,7 +428,9 @@ impl OwnershipVerifier {
                             },
                         );
                     }
-                    self.check_local_ref_escape_to_var(name, origin, span);
+                    let own_reach = target_depth.map_or(REACH_NONE, |d| d + 1);
+                    let value_reach = self.expr_reach(value);
+                    self.check_local_ref_escape_to_var(name, own_reach, origin, span);
                     // `x = x` เป็น no-op ใน `vex-ir` จึงไม่ถือว่าโอนความเป็นเจ้าของ
                     if !matches!(&value.kind, ExprKind::Ident(src) if src == name) {
                         self.consume_owned(value);
@@ -417,7 +440,9 @@ impl OwnershipVerifier {
                         var.local_ref_origin = origin;
                         var.escape_region = region;
                         var.zero_on_free_tainted = tainted;
+                        var.reach = own_reach;
                     }
+                    self.limit_reach(name, value_reach);
                     return false;
                 }
                 // การกำหนดค่าให้ฟิลด์หรือผ่าน pointer ต้องมี place ต้นทางที่ยัง Live
@@ -432,43 +457,65 @@ impl OwnershipVerifier {
                 } else {
                     self.consume_owned(value);
                 }
-                if let Some(root) = Self::extract_place_path(target).map(|p| p.root) {
-                    self.check_local_ref_escape_to_var(&root, value_origin, span);
-                    if let Some(reg) = value_region {
-                        let target_depth = self.lookup_var(&root).map(|v| v.declared_scope_depth);
-                        if let Some(td) = target_depth
-                            && td < reg.scope_depth
-                        {
-                            self.emit_with_edit(
-                                "E0209",
-                                "arena_escape",
-                                span.clone(),
-                                format!(
-                                    "value allocated in `@arena` cannot escape through outer target `{root}`"
-                                ),
-                                format!(
-                                    "ห้ามส่งค่าที่จองใน `@arena` ออกไปยังขอบเขตชั้นนอกผ่าน `{root}`"
-                                ),
-                                SuggestedEdit {
-                                    span: span.clone(),
-                                    replacement: format!("/* move @arena outside `{root}` */"),
-                                    description:
-                                        "ย้าย `@arena` ออกไปยังขอบเขตชั้นนอก หรือคัดลอกเป็นค่า Copy scalar แทน"
-                                            .to_string(),
-                                },
-                            );
-                        } else if let Some(var) = self.lookup_var_mut(&root) {
-                            var.escape_region = Self::deeper_region(var.escape_region, Some(reg));
-                        }
-                    }
+                let root = Self::extract_place_path(target).map(|p| p.root);
+                let label = root.clone().unwrap_or_else(|| Self::expr_snippet(target));
+                // ตัดสินจากหน่วยความจำที่เขียนถึงจริง ไม่ใช่จากตัวแปรที่ใช้เขียน (`BUG-028`)
+                let target_reach = self.write_reach(target);
+                let value_reach = self.expr_reach(value);
+                self.check_local_ref_escape_to_var(&label, target_reach, value_origin, span);
+                let escapes = value_region.is_some_and(|reg| target_reach <= reg.scope_depth);
+                if escapes {
+                    let is_alias = value_region.is_some_and(|reg| {
+                        self.lookup_var(&label)
+                            .is_none_or(|v| v.declared_scope_depth >= reg.scope_depth)
+                    });
+                    let (en, th) = if is_alias {
+                        (
+                            format!(
+                                "value allocated in `@arena` cannot be stored through `{label}`, which points to memory that outlives the arena"
+                            ),
+                            format!(
+                                "ห้ามเก็บค่าที่จองใน `@arena` ผ่าน `{label}` เพราะ `{label}` ชี้หน่วยความจำที่อยู่นานกว่า arena นั้น"
+                            ),
+                        )
+                    } else {
+                        (
+                            format!(
+                                "value allocated in `@arena` cannot escape through outer target `{label}`"
+                            ),
+                            format!("ห้ามส่งค่าที่จองใน `@arena` ออกไปยังขอบเขตชั้นนอกผ่าน `{label}`"),
+                        )
+                    };
+                    self.emit_with_edit(
+                        "E0209",
+                        "arena_escape",
+                        span.clone(),
+                        en,
+                        th,
+                        SuggestedEdit {
+                            span: span.clone(),
+                            replacement: format!("/* move @arena outside `{label}` */"),
+                            description:
+                                "ย้าย `@arena` ออกไปยังขอบเขตชั้นนอก หรือคัดลอกเป็นค่า Copy scalar แทน"
+                                    .to_string(),
+                        },
+                    );
+                }
+                if let Some(root) = root {
                     if let Some(var) = self.lookup_var_mut(&root) {
+                        if !escapes {
+                            var.escape_region =
+                                Self::deeper_region(var.escape_region, value_region);
+                        }
                         var.local_ref_origin =
                             Self::combine_local_ref_origin(var.local_ref_origin, value_origin);
-                        if value_tainted {
-                            var.zero_on_free_tainted = true;
-                        }
                     }
+                    if value_tainted {
+                        self.taint_stored_memory(&root);
+                    }
+                    self.limit_reach(&root, value_reach);
                 }
+                self.limit_nested_reach(value_reach);
                 if matches!(target.kind, ExprKind::Field { .. })
                     && value_origin == Some(LocalRefOrigin::InoutParam)
                 {
@@ -956,6 +1003,7 @@ impl OwnershipVerifier {
         let origin = self.expr_local_ref_origin(value);
         let region = self.expr_escape_region(value);
         let tainted = self.expr_zero_on_free_tainted(value);
+        let reach = self.expr_reach(value);
         let owns = ty.as_ref().is_none_or(|t| self.type_owns_container(t));
         // ค่าชั่วคราวถูกคืนเมื่อจบ `match` จึงโอนตัวแปรที่ห่ออยู่ไปด้วย (คู่กับ `lower_match`)
         self.consume_temporary(value);
@@ -997,6 +1045,7 @@ impl OwnershipVerifier {
                 if let Some(var) = self.scopes.last_mut().and_then(|s| s.get_mut(name)) {
                     var.is_match_payload = true;
                 }
+                self.limit_reach(name, reach);
             }
             let terminated = self.check_block(&arm.body, false);
             if !terminated {
@@ -1086,6 +1135,43 @@ impl OwnershipVerifier {
             self.check_expr(c);
         }
         let pre_entry = self.scopes.clone();
+        // ข้อมูลที่เปลี่ยนท้ายรอบมีผลกับต้นรอบถัดไป จึงตรวจ body ซ้ำจนไม่มีอะไรเปลี่ยน (`BUG-028`)
+        // ข้อมูลขยับได้ทางเดียวและมีจำนวนขั้นจำกัด จึงจบเสมอ และลูปทั่วไปตรวจรอบเดียว
+        let diagnostics_before = self.diagnostics.len();
+        let region_before = self.next_region_id;
+        let mut entry = pre_entry.clone();
+        let (mut exit_snaps, back_edge_snap) = loop {
+            let (exits, back_edge) = self.check_loop_body(cond, post, body, loop_span);
+            let changed = back_edge
+                .as_ref()
+                .is_some_and(|be| Self::absorb_flow_facts(&mut entry, be));
+            if !changed {
+                break (exits, back_edge);
+            }
+            self.diagnostics.truncate(diagnostics_before);
+            self.next_region_id = region_before;
+            self.scopes.clone_from(&entry);
+        };
+
+        if cond_can_skip_body {
+            exit_snaps.push(pre_entry);
+            if let Some(be) = back_edge_snap {
+                exit_snaps.push(be);
+            }
+        }
+        if !exit_snaps.is_empty() {
+            self.scopes = Self::join_snapshots(&exit_snaps);
+        }
+    }
+
+    /// ตรวจ body ของลูปหนึ่งรอบ คืนสถานะที่จุด `break` และสถานะท้ายรอบ
+    fn check_loop_body(
+        &mut self,
+        cond: Option<&Expr>,
+        post: Option<&Stmt>,
+        body: &Block,
+        loop_span: &Span,
+    ) -> (Vec<ScopeSnapshot>, Option<ScopeSnapshot>) {
         let pre_live_outer = self.collect_live_outer_vars(loop_span);
 
         self.loop_depth += 1;
@@ -1101,7 +1187,7 @@ impl OwnershipVerifier {
 
         let Some(mut frame) = self.loop_frames.pop() else {
             self.loop_depth -= 1;
-            return;
+            return (Vec::new(), None);
         };
         if !body_term {
             frame.continue_snapshots.push(body_after);
@@ -1122,17 +1208,35 @@ impl OwnershipVerifier {
             back_edge_snap = Some(self.scopes.clone());
         }
         self.loop_depth -= 1;
+        (frame.break_snapshots, back_edge_snap)
+    }
 
-        let mut exit_snaps = frame.break_snapshots;
-        if cond_can_skip_body {
-            exit_snaps.push(pre_entry);
-            if let Some(be) = back_edge_snap {
-                exit_snaps.push(be);
+    /// รวมข้อมูลอายุและ taint จากท้ายรอบเข้ากับต้นรอบ คืน `true` เมื่อต้นรอบเปลี่ยน (ไม่แตะสถานะ `move`)
+    fn absorb_flow_facts(entry: &mut ScopeSnapshot, back_edge: &ScopeSnapshot) -> bool {
+        let mut changed = false;
+        for (scope, later) in entry.iter_mut().zip(back_edge) {
+            for (name, var) in scope.iter_mut() {
+                let Some(new) = later.get(name) else {
+                    continue;
+                };
+                let depth = |r: Option<RegionTag>| r.map(|r| r.scope_depth);
+                let region = Self::deeper_region(var.escape_region, new.escape_region);
+                let origin =
+                    Self::combine_local_ref_origin(var.local_ref_origin, new.local_ref_origin);
+                if new.reach < var.reach
+                    || depth(region) != depth(var.escape_region)
+                    || origin != var.local_ref_origin
+                    || new.zero_on_free_tainted && !var.zero_on_free_tainted
+                {
+                    changed = true;
+                    var.reach = var.reach.min(new.reach);
+                    var.escape_region = region;
+                    var.local_ref_origin = origin;
+                    var.zero_on_free_tainted |= new.zero_on_free_tainted;
+                }
             }
         }
-        if !exit_snaps.is_empty() {
-            self.scopes = Self::join_snapshots(&exit_snaps);
-        }
+        changed
     }
 
     fn collect_live_outer_vars(&self, span: &Span) -> Vec<(String, Span)> {
@@ -1188,6 +1292,7 @@ impl OwnershipVerifier {
                         out_var.escape_region =
                             Self::deeper_region(out_var.escape_region, in_var.escape_region);
                         out_var.zero_on_free_tainted |= in_var.zero_on_free_tainted;
+                        out_var.reach = out_var.reach.min(in_var.reach);
                     }
                 }
             }
@@ -1434,12 +1539,15 @@ impl OwnershipVerifier {
             if matches!(name.as_str(), "Insert" | "push" | "insert")
                 && let Some(root) = Self::extract_place_path(base).map(|p| p.root)
             {
-                self.check_local_ref_escape_to_var(&root, any_arg_local_origin, &callee.span);
+                let target_reach = self.write_reach(base);
+                self.check_local_ref_escape_to_var(
+                    &root,
+                    target_reach,
+                    any_arg_local_origin,
+                    &callee.span,
+                );
                 if let Some(reg) = deepest_arg_region {
-                    if self
-                        .lookup_var(&root)
-                        .is_some_and(|v| v.declared_scope_depth < reg.scope_depth)
-                    {
+                    if target_reach <= reg.scope_depth {
                         self.emit_with_edit(
                             "E0209",
                             "arena_escape",
@@ -1467,10 +1575,13 @@ impl OwnershipVerifier {
                 if let Some(var) = self.lookup_var_mut(&root) {
                     var.local_ref_origin =
                         Self::combine_local_ref_origin(var.local_ref_origin, any_arg_local_origin);
-                    if any_arg_zero_tainted {
-                        var.zero_on_free_tainted = true;
-                    }
                 }
+                if any_arg_zero_tainted {
+                    self.taint_stored_memory(&root);
+                }
+                let args_reach = self.args_reach(args);
+                self.limit_reach(&root, args_reach);
+                self.limit_nested_reach(args_reach);
             }
             return;
         }
@@ -1649,6 +1760,8 @@ impl OwnershipVerifier {
             );
         }
 
+        let args_reach = self.args_reach(args);
+
         // 2.5) Local O(n) Type-Directed (`D-016`): ป้องกัน region escape / ref escape และส่งต่อ taint ผ่านพารามิเตอร์ `inout`
         for (idx, arg) in args.iter().enumerate() {
             if arg.mode != ParamMode::Inout {
@@ -1662,7 +1775,18 @@ impl OwnershipVerifier {
                 .get(idx)
                 .is_some_and(|t| t.can_hold_region_ref(&self.structs))
             {
-                self.check_local_ref_escape_to_var(&root, any_arg_local_origin, &arg.span);
+                // ฟังก์ชันอาจเขียนทับตัวแปรเองหรือเขียนผ่านมันไปยังหน่วยความจำที่มันชี้
+                let target_reach = if self.shares_ref_memory(sig.params.get(idx)) {
+                    self.write_reach(&arg.expr).min(self.raw_reach(&arg.expr))
+                } else {
+                    self.write_reach(&arg.expr)
+                };
+                self.check_local_ref_escape_to_var(
+                    &root,
+                    target_reach,
+                    any_arg_local_origin,
+                    &arg.span,
+                );
                 if matches!(arg.expr.kind, ExprKind::Field { .. })
                     && any_arg_local_origin == Some(LocalRefOrigin::InoutParam)
                 {
@@ -1688,10 +1812,7 @@ impl OwnershipVerifier {
                         Self::combine_local_ref_origin(var.local_ref_origin, any_arg_local_origin);
                 }
                 if let Some(reg) = deepest_arg_region {
-                    if self
-                        .lookup_var(&root)
-                        .is_some_and(|v| v.declared_scope_depth < reg.scope_depth)
-                    {
+                    if target_reach <= reg.scope_depth {
                         self.emit_with_edit(
                             "E0209",
                             "arena_escape",
@@ -1717,9 +1838,16 @@ impl OwnershipVerifier {
                     }
                 }
             }
-            if any_arg_zero_tainted && let Some(var) = self.lookup_var_mut(&root) {
-                var.zero_on_free_tainted = true;
+            if any_arg_zero_tainted {
+                self.taint_stored_memory(&root);
             }
+            self.limit_reach(&root, args_reach);
+        }
+        if args
+            .iter()
+            .any(|a| self.shares_nested_memory(self.infer_expr_type(&a.expr).as_ref()))
+        {
+            self.limit_nested_reach(args_reach);
         }
 
         // 3) ตรวจ O(n) Intra-Function Law of Exclusivity ข้ามทุกอาร์กิวเมนต์ในจุดเรียกเดียว
@@ -2413,16 +2541,15 @@ impl OwnershipVerifier {
     fn check_local_ref_escape_to_var(
         &mut self,
         root: &str,
+        target_reach: Reach,
         origin: Option<LocalRefOrigin>,
         span: &Span,
     ) {
         let Some(LocalRefOrigin::LocalStack(local_depth)) = origin else {
             return;
         };
-        let Some(var) = self.lookup_var(root) else {
-            return;
-        };
-        if var.is_inout_param || var.declared_scope_depth < local_depth {
+        let is_inout_param = self.lookup_var(root).is_some_and(|v| v.is_inout_param);
+        if is_inout_param || target_reach <= local_depth {
             self.emit_with_edit(
                 "E0209",
                 "ref_escape",
@@ -2440,6 +2567,180 @@ impl OwnershipVerifier {
                 },
             );
         }
+    }
+
+    /// ค่าชนิดนี้ชี้หน่วยความจำที่สมาชิกตรงตาม `pointee` หรือไม่
+    fn type_shares_memory(&self, ty: &Type, fuel: u8, pointee: &dyn Fn(&Type) -> bool) -> bool {
+        // ชนิดที่ซ้อนลึกผิดปกติถือว่าชี้ได้ (`P1`)
+        let Some(fuel) = fuel.checked_sub(1) else {
+            return true;
+        };
+        let inner = |t: &Type| self.type_shares_memory(t, fuel, pointee);
+        match ty {
+            Type::Slice(elem) | Type::ConstPtr(elem) | Type::MutPtr(elem) => pointee(elem),
+            Type::Vec(elem) | Type::SlotMap(elem) => inner(elem),
+            Type::Map { key, val } => inner(key) || inner(val),
+            Type::Result { ok, err } => inner(ok) || inner(err),
+            Type::Struct(name) => self
+                .structs
+                .get(name)
+                .is_none_or(|s| s.fields.iter().any(|f| inner(&f.ty))),
+            Type::Enum(name) => self
+                .enums
+                .get(name)
+                .is_none_or(|e| e.variants.iter().any(|v| v.fields.iter().any(inner))),
+            _ => false,
+        }
+    }
+
+    /// ชี้หน่วยความจำที่เก็บค่าซึ่งมีอายุได้ เช่น `[]str` แต่ไม่ใช่ `[]i64` (ไม่รู้ชนิดถือว่าใช่)
+    fn shares_ref_memory(&self, ty: Option<&Type>) -> bool {
+        ty.is_none_or(|ty| {
+            self.type_shares_memory(ty, 32, &|t| t.can_hold_region_ref(&self.structs))
+        })
+    }
+
+    /// ชี้หน่วยความจำที่เก็บตัวชี้แบบ `shares_ref_memory` อีกชั้น เช่น `[][]str`
+    fn shares_nested_memory(&self, ty: Option<&Type>) -> bool {
+        ty.is_none_or(|ty| self.type_shares_memory(ty, 32, &|t| self.shares_ref_memory(Some(t))))
+    }
+
+    /// อายุที่ยืนที่สุดของหน่วยความจำที่เขียนถึงได้ผ่านค่าของ `expr`
+    fn expr_reach(&self, expr: &Expr) -> Reach {
+        if self.shares_ref_memory(self.infer_expr_type(expr).as_ref()) {
+            self.raw_reach(expr)
+        } else {
+            REACH_NONE
+        }
+    }
+
+    fn args_reach(&self, args: &[CallArg]) -> Reach {
+        args.iter()
+            .map(|a| self.expr_reach(&a.expr))
+            .min()
+            .unwrap_or(REACH_NONE)
+    }
+
+    /// เหมือน `expr_reach` แต่ไม่กรองด้วยชนิด (ใช้กับ place ที่กำลังจะเขียน)
+    fn raw_reach(&self, expr: &Expr) -> Reach {
+        match &expr.kind {
+            // ชื่อที่หาไม่เจอประกาศในบล็อกย่อยที่จบไปแล้ว จึงถือว่าชี้หน่วยความจำชั้นนอกสุด (`P1`)
+            ExprKind::Ident(name) => self.lookup_var(name).map_or(0, |v| v.reach),
+            ExprKind::Field { base, .. }
+            | ExprKind::Index { base, .. }
+            | ExprKind::Slice { base, .. } => self.raw_reach(base),
+            ExprKind::Unary {
+                op: UnaryOp::AddrOf | UnaryOp::Deref,
+                operand,
+            } => self.raw_reach(operand),
+            ExprKind::Try { expr: inner }
+            | ExprKind::Dbg { expr: inner }
+            | ExprKind::PointerCast { expr: inner, .. } => self.raw_reach(inner),
+            ExprKind::Call { callee, args } => {
+                let base_reach = match &callee.kind {
+                    ExprKind::Field { base, name } => match self.std_module_alias(base) {
+                        // `os.args()` คืนอาร์เรย์ชุดเดิมทุกครั้งตลอดโปรแกรม
+                        Some("os") if name == "args" => 0,
+                        Some(_) => REACH_NONE,
+                        None => self.raw_reach(base),
+                    },
+                    _ => REACH_NONE,
+                };
+                base_reach.min(self.args_reach(args))
+            }
+            ExprKind::StructLit { fields, .. } | ExprKind::GenericStructLit { fields, .. } => {
+                fields
+                    .iter()
+                    .map(|f| self.expr_reach(&f.value))
+                    .min()
+                    .unwrap_or(REACH_NONE)
+            }
+            ExprKind::EnumVariant { args, .. } => args
+                .iter()
+                .map(|a| self.expr_reach(a))
+                .min()
+                .unwrap_or(REACH_NONE),
+            ExprKind::UnsafeBlock(block) => match block.stmts.last() {
+                Some(Stmt::Expr { expr: tail, .. }) => self.raw_reach(tail),
+                _ => REACH_NONE,
+            },
+            _ => REACH_NONE,
+        }
+    }
+
+    /// อายุของหน่วยความจำที่ `target = value` เขียนลงไปจริง
+    fn write_reach(&self, target: &Expr) -> Reach {
+        match &target.kind {
+            ExprKind::Ident(name) => self
+                .lookup_var(name)
+                .map_or(0, |v| v.declared_scope_depth + 1),
+            ExprKind::Field { base, .. }
+                if !matches!(
+                    self.infer_expr_type(base),
+                    None | Some(Type::ConstPtr(_) | Type::MutPtr(_))
+                ) =>
+            {
+                self.write_reach(base)
+            }
+            ExprKind::Field { base, .. }
+            | ExprKind::Index { base, .. }
+            | ExprKind::Slice { base, .. }
+            | ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand: base,
+            } => self.raw_reach(base),
+            _ => self.raw_reach(target),
+        }
+    }
+
+    /// ค่าที่ชี้ `reach` ถูกเก็บลงใน `name` แล้ว
+    fn limit_reach(&mut self, name: &str, reach: Reach) {
+        let shares = self
+            .lookup_var(name)
+            .is_some_and(|v| self.shares_ref_memory(v.ty.as_ref()));
+        if shares && let Some(var) = self.lookup_var_mut(name) {
+            var.reach = var.reach.min(reach);
+        }
+    }
+
+    /// ค่าที่ชี้ `reach` ถูกเก็บลงในหน่วยความจำ ตัวแปรแบบ `[][]str` ตัวไหนก็อาจอ่านกลับมาได้
+    fn limit_nested_reach(&mut self, reach: Reach) {
+        if reach == REACH_NONE {
+            return;
+        }
+        self.update_vars(Self::shares_nested_memory, |var| {
+            var.reach = var.reach.min(reach);
+        });
+    }
+
+    /// ข้อมูลลับถูกเก็บผ่าน `root` จึงอาจอ่านได้จากทุกตัวแปรที่ชี้หน่วยความจำเดียวกัน (`INH-002`)
+    fn taint_stored_memory(&mut self, root: &str) {
+        let Some(var) = self.lookup_var_mut(root) else {
+            return;
+        };
+        let was_tainted = std::mem::replace(&mut var.zero_on_free_tainted, true);
+        let ty = var.ty.clone();
+        let points = |v: &Self, ty: Option<&Type>| {
+            ty.is_none_or(|ty| v.type_shares_memory(ty, 32, &|_| true))
+        };
+        // ชื่ออื่นของหน่วยความจำที่ติด taint อยู่แล้วติดไปตั้งแต่ตอนตั้งชื่อหรือตอนเขียนครั้งแรก
+        if !was_tainted && points(self, ty.as_ref()) {
+            self.update_vars(points, |var| var.zero_on_free_tainted = true);
+        }
+    }
+
+    fn update_vars(
+        &mut self,
+        select: impl Fn(&Self, Option<&Type>) -> bool,
+        update: impl Fn(&mut OwnVar),
+    ) {
+        let mut scopes = std::mem::take(&mut self.scopes);
+        for var in scopes.iter_mut().flat_map(BTreeMap::values_mut) {
+            if select(self, var.ty.as_ref()) {
+                update(var);
+            }
+        }
+        self.scopes = scopes;
     }
 
     /// ตรวจว่านิพจน์ผูกอยู่กับ `@arena` ใด (ใช้จับ Region Escape `E0209`, `D-016`)
