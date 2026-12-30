@@ -352,6 +352,11 @@ pub enum StdOp {
     IoPrintBool {
         stderr: bool,
     },
+    /// พิมพ์ `f32` (`single`) หรือ `f64` (`D-031`)
+    IoPrintFloat {
+        single: bool,
+        stderr: bool,
+    },
     IoReadLine,
     OsArgs,
     OsGetenv,
@@ -369,6 +374,8 @@ impl StdOp {
             Self::IoPrintInt { signed: true, .. } => &[IrType::I64],
             Self::IoPrintInt { signed: false, .. } => &[IrType::U64],
             Self::IoPrintBool { .. } => &[IrType::Bool],
+            Self::IoPrintFloat { single: true, .. } => &[IrType::F32],
+            Self::IoPrintFloat { single: false, .. } => &[IrType::F64],
             Self::OsExit => &[IrType::I32],
             Self::IoReadLine | Self::OsArgs | Self::ClockNowMs => &[],
             Self::TextUtf8ByteLen

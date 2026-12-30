@@ -217,12 +217,50 @@ void __vex_dbg_u64(
     vex_dbg_footer(tp, tl);
 }
 
+/* รูปแบบทศนิยมของ `std/io` และ `dbg` (D-031) · ขั้นตอนเดียวกับ `float_fmt.rs` ทุกข้อ แก้ที่ใดต้องแก้ทั้งสองที่ */
+static void vex_put_float(FILE *out, double val, int single) {
+    if (val != val) { fputs("NaN", out); return; }
+    uint64_t bits;
+    memcpy(&bits, &val, sizeof(bits));
+    if (bits >> 63) { fputc('-', out); val = -val; }
+    if (val > 1.7976931348623157e308) { fputs("inf", out); return; }
+    char sci[40];
+    for (int precision = 0; precision < 17; precision++) {
+        snprintf(sci, sizeof(sci), "%.*e", precision, val);
+        double back = single ? (double)strtof(sci, NULL) : strtod(sci, NULL);
+        if (back == val) break;
+    }
+    char digits[20];
+    int n = 0;
+    const char *p = sci;
+    for (; *p != 'e' && *p != '\0'; p++) {
+        if (*p >= '0' && *p <= '9' && n < (int)sizeof(digits)) digits[n++] = *p;
+    }
+    int exp = *p == 'e' ? atoi(p + 1) : 0;
+    if (exp < -4 || exp >= 16) {
+        fputc(digits[0], out);
+        if (n > 1) { fputc('.', out); fwrite(digits + 1, 1, (size_t)(n - 1), out); }
+        fprintf(out, "e%c%02d", exp < 0 ? '-' : '+', exp < 0 ? -exp : exp);
+        return;
+    }
+    if (exp < 0) {
+        fputs("0.", out);
+        for (int i = 1; i < -exp; i++) fputc('0', out);
+        fwrite(digits, 1, (size_t)n, out);
+        return;
+    }
+    for (int i = 0; i <= exp; i++) fputc(i < n ? digits[i] : '0', out);
+    fputc('.', out);
+    if (n > exp + 1) fwrite(digits + exp + 1, 1, (size_t)(n - exp - 1), out);
+    else fputc('0', out);
+}
+
 void __vex_dbg_f64(
     const uint8_t *fp, uint64_t fl, uint32_t line, uint32_t col,
     const uint8_t *lp, uint64_t ll, const uint8_t *tp, uint64_t tl, double val
 ) {
     vex_dbg_header(fp, fl, line, col, lp, ll);
-    fprintf(stderr, "%g", val);
+    vex_put_float(stderr, val, tl == 3 && memcmp(tp, "f32", 3) == 0);
     vex_dbg_footer(tp, tl);
 }
 
@@ -769,10 +807,14 @@ uint8_t __vex_text_from_utf8(
     *out_l = n;
     return 0;
 }
-/* kind: 0 = unsigned, 1 = signed, 2 = bool (ตรงกับ `vex_io_print_scalar_jit`) */
+/* kind: 0 = unsigned, 1 = signed, 2 = bool, 3 = f64, 4 = f32 · ทศนิยมส่งมาเป็นบิตของ f64 เสมอ (ตรงกับ `vex_io_print_scalar_jit`) */
 void __vex_io_print_scalar(uint64_t bits, uint8_t kind, uint8_t to_stderr) {
     FILE *out = to_stderr ? stderr : stdout;
-    if (kind == 2) fputs(bits ? "true" : "false", out);
+    if (kind >= 3) {
+        double val;
+        memcpy(&val, &bits, sizeof(val));
+        vex_put_float(out, val, kind == 4);
+    } else if (kind == 2) fputs(bits ? "true" : "false", out);
     else if (kind == 1) fprintf(out, "%lld", (long long)(int64_t)bits);
     else fprintf(out, "%llu", (unsigned long long)bits);
     fflush(out);

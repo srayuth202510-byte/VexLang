@@ -111,7 +111,7 @@ dependency = "<name> <tree_sha256> <file_count>"
 ## 4. Standard Library — `D-022`
 - Built-in module names: `std/io`, `std/collections`, `std/os`, `std/testing`, `std/text`, `std/net`, `std/clock`.
 - `std/text`: `utf8_byte_len(str) usize`, `utf8_codepoint_count(str) usize`, `utf8_grapheme_count(str) usize`, `grapheme_next(str, usize) usize`, `nfc(str) str`, `is_valid_utf8(str) bool`, `from_utf8([]u8, start usize, end usize) Result[str, str]` (คัดลอกช่วง `start..end` ลง `@arena` ที่ครอบอยู่; ช่วงผิดหรือไม่ใช่ UTF-8 เป็น `Err`, `D-029`).
-- `std/io`: `print(v, ...)`, `println(v, ...)`, `eprint(v, ...)` (libc-backed) รับ `str`, จำนวนเต็ม และ `bool` ตั้งแต่ 1 ค่า พิมพ์ต่อกันโดยไม่เติมช่องว่าง และคำนวณทุกค่าก่อนพิมพ์ (`D-029`); `read_line() Result[str, str]`.
+- `std/io`: `print(v, ...)`, `println(v, ...)`, `eprint(v, ...)` (libc-backed) รับ `str`, จำนวนเต็ม, `f32`/`f64` และ `bool` ตั้งแต่ 1 ค่า พิมพ์ต่อกันโดยไม่เติมช่องว่าง และคำนวณทุกค่าก่อนพิมพ์ (`D-029`); ทศนิยมใช้หลักน้อยที่สุดที่อ่านกลับได้ค่าเดิม เช่น `1.0`, `0.1`, `1e+16` (`D-031`); `read_line() Result[str, str]`.
 - `std/testing`: `testing.T` (`Fail(str)`, `Assert(bool,str)`, `eq[T](T,T)`, `must[T,E](Result[T,E]) T` ผ่าน compiler built-in methods `t.eq(a,b)` และ `t.must(r)`).
 - `std/collections`: `Vec[T]` (`push`, `len`, `get`) และ `Map[K,V]` (`insert`, `get`, `len`) ผ่าน compiler intrinsics ที่ใช้ `@arena`/SlotMap.
 - `std/os`: `args() []str`, `getenv(str) Result[str,str]`, `exit(i32) void` — ต้องมี capability `os`.

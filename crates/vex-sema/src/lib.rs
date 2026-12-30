@@ -3979,17 +3979,17 @@ impl Checker {
                     let Some(ty) = self.check_expr(&arg.expr, None) else {
                         continue;
                     };
-                    if !(ty.is_int() || matches!(ty, Type::Str | Type::Bool)) {
+                    if !(ty.is_numeric() || matches!(ty, Type::Str | Type::Bool)) {
                         self.emit(
                             "E0202",
                             "type_mismatch",
                             arg.expr.span.clone(),
                             format!(
-                                "`io.{func}` prints `str`, integers and `bool`, found `{}`",
+                                "`io.{func}` prints `str`, numbers and `bool`, found `{}`",
                                 ty.display_name()
                             ),
                             format!(
-                                "`io.{func}` พิมพ์ได้เฉพาะ `str`, จำนวนเต็ม และ `bool` แต่พบ `{}`",
+                                "`io.{func}` พิมพ์ได้เฉพาะ `str`, ตัวเลข และ `bool` แต่พบ `{}`",
                                 ty.display_name()
                             ),
                         );

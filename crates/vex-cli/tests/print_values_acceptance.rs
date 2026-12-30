@@ -1,4 +1,4 @@
-//! Acceptance tests ของการพิมพ์หลายค่าและ `text.from_utf8` (`D-029`) รวมถึง `BUG-026`
+//! Acceptance tests ของการพิมพ์หลายค่าและ `text.from_utf8` (`D-029`), ทศนิยม (`D-031`) รวมถึง `BUG-026`/`BUG-027`
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -156,15 +156,15 @@ func div(a i64, b i64) i64 {
 fn rejects_values_that_cannot_be_printed() {
     let dir = TempDir::new("reject");
     for body in [
-        "io.println(1.5)",
-        "io.println(\"a\", f32(1.0))",
+        "var h SlotMap[i64] = slotmap_new(1)\n io.println(h.Insert(1))",
+        "var h SlotMap[i64] = slotmap_new(1)\n io.println(\"a\", h.Get(h.Insert(1)))",
         "io.println(io.print(\"a\"))",
         "io.print()",
         "@arena(64) {\n var b []u8 = arena_alloc(4)\n io.eprint(b)\n }",
     ] {
         dir.expect_error(&program(body), "E0202");
     }
-    let err = dir.expect_error(&program("    io.println(\"a\", 1.5)"), "E0202");
+    let err = dir.expect_error(&program("    io.println(\"a\", io.print(\"b\"))"), "E0202");
     assert!(err.contains(":6:21"), "must point at the value: {err}");
     dir.expect_error(
         &program("    var n i64 = 1\n    io.println(inout n)"),
@@ -324,4 +324,98 @@ fn bug026_arena_str_keeps_the_secret_taint_in_a_plain_arena() {
     // ข้อความที่ไม่ใช่ข้อมูลลับยังใช้ `dbg` ได้
     let out = vex(&["check", path_str(&dir.write(&nested("\"plain\"")))]);
     assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+#[test]
+fn prints_floats_in_the_documented_form() {
+    let dir = TempDir::new("floats");
+    dir.expect_output(
+        &program(
+            r#"
+    z := 0.0
+    io.println(1.0, " ", 7.0 / 2.0, " ", -0.5, " ", -z)
+    io.println(0.1 + 0.2, " ", f32(0.1), " ", f32(16777216.0))
+    io.println(9999999999999998.0, " ", 10000000000000000.0, " ", 0.0001, " ", 0.00001)
+    io.println(1.0 / z, " ", -1.0 / z, " ", z / z)
+    io.eprint(2.5, true, 3, "\n")
+"#,
+        ),
+        "1.0 3.5 -0.5 -0.0\n\
+         0.30000000000000004 0.1 16777216.0\n\
+         9999999999999998.0 1e+16 0.0001 1e-05\n\
+         inf -inf NaN\n",
+        "2.5true3\n",
+    );
+}
+
+/// กำลังของ 2 ทั้งช่วง (จุดที่วิธีหาหลักสั้นสุดมักเพี้ยน) และค่ากระจายทั่วไป: JIT ต้องตรงกับ AOT และอ่านกลับได้ค่าเดิม
+#[test]
+fn floats_match_between_backends_and_read_back_exactly() {
+    let dir = TempDir::new("float_parity");
+    let [jit, aot] = dir.run_both(&program(
+        r#"
+    var up f64 = 1.0
+    var down f64 = 1.0
+    for var i i64 = 0; i < 1075; i = i + 1 {
+        io.println(up, " ", down)
+        up = up * 2.0
+        down = down / 2.0
+    }
+    var x f64 = 1.1
+    var small f32 = 1.1
+    for var i i64 = 0; i < 1500; i = i + 1 {
+        io.println(x, " ", small, " ", f32(x))
+        x = x * 1.37
+        small = small * f32(0.93)
+    }
+"#,
+    ));
+    for (name, out) in [("JIT", &jit), ("AOT", &aot)] {
+        assert_eq!(out.status.code(), Some(0), "{name}: {}", text(&out.stderr));
+    }
+    let (jit, aot) = (text(&jit.stdout), text(&aot.stdout));
+    assert_eq!(jit.lines().count(), 1075 + 1500);
+    for (j, a) in jit.lines().zip(aot.lines()) {
+        assert_eq!(j, a, "JIT and AOT disagree");
+    }
+    assert_eq!(jit.len(), aot.len());
+
+    let (mut up, mut down) = (1.0_f64, 1.0_f64);
+    for line in jit.lines().take(1075) {
+        let read: Vec<f64> = line.split(' ').filter_map(|v| v.parse().ok()).collect();
+        assert_eq!(read, [up, down], "{line}");
+        up *= 2.0;
+        down /= 2.0;
+    }
+}
+
+#[test]
+fn bug027_dbg_shows_the_same_exact_float_in_both_backends() {
+    let dir = TempDir::new("bug027");
+    let body = r#"
+    z := 0.0
+    _ = dbg(1234567.5)
+    _ = dbg(0.1 + 0.2)
+    _ = dbg(f32(0.1))
+    _ = dbg(z / z)
+    _ = dbg(1.0)
+"#;
+    for (name, out) in ["JIT", "AOT"].iter().zip(dir.run_both(&program(body))) {
+        let err = text(&out.stderr);
+        let values: Vec<&str> = err
+            .lines()
+            .filter_map(|l| l.split_once(" = ").map(|(_, v)| v))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                "1234567.5 (f64)",
+                "0.30000000000000004 (f64)",
+                "0.1 (f32)",
+                "NaN (f64)",
+                "1.0 (f64)"
+            ],
+            "{name}: {err}"
+        );
+    }
 }

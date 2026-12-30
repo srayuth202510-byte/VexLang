@@ -3282,6 +3282,10 @@ impl<'m> FnLowerer<'m> {
             parts.push(match ty {
                 IrType::Str => (print_str, val),
                 IrType::Bool => (StdOp::IoPrintBool { stderr }, val),
+                IrType::F32 | IrType::F64 => {
+                    let single = ty == IrType::F32;
+                    (StdOp::IoPrintFloat { single, stderr }, val)
+                }
                 _ if ty.is_int() => {
                     let signed = ty.is_signed_int();
                     let wide = if signed { IrType::I64 } else { IrType::U64 };

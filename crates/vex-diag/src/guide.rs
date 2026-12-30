@@ -98,7 +98,7 @@ const TOPICS: &[GuideTopic] = &[
             "Source files must be valid UTF-8 (E0101); identifiers differing only in NFC/NFD collide as E0201.",
             "Only `for` loops exist: `for {}`, `for cond {}`, and `for init; cond; post {}`.",
             "Size literals support IEC units (`B`, `KB`, `MB`, `GB`), defaulting to `usize`.",
-            "Print with `use std/io`: `io.println(\"n = \", n)` takes one or more `str`, integer or `bool` values and adds no spaces between them.",
+            "Print with `use std/io`: `io.println(\"n = \", n)` takes one or more `str`, number or `bool` values and adds no spaces between them.",
         ],
         rules_th: &[
             "ทุกไฟล์ต้องขึ้นต้นด้วย `package <ชื่อ>` และใช้ `pub` เพื่อส่งออกฟังก์ชัน/struct/ฟิลด์",
@@ -106,7 +106,7 @@ const TOPICS: &[GuideTopic] = &[
             "ไฟล์ซอร์สต้องเป็น UTF-8 ที่ถูกต้อง (`E0101`) และชื่อที่ NFC/NFD เท่ากันจะชนเป็น `E0201`",
             "มีเฉพาะลูป `for` 3 แบบ: `for {}`, `for cond {}`, และ `for init; cond; post {}`",
             "รองรับหน่วยขนาด IEC (`B`, `KB`, `MB`, `GB`) โดยมีชนิดเริ่มต้นเป็น `usize`",
-            "พิมพ์ด้วย `use std/io`: `io.println(\"n = \", n)` รับ `str`, จำนวนเต็ม หรือ `bool` ตั้งแต่ 1 ค่า และไม่เติมช่องว่างระหว่างค่า",
+            "พิมพ์ด้วย `use std/io`: `io.println(\"n = \", n)` รับ `str`, ตัวเลข หรือ `bool` ตั้งแต่ 1 ค่า และไม่เติมช่องว่างระหว่างค่า",
         ],
         example: r#"package main
 
@@ -397,14 +397,14 @@ func main() i32 {
         summary_en: "Every standard module needs its own `use std/...` line, except `testing.T` (`D-022`). Calls that can fail return `Result[T, str]`.",
         summary_th: "โมดูลมาตรฐานทุกตัวต้องมีบรรทัด `use std/...` ของตัวเอง ยกเว้น `testing.T` (`D-022`) และการเรียกที่ล้มเหลวได้จะคืน `Result[T, str]`",
         rules_en: &[
-            "`std/io`: `print`, `println`, `eprint` take one or more `str`, integer or `bool` values and add no spaces; floats are E0202. `read_line()` returns `Result[str, str]`.",
+            "`std/io`: `print`, `println`, `eprint` take one or more `str`, number or `bool` values and add no spaces. Floats print the shortest text that reads back exactly: `1.0`, `0.1`, `1e+16`. `read_line()` returns `Result[str, str]`.",
             "`std/text`: `utf8_byte_len`, `utf8_codepoint_count`, `utf8_grapheme_count`, `grapheme_next(s, i)`, `nfc`, `is_valid_utf8`, and `from_utf8(buf, start, end)` for `[]u8` (inside `@arena`).",
             "`std/collections`: `var v Vec[T] = collections.vec_new(cap)` with `push`, `get`, `len`; `var m Map[K, V] = collections.map_new(cap)` with `insert`, `get`, `len`. `get` returns `Result[T, str]`.",
             "`std/os`: `args()`, `getenv(name)`, `exit(code)`. `std/clock`: `now_ms()`. `std/net`: `tcp_connect(addr)` always fails for now.",
             "`str` has `.len` (bytes) and `s[i]` (`u8`), but no `+`, slicing or number-to-`str` conversion.",
         ],
         rules_th: &[
-            "`std/io`: `print`, `println`, `eprint` รับ `str`, จำนวนเต็ม หรือ `bool` ตั้งแต่ 1 ค่า และไม่เติมช่องว่าง ทศนิยมคือ `E0202` ส่วน `read_line()` คืน `Result[str, str]`",
+            "`std/io`: `print`, `println`, `eprint` รับ `str`, ตัวเลข หรือ `bool` ตั้งแต่ 1 ค่า และไม่เติมช่องว่าง ทศนิยมพิมพ์สั้นที่สุดที่อ่านกลับได้ค่าเดิม: `1.0`, `0.1`, `1e+16` ส่วน `read_line()` คืน `Result[str, str]`",
             "`std/text`: `utf8_byte_len`, `utf8_codepoint_count`, `utf8_grapheme_count`, `grapheme_next(s, i)`, `nfc`, `is_valid_utf8` และ `from_utf8(buf, start, end)` สำหรับ `[]u8` (ใน `@arena`)",
             "`std/collections`: `var v Vec[T] = collections.vec_new(cap)` มี `push`, `get`, `len`; `var m Map[K, V] = collections.map_new(cap)` มี `insert`, `get`, `len` โดย `get` คืน `Result[T, str]`",
             "`std/os`: `args()`, `getenv(name)`, `exit(code)` · `std/clock`: `now_ms()` · `std/net`: `tcp_connect(addr)` ยังคืน `Err` เสมอ",

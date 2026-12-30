@@ -598,6 +598,8 @@ pub(crate) extern "C" fn vex_dbg_f64(
     ty_len: u64,
     val: f64,
 ) {
+    // SAFETY: ชื่อชนิดมาจาก static rodata ที่โมดูลนี้สร้างเอง
+    let single = unsafe { slice_str(ty_ptr, ty_len) } == "f32";
     write_dbg_line(
         DbgSite {
             file_ptr,
@@ -609,7 +611,7 @@ pub(crate) extern "C" fn vex_dbg_f64(
             ty_ptr,
             ty_len,
         },
-        &format!("{val}"),
+        crate::float_fmt::format_float(val, single).as_str(),
     );
 }
 
@@ -1478,10 +1480,15 @@ pub(crate) extern "C" fn vex_text_from_utf8_jit(
 
 // --- std/io (`D-022`) ---
 
-/// พิมพ์จำนวนเต็ม/`bool` (`D-029`); `kind`: 0 = unsigned, 1 = signed, 2 = bool
+/// พิมพ์ตัวเลข/`bool` (`D-029`, `D-031`); `kind`: 0 = unsigned, 1 = signed, 2 = bool, 3 = `f64`, 4 = `f32`
+/// (ทศนิยมส่งมาเป็นบิตของ `f64` เสมอ)
 pub(crate) extern "C" fn vex_io_print_scalar_jit(bits: u64, kind: u8, to_stderr: u8) {
     fn put(out: &mut dyn std::io::Write, bits: u64, kind: u8) {
         let _ = match kind {
+            3 | 4 => {
+                let text = crate::float_fmt::format_float(f64::from_bits(bits), kind == 4);
+                out.write_all(text.as_str().as_bytes())
+            }
             2 => write!(out, "{}", bits != 0),
             1 => write!(out, "{}", bits as i64),
             _ => write!(out, "{bits}"),

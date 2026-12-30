@@ -6,6 +6,7 @@
 
 #[forbid(unsafe_code)]
 mod dwarf;
+mod float_fmt;
 mod jit;
 #[forbid(unsafe_code)]
 mod lower;

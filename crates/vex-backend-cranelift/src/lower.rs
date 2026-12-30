@@ -2505,10 +2505,24 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                         self.builder.ins().store(MemFlags::new(), tag, base, 0);
                         LoweredVal::Scalar(base)
                     }
-                    StdOp::IoPrintInt { stderr, .. } | StdOp::IoPrintBool { stderr } => {
+                    StdOp::IoPrintInt { stderr, .. }
+                    | StdOp::IoPrintBool { stderr }
+                    | StdOp::IoPrintFloat { stderr, .. } => {
                         let v = self.scalar(args[0], &inst.span)?;
                         let (bits, kind) = match op {
                             StdOp::IoPrintInt { signed, .. } => (v, i64::from(*signed)),
+                            StdOp::IoPrintFloat { single, .. } => {
+                                let wide = if *single {
+                                    self.builder.ins().fpromote(types::F64, v)
+                                } else {
+                                    v
+                                };
+                                let bits =
+                                    self.builder
+                                        .ins()
+                                        .bitcast(types::I64, MemFlags::new(), wide);
+                                (bits, if *single { 4 } else { 3 })
+                            }
                             _ => (self.builder.ins().uextend(types::I64, v), 2),
                         };
                         let kind = self.builder.ins().iconst(types::I8, kind);

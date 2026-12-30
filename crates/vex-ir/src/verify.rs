@@ -1067,6 +1067,7 @@ impl<'a> Verifier<'a> {
                     | crate::StdOp::IoEprint
                     | crate::StdOp::IoPrintInt { .. }
                     | crate::StdOp::IoPrintBool { .. }
+                    | crate::StdOp::IoPrintFloat { .. }
                     | crate::StdOp::OsExit => IrType::Void,
                     crate::StdOp::OsArgs => IrType::Slice,
                     crate::StdOp::ClockNowMs => IrType::U64,
