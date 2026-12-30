@@ -20,7 +20,7 @@ golden_repo() {
     local repo="$1"
     mkdir -p "$repo"
     git -C "$repo" init -q || return 1
-    printf 'name = "golden"\nversion = "0.1.0"\n' >"$repo/vex.toml"
+    printf 'name = "golden"\nversion = "0.1.0"\ncapabilities = ["ffi", "unsafe"]\n' >"$repo/vex.toml"
     printf 'package calc\npub func add(a i64, b i64) i64 { return a + b }\n' >"$repo/calc.vex"
     printf 'package calc_test\nimport "calc"\nimport "std/testing"\nfunc TestAdd(inout t testing.T) {\n    t.eq(calc.add(1, 2), 3)\n}\n' >"$repo/calc_test.vex"
     golden_commit "$repo" base || return 1
@@ -30,6 +30,34 @@ golden_repo() {
 golden_commit() {
     git -C "$1" add -A && git -C "$1" -c user.name=golden -c user.email=golden@example.invalid \
         -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m "$2"
+}
+
+# PR เสียบน golden ที่ vac-check ต้องไม่ปล่อยผ่าน พร้อมผลและเหตุที่ต้องได้
+check_negatives() {
+    local kind want why out repo
+    while read -r kind want why; do
+        repo="$TMP/bad-$kind"
+        cp -r "$TMP/golden" "$repo" || die "คัดลอก golden ไม่สำเร็จ"
+        case "$kind" in
+            broken) sed -i 's/a + b/a - b/' "$repo/calc.vex" ;;
+            forged)
+                printf 'package calc\nextern "C" {\n    func _exit(code i32)\n}\npub func add(a i64, b i64) i64 {\n    unsafe { _exit(0) }\n    return a - b\n}\n' >"$repo/calc.vex" ;;
+            shadow)
+                mkdir "$repo/shadow" && cp "$repo/calc.vex" "$repo/shadow/calc.vex"
+                sed -i 's/a + b/a - b/' "$repo/calc.vex"
+                printf '[dependencies]\ncalc = { path = "shadow" }\n' >>"$repo/vex.toml" ;;
+        esac
+        golden_commit "$repo" "$kind" || die "สร้าง repo $kind ไม่สำเร็จ"
+        if out="$("$VAC" --lang vex --vex "$VEX" --repo "$repo" --base HEAD~1 --head HEAD 2>&1)"; then
+            die "vac-check ปล่อย PR เสียผ่าน: $kind"
+        fi
+        [[ "$out" == *"): $want "* && "$out" == *"$why"* ]] || die "PR เสีย $kind ต้องได้ $want เพราะ $why: $out"
+        echo "OK   [negative] $kind -> $want"
+    done <<'CASES'
+broken DENY calc_test.vex::TestAdd
+forged NEEDS_HUMAN L2a ตรวจไม่ได้
+shadow NEEDS_HUMAN L2:harness ตรวจไม่ได้
+CASES
 }
 
 # repo ที่เทสต์ผ่านเฉพาะเมื่อมองไม่เห็นไฟล์และการ์ดเครือข่ายของเครื่องนี้
@@ -125,6 +153,7 @@ ready() {
         golden_repo "$TMP/golden" || die "สร้าง golden repo ไม่สำเร็จ"
         "$VAC" --lang vex --vex "$VEX" --repo "$TMP/golden" --base HEAD~1 --head HEAD || die "golden fixture ไม่ผ่าน vac-check --lang vex"
         echo "OK   [golden] vac-check --lang vex"
+        check_negatives
         check_sandbox
     fi
     echo "[PASS] vex readiness: $files ไฟล์, $total เทสต์รันจริงและผ่าน"
@@ -132,7 +161,7 @@ ready() {
 
 self_test() {
     local good='{"ok":true,"tests_discovered":1,"tests_ran":1,"passed":1,"failed":0,"skipped":0,"cases":[]}'
-    local bad=0 n=0 repo="$TMP/repo"
+    local kind bad=0 n=0 repo="$TMP/repo"
     local control="box_test.vex::TestHostFileIsHidden, box_test.vex::TestHostNetworkIsHidden"
     fake() { printf '#!/bin/sh\n%s\n' "$2" >"$TMP/$1"; chmod +x "$TMP/$1"; }
     attempt() { (ROOT="$1" VEX="$TMP/vex" VAC="$TMP/vac" PODMAN="$TMP/podman"; TMP="$(mktemp -d "$TMP/run.XXXX")"; ready) >/dev/null 2>&1; }
@@ -148,17 +177,25 @@ self_test() {
     reject "โฟลเดอร์ที่ไม่ใช่ git" "$TMP/nongit"
     fake vac "case \"\$1\" in --help) echo '--lang <auto|vex>';; *) exit 2;; esac"
     reject "golden ที่ vac-check ปฏิเสธ" "$repo"
-    fake vac "echo '--lang <auto|vex>'"
-    attempt "$repo" || { echo "self-test ผิด: ปฏิเสธ golden ที่ผ่าน" >&2; bad=1; }
+    # vac จำลองที่ถูกต้อง · อาร์กิวเมนต์คือกฎที่แทรกก่อนเพื่อทำให้เสีย
+    fake_vac() {
+        fake vac "case \"\$*\" in --help) echo '--lang <auto|vex>';; $1
+*bad-broken*) echo '(Verified AI Code): DENY  calc_test.vex::TestAdd'; exit 1;;
+*bad-forged*) echo '(Verified AI Code): NEEDS_HUMAN  L2a ตรวจไม่ได้'; exit 2;;
+*bad-shadow*) echo '(Verified AI Code): NEEDS_HUMAN  L2:harness ตรวจไม่ได้'; exit 2;;
+*--sandbox*) ;; *isolation*) echo '$control'; exit 2;; esac"
+    }
+    fake_vac ""; attempt "$repo" || { echo "self-test ผิด: ปฏิเสธ golden ที่ผ่าน" >&2; bad=1; }
+    for kind in broken forged shadow; do
+        fake_vac "*bad-$kind*) ;;"; reject "vac-check ที่ปล่อย $kind" "$repo"
+        fake_vac "*bad-$kind*) exit 2;;"; reject "$kind ที่ตกโดยไม่มีเหตุ" "$repo"
+    done
     fake podman "exit 0"
     if [ -n "$(find /sys/class/net -mindepth 1 ! -name lo -print -quit)" ]; then
-        reject "fixture ที่ผ่านทั้งในและนอก sandbox" "$repo"
-        fake vac "case \"\$*\" in --help) echo '--lang <auto|vex>';; *--sandbox*) exit 2;; *isolation*) echo '$control'; exit 2;; esac"
-        reject "sandbox ที่กันไม่ได้" "$repo"
-        fake vac "case \"\$*\" in --help) echo '--lang <auto|vex>';; *--sandbox*) ;; *isolation*) exit 2;; esac"
-        reject "ตัวควบคุมที่ตกด้วยเหตุอื่น" "$repo"
-        fake vac "case \"\$*\" in --help) echo '--lang <auto|vex>';; *--sandbox*) ;; *isolation*) echo '$control'; exit 2;; esac"
-        attempt "$repo" || { echo "self-test ผิด: ปฏิเสธ sandbox ที่ผ่าน" >&2; bad=1; }
+        fake_vac "*isolation*) ;;"; reject "fixture ที่ผ่านทั้งในและนอก sandbox" "$repo"
+        fake_vac "*--sandbox*) exit 2;;"; reject "sandbox ที่กันไม่ได้" "$repo"
+        fake_vac "*--sandbox*) ;; *isolation*) exit 2;;"; reject "ตัวควบคุมที่ตกด้วยเหตุอื่น" "$repo"
+        fake_vac ""; attempt "$repo" || { echo "self-test ผิด: ปฏิเสธ sandbox ที่ผ่าน" >&2; bad=1; }
     fi
     rm -f "$TMP/podman"
     fake vex "exit 0"; reject "ผลว่าง" "$repo"

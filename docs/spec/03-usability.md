@@ -73,7 +73,7 @@ version = "0.1.0"
 edition = "phase3"
 capabilities = ["ffi"]
 ```
-- คีย์ที่รองรับ: `name`, `version`, `edition`, `capabilities`, `dependencies`, `[dependencies]` (`path = "..."` ต่อรายการ) — คีย์ไม่รู้จัก/ขาด `name`/`version` = `E0240`.
+- คีย์ที่รองรับ: `name`, `version`, `edition`, `capabilities`, `dependencies`, `[dependencies]` (`path = "..."` ต่อรายการ) — คีย์ไม่รู้จัก/ขาด `name`/`version` = `E0240`. โมดูลที่ import ต้องเป็นไฟล์ `.vex` หลัง resolve symlink; มิฉะนั้น `E0201`.
 - `vex.lock` canonical:
 ```text
 version = 1

@@ -755,3 +755,47 @@ fn bug014_vex_graph_preserves_same_basename_files_in_different_dirs() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bug022_imported_module_must_be_a_vex_file() {
+    let dir = fresh_dir("bug022_dep_extension");
+    let module = "package calc\npub func one() i64 { return 1 }\n";
+    write_file(&dir.join("calc.txt"), module);
+    write_file(&dir.join("real.vex"), module);
+    let entry = dir.join("main.vex");
+    write_file(
+        &entry,
+        "package main\nimport \"calc\"\npub func main() i32 {\n    _ = calc.one()\n    return 0\n}\n",
+    );
+    let manifest = |dep: &str| {
+        write_file(
+            &dir.join("vex.toml"),
+            &format!(
+                "name = \"p\"\nversion = \"0.1.0\"\n[dependencies]\ncalc = {{ path = \"{dep}\" }}\n"
+            ),
+        );
+    };
+    let check = |code: i32| {
+        let out = run(&["check", path_str(&entry)]);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(code), "{stderr}");
+        stderr
+    };
+    manifest("real.vex");
+    check(0);
+    manifest("calc.txt");
+    assert!(check(1).contains("not a `.vex` file"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("calc.txt", dir.join("link.vex"))
+            .unwrap_or_else(|e| panic!("symlink: {e}"));
+        manifest("link.vex");
+        assert!(check(1).contains("not a `.vex` file"));
+    }
+    // `vex graph` ใช้ตัวโหลดแยก จึงต้องปฏิเสธเหมือนกัน
+    let out = run(&["graph", path_str(&entry)]);
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("not a `.vex` file"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

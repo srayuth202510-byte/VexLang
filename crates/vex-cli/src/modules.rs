@@ -83,6 +83,20 @@ fn find_containing_dep_root(file: &Path, manifest: Option<&Manifest>) -> Option<
     None
 }
 
+/// ตรวจ path จริงของโมดูลที่ import · dependency แบบไฟล์เดียวหรือ symlink ต้องไม่พาไฟล์ชนิดอื่นมาคอมไพล์ (`BUG-022`)
+fn verify_module_path(
+    target_canon: &Path,
+    dep_root: Option<&Path>,
+) -> Result<(), (&'static str, &'static str)> {
+    if target_canon.extension() != Some(std::ffi::OsStr::new("vex")) {
+        return Err(("module is not a `.vex` file", "โมดูลไม่ใช่ไฟล์ `.vex`"));
+    }
+    match dep_root {
+        Some(root) => verify_dep_containment(target_canon, root),
+        None => Ok(()),
+    }
+}
+
 fn verify_dep_containment(
     target_canon: &Path,
     dep_root: &Path,
@@ -311,9 +325,7 @@ impl<'a> Loader<'a> {
                     )],
                 )
             })?;
-            if let Some(root) = dep_root
-                && let Err((msg_en, msg_th)) = verify_dep_containment(&target_canon, &root)
-            {
+            if let Err((msg_en, msg_th)) = verify_module_path(&target_canon, dep_root.as_deref()) {
                 return Err((
                     EXIT_COMPILE_ERROR,
                     vec![mod_err(
@@ -562,9 +574,7 @@ impl<'a> GraphCollector<'a> {
                     continue;
                 }
             };
-            if let Some(root) = dep_root
-                && let Err((msg_en, msg_th)) = verify_dep_containment(&target_canon, &root)
-            {
+            if let Err((msg_en, msg_th)) = verify_module_path(&target_canon, dep_root.as_deref()) {
                 self.data.diagnostics.push(mod_err(
                     "E0201",
                     "invalid_import",
