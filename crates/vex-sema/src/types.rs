@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use vex_diag::Span;
-use vex_parser::ParamMode;
+use vex_parser::{Expr, ExprKind, ParamMode};
 
 /// โหมดการคอมไพล์สำหรับคุมกฎเฉพาะ build profile (เช่น ห้าม `dbg(...)` ใน `Release`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +267,51 @@ impl Type {
         }
     }
 
+    /// ตรวจว่าค่าชนิดนี้เป็นเจ้าของ container บน heap (`Vec`/`Map`/`SlotMap`) โดยตรงหรือซ้อนอยู่ภายใน (`D-025`)
+    ///
+    /// ใช้ร่วมกันทั้ง `vex-sema` (ติดตาม move) และ `vex-ir` (สร้าง drop) เพื่อให้สองชั้นตัดสินตรงกันเสมอ
+    #[must_use]
+    pub fn owns_container(
+        &self,
+        structs: &BTreeMap<String, StructInfo>,
+        enums: &BTreeMap<String, EnumInfo>,
+    ) -> bool {
+        self.owns_container_inner(structs, enums, &mut BTreeSet::new())
+    }
+
+    fn owns_container_inner(
+        &self,
+        structs: &BTreeMap<String, StructInfo>,
+        enums: &BTreeMap<String, EnumInfo>,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        match self {
+            Self::Vec(_) | Self::Map { .. } | Self::SlotMap(_) => true,
+            Self::Result { ok, err } => {
+                ok.owns_container_inner(structs, enums, visited)
+                    || err.owns_container_inner(structs, enums, visited)
+            }
+            Self::Struct(name) => {
+                visited.insert(name.clone())
+                    && structs.get(name).is_some_and(|info| {
+                        info.fields
+                            .iter()
+                            .any(|f| f.ty.owns_container_inner(structs, enums, visited))
+                    })
+            }
+            Self::Enum(name) => {
+                visited.insert(name.clone())
+                    && enums.get(name).is_some_and(|info| {
+                        info.variants
+                            .iter()
+                            .flat_map(|v| v.fields.iter())
+                            .any(|t| t.owns_container_inner(structs, enums, visited))
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// คืนชื่อชนิดสำหรับแสดงผลใน diagnostic และ `dbg(...)`
     #[must_use]
     pub fn display_name(&self) -> String {
@@ -301,6 +346,17 @@ impl Type {
             Self::TestingT => "testing.T".to_string(),
             Self::Struct(name) | Self::Enum(name) => name.clone(),
         }
+    }
+}
+
+/// คืน `true` เมื่อค่าของนิพจน์ยังมีเจ้าของอื่นอยู่ (อ่านจากตัวแปร/ฟิลด์/สมาชิก/pointer) ไม่ใช่ค่าชั่วคราวใหม่
+#[must_use]
+pub fn is_place_expr(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } => true,
+        ExprKind::Unary { op, .. } => matches!(op, vex_parser::UnaryOp::Deref),
+        ExprKind::Dbg { expr: inner } => is_place_expr(inner),
+        _ => false,
     }
 }
 

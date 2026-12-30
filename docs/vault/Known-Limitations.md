@@ -11,7 +11,7 @@
   - คู่ base + combining mark ที่พบบ่อยในอักษรละติน (เช่น `caf\u{00E9}` vs `cafe\u{0301}`)
 - **ข้อจำกัดที่ยังไม่ครอบคลุม:**
   - ยังไม่ใช่ตาราง Unicode 16 multi-script decomposition/composition เต็มรูปแบบ (อักขระสคริปต์อื่นนอกช่วงภาษาไทย/ลาวและละตินพื้นฐานยังคืนผลตาม Canonical Ordering ที่รู้จักโดยไม่ทำข้อมูลเสียหาย)
-  - AOT C99 shim (`vex build`) สำหรับ `text.nfc` เป็น pass-through ใน Phase 3 (ฝั่ง JIT `vex run` / `vex test` ใช้ `text_runtime.rs` เต็มรูปแบบ)
+  - buffer ที่ `text.nfc` คืน (เช่นเดียวกับ `io.read_line`) ไม่มีเจ้าของในระบบชนิดเพราะ `str` เป็น view จึงคงอยู่จนจบโปรแกรมใน AOT
   - การคำนวณ `span.col` ใน `--format=text` นับตาม Unicode scalar value (`char`) ยังไม่ได้คำนวณ display width แบบ Grapheme Cluster สำหรับการจัดแนว caret บน terminal ภาษาไทย
 - **แผนแก้ไข:**
   - Phase 4 ขยายตาราง Unicode 16 เต็มรูปแบบและรวม `text_runtime` เข้ากับ static runtime library สำหรับ AOT
@@ -34,3 +34,12 @@
 ## KL-005 — Explicit Pointer Cast Syntax (`*mut T → *const T`)
 - **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-sema/src/types.rs](../../crates/vex-sema/src/types.rs)
 - **สถานะ:** ปิดแล้ว (`D-024`): syntax `(*const T)(p)` / `(*mut T)(p)` รองรับ pointer↔pointer แบบครอบชนิด pointer และต้องอยู่ใน `unsafe { ... }`
+
+## KL-006 — ขอบเขตของ Drop สำหรับค่า Owned (`D-025`)
+- **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-ir/src/lower.rs](../../crates/vex-ir/src/lower.rs), [crates/vex-sema/src/ownership.rs](../../crates/vex-sema/src/ownership.rs)
+- **ข้อจำกัด:**
+  - ซ้อน container ใน container/slice ไม่ได้ (`Vec[Vec[T]]`, `Map[K, Vec[T]]`) — ปฏิเสธด้วย `E0204`
+  - ย้าย container ออกจากฟิลด์ของ `struct` หรือ payload ของ `enum` ไม่ได้ (ใช้งานผ่านตัวแปรเดิมได้)
+  - ค่าชั่วคราวที่ใช้เป็น receiver หรืออาร์กิวเมนต์ `let` โดยไม่ผูกตัวแปร เช่น `mkv().len()` ยัง leak (ไม่ใช่ UAF) ให้ผูกตัวแปรก่อน
+  - เขียนทับ aggregate ผ่าน raw pointer (`*p = ...`) ไม่คืนค่าเดิม เพราะพิสูจน์ไม่ได้ว่ายังมีชีวิต
+- **แผนแก้ไข:** Phase 4 เพิ่ม temporary drop scope และ element drop glue ใน runtime

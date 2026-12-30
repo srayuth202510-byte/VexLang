@@ -11,7 +11,7 @@ mod types;
 pub use modules::{BUILTIN_STD_MODULES, ModuleUnit, is_builtin_std_module, merge_modules};
 pub use types::{
     BuildProfile, CheckOptions, CheckedProgram, EnumInfo, EnumVariantInfo, FieldInfo, FuncSig,
-    StructInfo, Type,
+    StructInfo, Type, is_place_expr,
 };
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

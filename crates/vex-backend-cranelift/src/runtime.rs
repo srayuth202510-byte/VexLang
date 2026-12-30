@@ -1334,6 +1334,17 @@ fn leak_owned_str(s: String) -> (*const u8, u64) {
     (ptr, len)
 }
 
+/// เขียนข้อความ `Err` ลง payload ของ `Result[T, str]` ที่ผู้เรียกจองไว้
+fn write_err_payload(out_ptr: *mut u8, msg: &str) {
+    let (ep, el) = leak_owned_str(msg.to_string());
+    let slot = out_ptr.cast::<u64>();
+    // SAFETY: out_ptr ไม่เป็น null และมีพื้นที่ payload >= 16 ไบต์ตาม layout ของ `Result[T, str]`
+    unsafe {
+        slot.write_unaligned(ep as usize as u64);
+        slot.add(1).write_unaligned(el);
+    }
+}
+
 /// ล้าง `Vec`, `Map`, และ buffer สตริง/slice ของ stdlib หลังจบการรัน JIT
 pub(crate) fn cleanup_std_allocations() {
     let pending_vecs: Vec<usize> = ACTIVE_VECS.with(|s| std::mem::take(&mut *s.borrow_mut()));
@@ -1654,7 +1665,11 @@ pub(crate) extern "C" fn vex_vec_push_jit(vec_ptr: *mut u8, val_ptr: *const u8) 
 }
 
 pub(crate) extern "C" fn vex_vec_get_jit(vec_ptr: *mut u8, idx: u64, out_ptr: *mut u8) -> u8 {
-    if vec_ptr.is_null() || out_ptr.is_null() {
+    if out_ptr.is_null() {
+        return 1;
+    }
+    if vec_ptr.is_null() {
+        write_err_payload(out_ptr, "index out of bounds");
         return 1;
     }
     // SAFETY: vec_ptr มาจาก `vex_vec_new_jit` และ out_ptr มีพื้นที่ >= max(elem_size, 16)
@@ -1662,10 +1677,7 @@ pub(crate) extern "C" fn vex_vec_get_jit(vec_ptr: *mut u8, idx: u64, out_ptr: *m
         let v = &*vec_ptr.cast::<JitVec>();
         let i = usize::try_from(idx).unwrap_or(usize::MAX);
         if i >= v.len {
-            let (ep, el) = leak_owned_str("index out of bounds".to_string());
-            let slot = out_ptr.cast::<u64>();
-            slot.write_unaligned(ep as usize as u64);
-            slot.add(1).write_unaligned(el);
+            write_err_payload(out_ptr, "index out of bounds");
             return 1;
         }
         let off = i * v.elem_size;
@@ -1764,7 +1776,11 @@ pub(crate) extern "C" fn vex_map_get_jit(
     key_ptr: *const u8,
     out_ptr: *mut u8,
 ) -> u8 {
-    if map_ptr.is_null() || key_ptr.is_null() || out_ptr.is_null() {
+    if out_ptr.is_null() {
+        return 1;
+    }
+    if map_ptr.is_null() || key_ptr.is_null() {
+        write_err_payload(out_ptr, "key not found");
         return 1;
     }
     // SAFETY: map_ptr มาจาก `vex_map_new_jit`, out_ptr มีพื้นที่ >= max(val_size, 16)
@@ -1775,10 +1791,7 @@ pub(crate) extern "C" fn vex_map_get_jit(
             std::ptr::copy_nonoverlapping(val_bytes.as_ptr(), out_ptr, m.val_size);
             0
         } else {
-            let (ep, el) = leak_owned_str("key not found".to_string());
-            let slot = out_ptr.cast::<u64>();
-            slot.write_unaligned(ep as usize as u64);
-            slot.add(1).write_unaligned(el);
+            write_err_payload(out_ptr, "key not found");
             1
         }
     }

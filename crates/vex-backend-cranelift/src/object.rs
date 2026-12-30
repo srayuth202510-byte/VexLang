@@ -17,10 +17,13 @@ use crate::dwarf::{self, FuncLineInfo};
 use crate::lower::{backend_err, define_entry_wrapper, find_main_func, lower_module};
 
 /// C99 runtime shim สำหรับ native executable (`__vex_panic`, `__vex_dbg_*`, `__vex_str_eq`)
-const C_RUNTIME_SHIM: &str = r#"#include <stdint.h>
+const C_RUNTIME_SHIM: &str = r#"#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include "vex_text_tables.h"
 
 #ifndef VEX_DEFAULT_LANG_TH
 #define VEX_DEFAULT_LANG_TH 0
@@ -33,6 +36,40 @@ static int vex_use_thai(void) {
         if (strcmp(env, "en") == 0) return 0;
     }
     return VEX_DEFAULT_LANG_TH;
+}
+
+/* หยุดแบบ fail-closed เมื่อ runtime ทำงานต่ออย่างถูกต้องไม่ได้ (`P1`) */
+static void vex_fatal(const char *en, const char *th) {
+    fprintf(stderr, "error[E0910]: %s\n", vex_use_thai() ? th : en);
+    fflush(stderr);
+    exit(1);
+}
+static void vex_oom(void) { vex_fatal("out of memory", "หน่วยความจำไม่พอ"); }
+/* จอง count * size ไบต์ โดยหยุดเมื่อ overflow หรือจองไม่ได้ (ไม่คืน NULL) */
+static void *vex_xrealloc(void *old, uint64_t count, uint64_t size) {
+    if (size != 0 && count > (uint64_t)SIZE_MAX / size) vex_oom();
+    size_t bytes = (size_t)(count * size);
+    void *p = realloc(old, bytes ? bytes : 1);
+    if (p == NULL) vex_oom();
+    return p;
+}
+static uint64_t vex_grow_cap(uint64_t cap) {
+    if (cap > UINT64_MAX / 2) vex_oom();
+    return cap * 2;
+}
+static void vex_write_err(uint8_t *out, const char *msg) {
+    uint64_t p = (uint64_t)(uintptr_t)msg, l = (uint64_t)strlen(msg);
+    memcpy(out, &p, 8);
+    memcpy(out + 8, &l, 8);
+}
+
+static int vex_argc = 0;
+static char **vex_argv = NULL;
+extern int32_t __vex_entry(void);
+int main(int argc, char **argv) {
+    vex_argc = argc;
+    vex_argv = argv;
+    return (int)__vex_entry();
 }
 
 void __vex_panic(
@@ -581,9 +618,11 @@ uint64_t __vex_text_cp_count(const uint8_t *p, uint64_t len) {
     for (uint64_t i = 0; i < len; i++) { if ((p[i] & 0xC0) != 0x80) n++; }
     return n;
 }
-static int vex_is_thai_ext(uint32_t cp) {
-    return cp == 0x0E31 || (cp >= 0x0E33 && cp <= 0x0E3A) || (cp >= 0x0E47 && cp <= 0x0E4E)
-        || (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0xFE00 && cp <= 0xFE0F) || cp == 0x200D;
+static int vex_is_grapheme_ext(uint32_t cp) {
+    for (size_t i = 0; i < sizeof(VEX_GRAPHEME_EXT) / sizeof(VEX_GRAPHEME_EXT[0]); i++) {
+        if (cp >= VEX_GRAPHEME_EXT[i].lo && cp <= VEX_GRAPHEME_EXT[i].hi) return 1;
+    }
+    return 0;
 }
 static uint32_t vex_utf8_next(const uint8_t *p, uint64_t len, uint64_t *pos) {
     uint64_t i = *pos;
@@ -596,14 +635,18 @@ static uint32_t vex_utf8_next(const uint8_t *p, uint64_t len, uint64_t *pos) {
     *pos = i + 1; return 0xFFFD;
 }
 uint64_t __vex_text_grapheme_next(const uint8_t *p, uint64_t len, uint64_t idx) {
+    while (idx < len && (p[idx] & 0xC0) == 0x80) idx++;
     if (idx >= len) return len;
     uint64_t pos = idx;
     uint32_t first = vex_utf8_next(p, len, &pos);
     if (first == '\r' && pos < len && p[pos] == '\n') return pos + 1;
+    int pending_zwj = first == 0x200D;
     while (pos < len) {
-        uint64_t save = pos;
-        uint32_t cp = vex_utf8_next(p, len, &pos);
-        if (!vex_is_thai_ext(cp)) { pos = save; break; }
+        uint64_t next = pos;
+        uint32_t cp = vex_utf8_next(p, len, &next);
+        if (!pending_zwj && !vex_is_grapheme_ext(cp)) break;
+        pos = next;
+        pending_zwj = cp == 0x200D;
     }
     return pos;
 }
@@ -612,9 +655,60 @@ uint64_t __vex_text_grapheme_count(const uint8_t *p, uint64_t len) {
     while (i < len) { uint64_t nx = __vex_text_grapheme_next(p, len, i); if (nx <= i) break; n++; i = nx; }
     return n;
 }
+static uint32_t vex_ccc(uint32_t cp) {
+    for (size_t i = 0; i < sizeof(VEX_CCC) / sizeof(VEX_CCC[0]); i++) {
+        if (cp >= VEX_CCC[i].lo && cp <= VEX_CCC[i].hi) return VEX_CCC[i].ccc;
+    }
+    return 0;
+}
+static uint32_t vex_compose(uint32_t base, uint32_t mark) {
+    for (size_t i = 0; i < sizeof(VEX_COMPOSE) / sizeof(VEX_COMPOSE[0]); i++) {
+        if (VEX_COMPOSE[i].base == base && VEX_COMPOSE[i].mark == mark) return VEX_COMPOSE[i].composed;
+    }
+    return 0;
+}
+static uint64_t vex_utf8_put(uint8_t *o, uint32_t cp) {
+    if (cp < 0x80) { o[0] = (uint8_t)cp; return 1; }
+    if (cp < 0x800) { o[0] = (uint8_t)(0xC0 | (cp >> 6)); o[1] = (uint8_t)(0x80 | (cp & 0x3F)); return 2; }
+    if (cp < 0x10000) {
+        o[0] = (uint8_t)(0xE0 | (cp >> 12)); o[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        o[2] = (uint8_t)(0x80 | (cp & 0x3F)); return 3;
+    }
+    o[0] = (uint8_t)(0xF0 | (cp >> 18)); o[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
+    o[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); o[3] = (uint8_t)(0x80 | (cp & 0x3F)); return 4;
+}
+/* Canonical Ordering + composition แบบเดียวกับ `text_runtime::normalize_nfc`; คืน buffer ใหม่เสมอ ไม่ alias input */
 void __vex_text_nfc(const uint8_t *p, uint64_t len, const uint8_t **out_p, uint64_t *out_l) {
-    if (out_p) *out_p = p;
-    if (out_l) *out_l = len;
+    uint32_t *cps = (uint32_t *)vex_xrealloc(NULL, len, sizeof(uint32_t));
+    uint64_t n = 0, pos = 0;
+    while (pos < len) cps[n++] = vex_utf8_next(p, len, &pos);
+    /* stable insertion sort ภายในช่วง combining mark ที่ติดกัน */
+    for (uint64_t i = 1; i < n; i++) {
+        uint32_t cp = cps[i], c = vex_ccc(cp);
+        uint64_t j = i;
+        while (c != 0 && j > 0 && vex_ccc(cps[j - 1]) > c) { cps[j] = cps[j - 1]; j--; }
+        cps[j] = cp;
+    }
+    uint64_t w = 0, i = 0;
+    while (i < n) {
+        uint64_t base = w++;
+        uint32_t last = 0;
+        int starter = vex_ccc(cps[i]) == 0;
+        cps[base] = cps[i++];
+        while (starter && i < n) {
+            uint32_t mark = cps[i], c = vex_ccc(mark), made;
+            if (c == 0) break;
+            i++;
+            made = last < c ? vex_compose(cps[base], mark) : 0;
+            if (made != 0) { cps[base] = made; } else { cps[w++] = mark; last = c; }
+        }
+    }
+    uint8_t *out = (uint8_t *)vex_xrealloc(NULL, w, 4);
+    uint64_t o = 0;
+    for (uint64_t k = 0; k < w; k++) o += vex_utf8_put(out + o, cps[k]);
+    free(cps);
+    if (out_p) *out_p = out;
+    if (out_l) *out_l = o;
 }
 uint8_t __vex_text_is_valid_utf8(const uint8_t *p, uint64_t len) {
     uint64_t i = 0;
@@ -707,7 +801,23 @@ uint8_t __vex_io_read_line(const uint8_t **out_p, uint64_t *out_l) {
     if (out_l) *out_l = (uint64_t)len;
     return 0;
 }
-void __vex_os_args(const uint8_t **out_p, uint64_t *out_l) { if (out_p) *out_p = NULL; if (out_l) *out_l = 0; }
+typedef struct { const uint8_t *ptr; uint64_t len; } vex_str_t;
+void __vex_os_args(const uint8_t **out_p, uint64_t *out_l) {
+    static vex_str_t *cached = NULL;
+    uint64_t n = vex_argc > 0 ? (uint64_t)vex_argc : 0;
+    if (cached == NULL) {
+        cached = (vex_str_t *)vex_xrealloc(NULL, n, sizeof(vex_str_t));
+        for (uint64_t i = 0; i < n; i++) {
+            cached[i].ptr = (const uint8_t *)vex_argv[i];
+            cached[i].len = (uint64_t)strlen(vex_argv[i]);
+            if (!__vex_text_is_valid_utf8(cached[i].ptr, cached[i].len)) {
+                vex_fatal("command-line argument is not valid UTF-8", "อาร์กิวเมนต์ของโปรแกรมไม่ใช่ UTF-8 ที่ถูกต้อง");
+            }
+        }
+    }
+    if (out_p) *out_p = (const uint8_t *)cached;
+    if (out_l) *out_l = n;
+}
 uint8_t __vex_os_getenv(const uint8_t *kp, uint64_t kl, const uint8_t **out_p, uint64_t *out_l) {
     char *k = (char *)malloc((size_t)kl + 1);
     if (!k) return 1;
@@ -726,7 +836,13 @@ uint8_t __vex_os_getenv(const uint8_t *kp, uint64_t kl, const uint8_t **out_p, u
     return 0;
 }
 void __vex_os_exit(int32_t code) { exit(code); }
-uint64_t __vex_clock_now_ms(void) { return 0; }
+uint64_t __vex_clock_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        vex_fatal("cannot read system clock", "อ่านนาฬิกาของระบบไม่สำเร็จ");
+    }
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
 int32_t __vex_net_tcp_connect(const uint8_t *ap, uint64_t al, const uint8_t **ep, uint64_t *el) {
     (void)ap; (void)al;
     static const char e[] = "network disabled in safe runtime";
@@ -737,19 +853,20 @@ int32_t __vex_net_tcp_connect(const uint8_t *ap, uint64_t al, const uint8_t **ep
 typedef struct { uint8_t *data; uint64_t len; uint64_t cap; uint64_t es; } vex_vec_t;
 void *__vex_vec_new(uint64_t cap, uint64_t es, uint64_t ea) {
     (void)ea;
-    vex_vec_t *v = (vex_vec_t *)calloc(1, sizeof(vex_vec_t));
-    if (!v) return NULL;
+    vex_vec_t *v = (vex_vec_t *)vex_xrealloc(NULL, 1, sizeof(vex_vec_t));
     v->es = es ? es : 1;
     v->cap = cap ? cap : 4;
-    v->data = (uint8_t *)calloc((size_t)v->cap, (size_t)v->es);
+    v->len = 0;
+    v->data = (uint8_t *)vex_xrealloc(NULL, v->cap, v->es);
     return v;
 }
 void __vex_vec_push(void *vp, const uint8_t *val) {
     vex_vec_t *v = (vex_vec_t *)vp;
     if (!v || !val) return;
     if (v->len >= v->cap) {
-        v->cap *= 2;
-        v->data = (uint8_t *)realloc(v->data, (size_t)(v->cap * v->es));
+        uint64_t cap = vex_grow_cap(v->cap);
+        v->data = (uint8_t *)vex_xrealloc(v->data, cap, v->es);
+        v->cap = cap;
     }
     memcpy(v->data + v->len * v->es, val, (size_t)v->es);
     v->len++;
@@ -757,9 +874,7 @@ void __vex_vec_push(void *vp, const uint8_t *val) {
 uint8_t __vex_vec_get(void *vp, uint64_t idx, uint8_t *out) {
     vex_vec_t *v = (vex_vec_t *)vp;
     if (!v || !out || idx >= v->len) {
-        static const char e[] = "index out of bounds";
-        uint64_t ep = (uint64_t)(uintptr_t)e, el = sizeof(e) - 1;
-        if (out) { memcpy(out, &ep, 8); memcpy(out + 8, &el, 8); }
+        if (out) vex_write_err(out, "index out of bounds");
         return 1;
     }
     memcpy(out, v->data + idx * v->es, (size_t)v->es);
@@ -772,10 +887,10 @@ typedef struct { uint8_t *k; uint64_t kl; uint8_t *v; } vex_map_entry_t;
 typedef struct { vex_map_entry_t *entries; uint64_t len; uint64_t cap; uint8_t kstr; uint64_t ks; uint64_t vs; } vex_map_t;
 void *__vex_map_new(uint64_t cap, uint8_t kstr, uint64_t ks, uint64_t vs, uint64_t va) {
     (void)va;
-    vex_map_t *m = (vex_map_t *)calloc(1, sizeof(vex_map_t));
-    if (!m) return NULL;
+    vex_map_t *m = (vex_map_t *)vex_xrealloc(NULL, 1, sizeof(vex_map_t));
+    m->len = 0;
     m->kstr = kstr; m->ks = ks ? ks : 1; m->vs = vs ? vs : 1; m->cap = cap ? cap : 4;
-    m->entries = (vex_map_entry_t *)calloc((size_t)m->cap, sizeof(vex_map_entry_t));
+    m->entries = (vex_map_entry_t *)vex_xrealloc(NULL, m->cap, sizeof(vex_map_entry_t));
     return m;
 }
 static void vex_map_key_slice(vex_map_t *m, const uint8_t *kp, const uint8_t **out_k, uint64_t *out_kl) {
@@ -794,27 +909,27 @@ void __vex_map_insert(void *mp, const uint8_t *kp, const uint8_t *vp) {
         }
     }
     if (m->len >= m->cap) {
-        m->cap *= 2;
-        m->entries = (vex_map_entry_t *)realloc(m->entries, (size_t)m->cap * sizeof(vex_map_entry_t));
+        uint64_t cap = vex_grow_cap(m->cap);
+        m->entries = (vex_map_entry_t *)vex_xrealloc(m->entries, cap, sizeof(vex_map_entry_t));
+        m->cap = cap;
     }
-    uint8_t *kc = (uint8_t *)malloc((size_t)(kl ? kl : 1));
-    uint8_t *vc = (uint8_t *)malloc((size_t)m->vs);
+    uint8_t *kc = (uint8_t *)vex_xrealloc(NULL, kl, 1);
+    uint8_t *vc = (uint8_t *)vex_xrealloc(NULL, m->vs, 1);
     if (kl) memcpy(kc, kb, (size_t)kl);
     memcpy(vc, vp, (size_t)m->vs);
     m->entries[m->len].k = kc; m->entries[m->len].kl = kl; m->entries[m->len].v = vc; m->len++;
 }
 uint8_t __vex_map_get(void *mp, const uint8_t *kp, uint8_t *out) {
     vex_map_t *m = (vex_map_t *)mp;
-    if (!m || !kp || !out) return 1;
+    if (!out) return 1;
+    if (!m || !kp) { vex_write_err(out, "key not found"); return 1; }
     const uint8_t *kb; uint64_t kl; vex_map_key_slice(m, kp, &kb, &kl);
     for (uint64_t i = 0; i < m->len; i++) {
         if (m->entries[i].kl == kl && (kl == 0 || memcmp(m->entries[i].k, kb, (size_t)kl) == 0)) {
             memcpy(out, m->entries[i].v, (size_t)m->vs); return 0;
         }
     }
-    static const char e[] = "key not found";
-    uint64_t ep = (uint64_t)(uintptr_t)e, el = sizeof(e) - 1;
-    memcpy(out, &ep, 8); memcpy(out + 8, &el, 8);
+    vex_write_err(out, "key not found");
     return 1;
 }
 uint64_t __vex_map_len(void *mp) { return mp ? ((vex_map_t *)mp)->len : 0; }
@@ -927,7 +1042,8 @@ pub(crate) fn compile_object(ir: &IrModule<Verified>) -> Result<Vec<u8>, Box<Dia
     };
     let _ = define_entry_wrapper(
         &mut module,
-        "main",
+        // `main` ตัวจริงอยู่ใน C shim เพื่อรับ argc/argv ให้ `os.args()`
+        "__vex_entry",
         Linkage::Export,
         main_cl_id,
         main_ret,
@@ -1003,7 +1119,12 @@ pub(crate) fn build_executable(
             suggested_edits: Vec::new(),
         })
     })?;
-    std::fs::write(&rt_path, C_RUNTIME_SHIM).map_err(|e| {
+    std::fs::write(
+        tmp_dir.join("vex_text_tables.h"),
+        crate::text_runtime::c_tables(),
+    )
+    .and_then(|()| std::fs::write(&rt_path, C_RUNTIME_SHIM))
+    .map_err(|e| {
         Box::new(Diagnostic {
             code: "E0402",
             kind: "linker_failed",

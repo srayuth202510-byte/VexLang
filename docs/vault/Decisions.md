@@ -1,4 +1,4 @@
-# VexLang — Architecture Decisions (`D-001`–`D-024`)
+# VexLang — Architecture Decisions (`D-001`–`D-025`)
 
 > ห้ามรื้อการตัดสินใจที่บันทึกไว้แล้ว หากเห็นว่าควรเปลี่ยน ให้เสนอเป็น decision ใหม่ต่อท้ายรายการ
 
@@ -159,3 +159,12 @@
 - **ตัดสินใจ:**
   1. `slotmap_new(cap)` คงเดิม และรองรับ `slotmap_new(cap, zero_on_free)` (2 อาร์กิวเมนต์) โดยตั้ง flag `zero_on_free` ของ SlotMap โดยตรง; flag ต้องเป็น identifier `zero_on_free` เท่านั้น มิฉะนั้น `E0202`
   2. pointer cast ใช้รูป `(*const T)(expr)` / `(*mut T)(expr)` (มีวงเล็บครอบชนิด pointer) แปลงได้เฉพาะ `*mut T -> *const T`, `*const T -> *mut T` (ต้องอยู่ใน `unsafe`) และ pointer ชนิดเดียวกัน; ห้ามตัวเลข→pointer หรือ pointer→ตัวเลขใน safe phase นี้ (`E0202`); ตรวจ ownership/region ตามกฎเดิม
+
+## D-025 — Implicit Move & Recursive Drop ของค่าที่เป็นเจ้าของ Container
+- **สถานะ:** Accepted (Phase 3 — ปิด `BUG-015`/`BUG-017` โดยต่อยอด `D-004`, `D-013`, `D-017`)
+- **ตัดสินใจ:**
+  1. **นิยาม owned:** ชนิดที่ `Type::owns_container` เป็นจริง คือ `Vec`/`Map`/`SlotMap` หรือ `Result`/`struct`/`enum` ที่มีชนิดเหล่านี้ซ้อนอยู่ ใช้ฟังก์ชันเดียวกันทั้ง `vex-sema` และ `vex-ir`
+  2. **Implicit move:** `:=`, `var`, `=`, `return`, `Ok`/`Err`, struct literal, enum variant, `?` และ `t.must` บนค่า owned ทำให้ตัวแปรต้นทางเป็น `Moved` (`E0208` เมื่อใช้ซ้ำ) การทิ้งตัวแปรลง `_` ไม่ถือเป็นการโอน; `[]T` และ `enum`/`struct` ที่ไม่มี container ข้างในคงพฤติกรรมเดิม
+  3. **ห้ามโอนบางส่วน:** โอนออกจากฟิลด์/สมาชิก/pointer และจากพารามิเตอร์ `let`/`inout` เป็น `E0204`
+  4. **Drop:** `vex-ir` คืน container ทุกตัวแบบ recursive เมื่อออก scope หรือถูกเขียนทับ โดย container ตรงๆ ใช้ null และ aggregate ใช้ drop flag บน stack (ไม่เปลี่ยน layout ของค่า)
+  5. **ห้ามซ้อน container ใน container/slice:** `push`/`insert`/`Insert`/`s[i] =` ด้วยค่า owned เป็น `E0204` เพราะ `get` คัดลอกแบบ bitwise (`KL-006`)

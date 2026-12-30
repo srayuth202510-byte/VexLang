@@ -9,7 +9,7 @@ use vex_parser::{
     BinaryOp, Block, CallArg, DeferBody, ElseBranch, Expr, ExprKind, ForStmt, FuncDecl, IfStmt,
     ParamMode, Stmt, TopDecl, UnaryOp,
 };
-use vex_sema::{FuncSig, Type, TypedAst};
+use vex_sema::{FuncSig, Type, TypedAst, is_place_expr};
 
 use crate::ir::{
     BinOpKind, BlockId, CmpOp, EnumId, ExternId, FuncId, IrBlock, IrEnum, IrEnumVariant,
@@ -421,23 +421,22 @@ impl ModuleLowerer {
                 },
                 p_ast.span.clone(),
             );
+            // พารามิเตอร์ `move` ทำให้ฟังก์ชันนี้เป็นเจ้าของ จึงต้องคืนตอนออก scope
+            let drop_flag = if mode == ParamMode::Move {
+                fl.register_owned(slot, p_sema, inner_ir, &p_ast.span)
+            } else {
+                None
+            };
             fl.bind_var(
                 p_ast.name.clone(),
-                slot,
-                p_sema.clone(),
-                inner_ir,
-                is_indirect,
+                LocalVar {
+                    slot,
+                    sema_ty: p_sema.clone(),
+                    ir_ty: inner_ir,
+                    is_indirect,
+                    drop_flag,
+                },
             );
-            if mode == ParamMode::Move
-                && let Some(top) = fl.cleanup_scopes.last_mut()
-            {
-                match p_sema {
-                    Type::SlotMap(_) => top.slotmap_slots.push((slot, p_ast.span.clone())),
-                    Type::Vec(_) => top.vec_slots.push((slot, p_ast.span.clone())),
-                    Type::Map { .. } => top.map_slots.push((slot, p_ast.span.clone())),
-                    _ => {}
-                }
-            }
         }
 
         fl.lower_block(&func.body, false);
@@ -477,6 +476,20 @@ struct LocalVar {
     ir_ty: IrType,
     /// `true` สำหรับพารามิเตอร์ `inout` ซึ่ง `slot` เก็บ `IrType::Ptr` ชี้ไปหาตำแหน่งจริงของผู้เรียก
     is_indirect: bool,
+    /// ช่อง `bool` บอกว่าตัวแปร aggregate (`struct`/`enum`/`Result`) ยังเป็นเจ้าของ container ภายในอยู่
+    drop_flag: Option<SlotId>,
+}
+
+/// ตัวแปรที่ scope เป็นเจ้าของ container และต้องคืนเมื่อออก scope (`D-025`)
+///
+/// container ตรงๆ ใช้ค่า null แทนสถานะ "ย้ายออกแล้ว" ส่วน aggregate ใช้ `drop_flag`
+#[derive(Debug, Clone)]
+struct OwnedSlot {
+    slot: SlotId,
+    drop_flag: Option<SlotId>,
+    sema_ty: Type,
+    ir_ty: IrType,
+    span: Span,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -497,11 +510,8 @@ struct ArenaScopeInfo {
 #[derive(Debug, Clone, Default)]
 struct ScopeCleanup {
     defers: Vec<DeferBody>,
-    /// ช่อง stack ของตัวแปร `SlotMap[T]` ที่ scope นี้เป็นเจ้าของ (คืนหลัง `defer` และก่อน `ArenaExit`)
-    slotmap_slots: Vec<(SlotId, Span)>,
-    /// ช่อง stack ของตัวแปร `Vec[T]` และ `Map[K, V]` ที่ scope นี้เป็นเจ้าของ (`D-022`)
-    vec_slots: Vec<(SlotId, Span)>,
-    map_slots: Vec<(SlotId, Span)>,
+    /// ตัวแปรที่เป็นเจ้าของ container ตามลำดับประกาศ (คืนแบบ LIFO หลัง `defer` และก่อน `ArenaExit`)
+    owned: Vec<OwnedSlot>,
     arena: Option<ArenaScopeInfo>,
 }
 
@@ -625,63 +635,12 @@ impl<'m> FnLowerer<'m> {
     fn emit_scope_cleanup(&mut self, scope: &ScopeCleanup) {
         // ขั้นที่ 1: รัน defer แบบ LIFO (ระหว่างนี้ SlotMap และ @arena ของ scope ยังมีชีวิตอยู่)
         self.emit_defer_list_lifo(&scope.defers);
-        // ขั้นที่ 2: คืน/zero-wipe SlotMap ที่ scope นี้เป็นเจ้าของแบบ LIFO
-        for (slot, span) in scope.slotmap_slots.iter().rev() {
+        // ขั้นที่ 2: คืน/zero-wipe container ที่ scope นี้เป็นเจ้าของแบบ LIFO
+        for owned in scope.owned.iter().rev() {
             if self.is_terminated() {
                 break;
             }
-            let addr = self.emit_val(
-                IrType::Ptr,
-                IrInstKind::SlotAddr { slot: *slot },
-                span.clone(),
-            );
-            let map_ptr = self.emit_val(
-                IrType::Ptr,
-                IrInstKind::Load {
-                    ptr: addr,
-                    ty: IrType::Ptr,
-                },
-                span.clone(),
-            );
-            self.emit_void(IrInstKind::SlotMapFree { map: map_ptr }, span.clone());
-        }
-        for (slot, span) in scope.vec_slots.iter().rev() {
-            if self.is_terminated() {
-                break;
-            }
-            let addr = self.emit_val(
-                IrType::Ptr,
-                IrInstKind::SlotAddr { slot: *slot },
-                span.clone(),
-            );
-            let vec_ptr = self.emit_val(
-                IrType::Ptr,
-                IrInstKind::Load {
-                    ptr: addr,
-                    ty: IrType::Ptr,
-                },
-                span.clone(),
-            );
-            self.emit_void(IrInstKind::VecFree { vec: vec_ptr }, span.clone());
-        }
-        for (slot, span) in scope.map_slots.iter().rev() {
-            if self.is_terminated() {
-                break;
-            }
-            let addr = self.emit_val(
-                IrType::Ptr,
-                IrInstKind::SlotAddr { slot: *slot },
-                span.clone(),
-            );
-            let map_ptr = self.emit_val(
-                IrType::Ptr,
-                IrInstKind::Load {
-                    ptr: addr,
-                    ty: IrType::Ptr,
-                },
-                span.clone(),
-            );
-            self.emit_void(IrInstKind::MapFree { map: map_ptr }, span.clone());
+            self.emit_drop_slot(owned);
         }
         // ขั้นที่ 3: คืน/zero-wipe @arena ของ scope นี้
         if let Some(ref arena) = scope.arena
@@ -718,35 +677,21 @@ impl<'m> FnLowerer<'m> {
                         }
                         self.lower_stmt(stmt);
                     }
+                    if !self.is_terminated() {
+                        self.emit_top_scope_defers();
+                    }
                     let _ = self.cleanup_scopes.pop();
                     let _ = self.scopes.pop();
                 }
-                DeferBody::Expr(expr) => {
-                    let _ = self.lower_expr(expr, None);
-                }
+                DeferBody::Expr(expr) => self.lower_discard(expr, None, &expr.span),
             }
         }
         self.cleanup_scopes = saved;
     }
 
-    fn bind_var(
-        &mut self,
-        name: String,
-        slot: SlotId,
-        sema_ty: Type,
-        ir_ty: IrType,
-        is_indirect: bool,
-    ) {
+    fn bind_var(&mut self, name: String, var: LocalVar) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(
-                name,
-                LocalVar {
-                    slot,
-                    sema_ty,
-                    ir_ty,
-                    is_indirect,
-                },
-            );
+            scope.insert(name, var);
         }
     }
 
@@ -779,6 +724,289 @@ impl<'m> FnLowerer<'m> {
 
     fn is_owned_container(ty: &Type) -> bool {
         matches!(ty, Type::SlotMap(_) | Type::Vec(_) | Type::Map { .. })
+    }
+
+    fn owns_container(&self, ty: &Type) -> bool {
+        ty.owns_container(&self.module.ast_structs, &self.module.ast_enums)
+    }
+
+    fn emit_slot_load(&mut self, slot: SlotId, ty: IrType, span: &Span) -> ValueId {
+        let ptr = self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
+        self.emit_val(ty, IrInstKind::Load { ptr, ty }, span.clone())
+    }
+
+    fn emit_drop_flag(&mut self, flag: SlotId, live: bool, span: &Span) {
+        let val = self.emit_val(IrType::Bool, IrInstKind::ConstBool(live), span.clone());
+        let ptr = self.emit_val(
+            IrType::Ptr,
+            IrInstKind::SlotAddr { slot: flag },
+            span.clone(),
+        );
+        self.emit_void(
+            IrInstKind::Store {
+                ptr,
+                val,
+                ty: IrType::Bool,
+            },
+            span.clone(),
+        );
+    }
+
+    /// ลงทะเบียนตัวแปรที่เพิ่งเก็บค่าแล้วให้ scope ปัจจุบันคืน container ให้ (คืน slot ของ drop flag ถ้ามี)
+    fn register_owned(
+        &mut self,
+        slot: SlotId,
+        sema_ty: &Type,
+        ir_ty: IrType,
+        span: &Span,
+    ) -> Option<SlotId> {
+        if !self.owns_container(sema_ty) {
+            return None;
+        }
+        let drop_flag = if Self::is_owned_container(sema_ty) {
+            None
+        } else {
+            let flag = self.new_slot("$drop_flag", IrType::Bool, span);
+            self.emit_drop_flag(flag, true, span);
+            Some(flag)
+        };
+        if let Some(top) = self.cleanup_scopes.last_mut() {
+            top.owned.push(OwnedSlot {
+                slot,
+                drop_flag,
+                sema_ty: sema_ty.clone(),
+                ir_ty,
+                span: span.clone(),
+            });
+        }
+        drop_flag
+    }
+
+    /// แตกแขนงไปทำ `body` เฉพาะเมื่อ `cond` เป็นจริง แล้วกลับมารวมที่บล็อกเดียว
+    fn emit_when(&mut self, cond: ValueId, span: &Span, body: impl FnOnce(&mut Self)) {
+        let then_bb = self.new_block();
+        let cont_bb = self.new_block();
+        self.terminate(IrTerminator::CondBr {
+            cond,
+            then_bb,
+            else_bb: cont_bb,
+            span: span.clone(),
+        });
+        self.cur_bb = then_bb;
+        body(self);
+        self.terminate(IrTerminator::Br {
+            target: cont_bb,
+            span: span.clone(),
+        });
+        self.cur_bb = cont_bb;
+    }
+
+    fn emit_tag_eq(&mut self, tag: ValueId, ty: IrType, expected: u32, span: &Span) -> ValueId {
+        let rhs = self.emit_val(
+            ty,
+            IrInstKind::ConstInt {
+                ty,
+                bits: u64::from(expected),
+            },
+            span.clone(),
+        );
+        self.emit_val(
+            IrType::Bool,
+            IrInstKind::Cmp {
+                op: CmpOp::Eq,
+                ty,
+                lhs: tag,
+                rhs,
+            },
+            span.clone(),
+        )
+    }
+
+    /// คืนตัวแปรหนึ่งตัวถ้ายังเป็นเจ้าของอยู่
+    fn emit_drop_slot(&mut self, owned: &OwnedSlot) {
+        let drop_now = |fl: &mut Self| {
+            let val = fl.emit_slot_load(owned.slot, owned.ir_ty, &owned.span);
+            fl.emit_drop_value(val, &owned.sema_ty, &owned.span);
+        };
+        match owned.drop_flag {
+            Some(flag) => {
+                let live = self.emit_slot_load(flag, IrType::Bool, &owned.span);
+                self.emit_when(live, &owned.span, drop_now);
+            }
+            None => drop_now(self),
+        }
+    }
+
+    /// คืน container ทุกตัวที่ `val` เป็นเจ้าของ รวมที่ซ้อนใน `struct`/`enum`/`Result`
+    fn emit_drop_value(&mut self, val: ValueId, ty: &Type, span: &Span) {
+        if !self.owns_container(ty) {
+            return;
+        }
+        match ty {
+            Type::Vec(_) | Type::Map { .. } | Type::SlotMap(_) => {
+                self.emit_container_free(val, ty, span);
+            }
+            Type::Struct(name) => {
+                let (Some(&struct_id), Some(info)) = (
+                    self.module.struct_ids.get(name),
+                    self.module.ast_structs.get(name).cloned(),
+                ) else {
+                    return;
+                };
+                for (idx, field) in info.fields.iter().enumerate() {
+                    if !self.owns_container(&field.ty) {
+                        continue;
+                    }
+                    let Some(f_ir) = self.module.sema_to_ir(&field.ty, span) else {
+                        return;
+                    };
+                    let f_val = self.emit_val(
+                        f_ir,
+                        IrInstKind::FieldGet {
+                            base: val,
+                            struct_id,
+                            field_idx: idx as u32,
+                        },
+                        span.clone(),
+                    );
+                    self.emit_drop_value(f_val, &field.ty, span);
+                }
+            }
+            Type::Result { ok, err } => {
+                let Some(IrType::Result(result_id)) = self.module.sema_to_ir(ty, span) else {
+                    return;
+                };
+                let tag = self.emit_val(
+                    IrType::U8,
+                    IrInstKind::ResultTag { val, result_id },
+                    span.clone(),
+                );
+                for (tag_val, side) in [(0, ok), (1, err)] {
+                    if !self.owns_container(side) {
+                        continue;
+                    }
+                    let Some(side_ir) = self.module.sema_to_ir(side, span) else {
+                        return;
+                    };
+                    let kind = if tag_val == 0 {
+                        IrInstKind::ResultUnwrapOk { val, result_id }
+                    } else {
+                        IrInstKind::ResultUnwrapErr { val, result_id }
+                    };
+                    let is_side = self.emit_tag_eq(tag, IrType::U8, tag_val, span);
+                    self.emit_when(is_side, span, |fl| {
+                        let payload = fl.emit_val(side_ir, kind, span.clone());
+                        fl.emit_drop_value(payload, side, span);
+                    });
+                }
+            }
+            Type::Enum(name) => {
+                let (Some(&enum_id), Some(info)) = (
+                    self.module.enum_ids.get(name),
+                    self.module.ast_enums.get(name).cloned(),
+                ) else {
+                    return;
+                };
+                let tag = self.emit_val(
+                    IrType::U32,
+                    IrInstKind::EnumTag { val, enum_id },
+                    span.clone(),
+                );
+                for (v_idx, variant) in info.variants.iter().enumerate() {
+                    if !variant.fields.iter().any(|t| self.owns_container(t)) {
+                        continue;
+                    }
+                    let is_variant = self.emit_tag_eq(tag, IrType::U32, v_idx as u32, span);
+                    self.emit_when(is_variant, span, |fl| {
+                        for (f_idx, f_ty) in variant.fields.iter().enumerate() {
+                            if !fl.owns_container(f_ty) {
+                                continue;
+                            }
+                            let Some(f_ir) = fl.module.sema_to_ir(f_ty, span) else {
+                                return;
+                            };
+                            let f_val = fl.emit_val(
+                                f_ir,
+                                IrInstKind::EnumFieldGet {
+                                    val,
+                                    enum_id,
+                                    variant: v_idx as u32,
+                                    field_idx: f_idx as u32,
+                                },
+                                span.clone(),
+                            );
+                            fl.emit_drop_value(f_val, f_ty, span);
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// คำนวณนิพจน์แล้วทิ้งผล: ค่าชั่วคราวถูกคืนทันที ส่วนค่าที่ยังมีเจ้าของเดิมปล่อยไว้ตามเดิม
+    fn lower_discard(&mut self, expr: &Expr, expected: Option<&Type>, span: &Span) {
+        if let Some((val, sema_ty, _)) = self.lower_expr(expr, expected)
+            && !is_place_expr(expr)
+        {
+            self.mark_moved(expr, span);
+            self.emit_drop_value(val, &sema_ty, span);
+        }
+    }
+
+    /// ประกาศตัวแปรท้องถิ่นจาก `value` พร้อมโอนความเป็นเจ้าของ container มายัง scope ปัจจุบัน
+    fn lower_local_decl(&mut self, name: &str, value: &Expr, expected: Option<&Type>, span: &Span) {
+        if name == "_" {
+            self.lower_discard(value, expected, span);
+            return;
+        }
+        let Some((val, sema_ty, ir_ty)) = self.lower_expr(value, expected) else {
+            return;
+        };
+        self.mark_moved(value, span);
+        let slot = self.new_slot(name, ir_ty, span);
+        let addr = self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
+        self.emit_void(
+            IrInstKind::Store {
+                ptr: addr,
+                val,
+                ty: ir_ty,
+            },
+            span.clone(),
+        );
+        let drop_flag = self.register_owned(slot, &sema_ty, ir_ty, span);
+        self.bind_var(
+            name.to_string(),
+            LocalVar {
+                slot,
+                sema_ty,
+                ir_ty,
+                is_indirect: false,
+                drop_flag,
+            },
+        );
+    }
+
+    /// ค่าเดิมของเป้าหมายคืนได้เมื่อรู้แน่ว่ายังมีชีวิต
+    ///
+    /// ผ่าน raw pointer ไม่รู้ว่า aggregate ปลายทางถูกย้ายออกแล้วหรือไม่ จึงยอม leak แทน double-free
+    fn is_droppable_place(target: &Expr, ty: &Type) -> bool {
+        fn through_ptr(expr: &Expr) -> bool {
+            match &expr.kind {
+                ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => through_ptr(base),
+                ExprKind::Unary { .. } => true,
+                _ => false,
+            }
+        }
+        let direct_container = Self::is_owned_container(ty)
+            && matches!(
+                &target.kind,
+                ExprKind::Unary {
+                    op: UnaryOp::Deref,
+                    ..
+                }
+            );
+        direct_container || !through_ptr(target)
     }
 
     fn emit_null_slot(&mut self, slot: SlotId, span: &Span) {
@@ -826,29 +1054,34 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
-    fn null_moved_owned_slot(&mut self, expr: &Expr, span: &Span) {
+    /// ปลดความเป็นเจ้าของของทุกตัวแปรที่ `expr` นำค่าไป (คู่กับ `consume_owned` ใน `vex-sema`, `D-025`)
+    fn mark_moved(&mut self, expr: &Expr, span: &Span) {
         match &expr.kind {
             ExprKind::Ident(var_name) => {
                 if let Some(var) = self.lookup_var(var_name).cloned()
                     && !var.is_indirect
-                    && Self::is_owned_container(&var.sema_ty)
                 {
-                    self.emit_null_slot(var.slot, span);
+                    if Self::is_owned_container(&var.sema_ty) {
+                        self.emit_null_slot(var.slot, span);
+                    } else if let Some(flag) = var.drop_flag {
+                        self.emit_drop_flag(flag, false, span);
+                    }
                 }
             }
+            ExprKind::Dbg { expr: inner } => self.mark_moved(inner, span),
             ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if matches!(n.as_str(), "Ok" | "Err")) => {
                 for arg in args {
-                    self.null_moved_owned_slot(&arg.expr, span);
+                    self.mark_moved(&arg.expr, span);
                 }
             }
             ExprKind::StructLit { fields, .. } => {
                 for f in fields {
-                    self.null_moved_owned_slot(&f.value, span);
+                    self.mark_moved(&f.value, span);
                 }
             }
             ExprKind::EnumVariant { args, .. } => {
                 for arg in args {
-                    self.null_moved_owned_slot(arg, span);
+                    self.mark_moved(arg, span);
                 }
             }
             _ => {}
@@ -1036,35 +1269,7 @@ impl<'m> FnLowerer<'m> {
     fn lower_stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::ShortVarDecl { name, value, span } => {
-                if let Some((val, sema_ty, ir_ty)) = self.lower_expr(value, None) {
-                    self.null_moved_owned_slot(value, span);
-                    if name == "_" {
-                        if Self::is_owned_container(&sema_ty) {
-                            self.emit_container_free(val, &sema_ty, span);
-                        }
-                        return;
-                    }
-                    let slot = self.new_slot(name, ir_ty, span);
-                    let addr =
-                        self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
-                    self.emit_void(
-                        IrInstKind::Store {
-                            ptr: addr,
-                            val,
-                            ty: ir_ty,
-                        },
-                        span.clone(),
-                    );
-                    if let Some(top) = self.cleanup_scopes.last_mut() {
-                        match sema_ty {
-                            Type::SlotMap(_) => top.slotmap_slots.push((slot, span.clone())),
-                            Type::Vec(_) => top.vec_slots.push((slot, span.clone())),
-                            Type::Map { .. } => top.map_slots.push((slot, span.clone())),
-                            _ => {}
-                        }
-                    }
-                    self.bind_var(name.clone(), slot, sema_ty, ir_ty, false);
-                }
+                self.lower_local_decl(name, value, None, span);
             }
             Stmt::VarDecl {
                 name,
@@ -1073,37 +1278,8 @@ impl<'m> FnLowerer<'m> {
                 span,
             } => {
                 let expected = ty.as_ref().and_then(|t| self.resolve_ast_type(t));
-                let Some(val_expr) = value else {
-                    return;
-                };
-                if let Some((val, sema_ty, ir_ty)) = self.lower_expr(val_expr, expected.as_ref()) {
-                    self.null_moved_owned_slot(val_expr, span);
-                    if name == "_" {
-                        if Self::is_owned_container(&sema_ty) {
-                            self.emit_container_free(val, &sema_ty, span);
-                        }
-                        return;
-                    }
-                    let slot = self.new_slot(name, ir_ty, span);
-                    let addr =
-                        self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
-                    self.emit_void(
-                        IrInstKind::Store {
-                            ptr: addr,
-                            val,
-                            ty: ir_ty,
-                        },
-                        span.clone(),
-                    );
-                    if let Some(top) = self.cleanup_scopes.last_mut() {
-                        match sema_ty {
-                            Type::SlotMap(_) => top.slotmap_slots.push((slot, span.clone())),
-                            Type::Vec(_) => top.vec_slots.push((slot, span.clone())),
-                            Type::Map { .. } => top.map_slots.push((slot, span.clone())),
-                            _ => {}
-                        }
-                    }
-                    self.bind_var(name.clone(), slot, sema_ty, ir_ty, false);
+                if let Some(val_expr) = value {
+                    self.lower_local_decl(name, val_expr, expected.as_ref(), span);
                 }
             }
             Stmt::Assign {
@@ -1112,12 +1288,7 @@ impl<'m> FnLowerer<'m> {
                 span,
             } => {
                 if matches!(&target.kind, ExprKind::Ident(n) if n == "_") {
-                    if let Some((val, sema_ty, _)) = self.lower_expr(value, None) {
-                        self.null_moved_owned_slot(value, span);
-                        if Self::is_owned_container(&sema_ty) {
-                            self.emit_container_free(val, &sema_ty, span);
-                        }
-                    }
+                    self.lower_discard(value, None, span);
                     return;
                 }
                 if let ExprKind::Index { base, index } = &target.kind {
@@ -1126,7 +1297,7 @@ impl<'m> FnLowerer<'m> {
                         && let Some((idx_val, _, _)) = self.lower_expr(index, Some(&Type::Usize))
                         && let Some((val, _, elem_ir)) = self.lower_expr(value, Some(&elem_sema))
                     {
-                        self.null_moved_owned_slot(value, span);
+                        self.mark_moved(value, span);
                         self.emit_void(
                             IrInstKind::SliceIndexStore {
                                 slice,
@@ -1147,18 +1318,26 @@ impl<'m> FnLowerer<'m> {
                         (ExprKind::Ident(a), ExprKind::Ident(b)) if a == b
                     );
                     if !is_self_assign {
-                        if Self::is_owned_container(&target_sema) {
-                            let old_ptr = self.emit_val(
-                                IrType::Ptr,
-                                IrInstKind::Load {
-                                    ptr,
-                                    ty: IrType::Ptr,
-                                },
+                        // ปลดต้นทางก่อน แล้วค่อยคืนค่าเดิมของเป้าหมายที่ยังเป็นเจ้าของอยู่
+                        self.mark_moved(value, span);
+                        let target_flag = match &target.kind {
+                            ExprKind::Ident(n) => self.lookup_var(n).and_then(|v| v.drop_flag),
+                            _ => None,
+                        };
+                        let drop_old = |fl: &mut Self| {
+                            let old = fl.emit_val(
+                                target_ir,
+                                IrInstKind::Load { ptr, ty: target_ir },
                                 span.clone(),
                             );
-                            self.emit_container_free(old_ptr, &target_sema, span);
+                            fl.emit_drop_value(old, &target_sema, span);
+                        };
+                        if let Some(flag) = target_flag {
+                            let live = self.emit_slot_load(flag, IrType::Bool, span);
+                            self.emit_when(live, span, drop_old);
+                        } else if Self::is_droppable_place(target, &target_sema) {
+                            drop_old(self);
                         }
-                        self.null_moved_owned_slot(value, span);
                         self.emit_void(
                             IrInstKind::Store {
                                 ptr,
@@ -1167,6 +1346,9 @@ impl<'m> FnLowerer<'m> {
                             },
                             span.clone(),
                         );
+                        if let Some(flag) = target_flag {
+                            self.emit_drop_flag(flag, true, span);
+                        }
                     }
                 }
             }
@@ -1176,7 +1358,7 @@ impl<'m> FnLowerer<'m> {
                 if let Some(expr) = value {
                     let expected = self.ret_sema.clone();
                     if let Some((val, _, _)) = self.lower_expr(expr, Some(&expected)) {
-                        self.null_moved_owned_slot(expr, span);
+                        self.mark_moved(expr, span);
                         self.emit_defers_down_to(0);
                         self.terminate(IrTerminator::Ret {
                             value: Some(val),
@@ -1233,9 +1415,7 @@ impl<'m> FnLowerer<'m> {
                 self.scopes.push(BTreeMap::new());
                 self.cleanup_scopes.push(ScopeCleanup {
                     defers: Vec::new(),
-                    slotmap_slots: Vec::new(),
-                    vec_slots: Vec::new(),
-                    map_slots: Vec::new(),
+                    owned: Vec::new(),
                     arena: Some(ArenaScopeInfo {
                         handle,
                         region_id,
@@ -1284,9 +1464,7 @@ impl<'m> FnLowerer<'m> {
                 });
                 self.cur_bb = cont_bb;
             }
-            Stmt::Expr { expr, .. } => {
-                let _ = self.lower_expr(expr, None);
-            }
+            Stmt::Expr { expr, span } => self.lower_discard(expr, None, span),
         }
     }
 
@@ -1925,6 +2103,8 @@ impl<'m> FnLowerer<'m> {
                 let IrType::Result(ret_rid) = self.ret_ir else {
                     return None;
                 };
+                // payload ถูกย้ายออกทั้งสองแขนง จึงปลดเจ้าของเดิมก่อนแตกแขนงกัน double-free
+                self.mark_moved(inner, &expr.span);
                 let tag = self.emit_val(
                     IrType::U8,
                     IrInstKind::ResultTag {
@@ -2111,9 +2291,13 @@ impl<'m> FnLowerer<'m> {
                         && let Stmt::Expr { expr: tail, .. } = stmt
                     {
                         out = self.lower_expr(tail, expected);
+                        self.mark_moved(tail, &tail.span);
                     } else {
                         self.lower_stmt(stmt);
                     }
+                }
+                if !self.is_terminated() {
+                    self.emit_top_scope_defers();
                 }
                 self.pop_scope();
                 out
@@ -2548,11 +2732,13 @@ impl<'m> FnLowerer<'m> {
                         arg_vals.push(ptr);
                     }
                 } else if let Some((v, _, _)) = self.lower_expr(&arg.expr, Some(expected_ty)) {
-                    // หลัง move owned container ให้ตั้งค่า slot ฝั่งผู้เรียกเป็น null กัน double-free ตอนออก scope
-                    if mode == ParamMode::Move {
-                        self.null_moved_owned_slot(&arg.expr, &arg.span);
-                    }
                     arg_vals.push(v);
+                }
+            }
+            // ปลดเจ้าของฝั่งผู้เรียกหลังคำนวณครบทุกอาร์กิวเมนต์ เพื่อให้ `?` ในตัวถัดไปยังคืนค่าก่อนหน้าได้
+            for (arg, &mode) in args.iter().zip(sig.param_modes.iter()) {
+                if mode == ParamMode::Move {
+                    self.mark_moved(&arg.expr, &arg.span);
                 }
             }
             let kind = IrInstKind::Call {
@@ -2753,6 +2939,7 @@ impl<'m> FnLowerer<'m> {
                     let (IrType::Result(rid), Type::Result { ok, .. }) = (res_ir, res_sema) else {
                         return None;
                     };
+                    self.mark_moved(&args.first()?.expr, span);
                     let tag = self.emit_val(
                         IrType::U8,
                         IrInstKind::ResultTag {

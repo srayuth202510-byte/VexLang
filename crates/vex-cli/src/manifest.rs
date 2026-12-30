@@ -609,9 +609,13 @@ pub fn parse_manifest(path: &Path) -> Result<Manifest, Box<Diagnostic>> {
     })
 }
 
+/// เก็บไฟล์ทั้งหมดของ dependency เพื่อคำนวณ digest ใน `vex.lock`
+///
+/// `ancestors` คือ canonical path ของโฟลเดอร์ที่กำลังเดินอยู่ตั้งแต่ราก ใช้จับ symlink ที่วนกลับหรือชี้ออกนอกราก (`BUG-021`)
 fn collect_dep_files(
     base: &Path,
     current: &Path,
+    ancestors: &mut Vec<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), std::io::Error> {
     if current.is_file() {
@@ -634,6 +638,24 @@ fn collect_dep_files(
         out.push((rel, current.to_path_buf()));
         return Ok(());
     }
+    let canonical = std::fs::canonicalize(current)?;
+    let problem = if ancestors.contains(&canonical) {
+        Some("directory symlink loop")
+    } else if ancestors
+        .first()
+        .is_some_and(|root| !canonical.starts_with(root))
+    {
+        Some("directory symlink points outside the dependency root")
+    } else {
+        None
+    };
+    if let Some(problem) = problem {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{problem}: `{}`", current.display()),
+        ));
+    }
+    ancestors.push(canonical);
     for entry in std::fs::read_dir(current)? {
         let entry = entry?;
         let p = entry.path();
@@ -642,8 +664,9 @@ fn collect_dep_files(
         if p.is_dir() && (name_str == "target" || name_str.starts_with('.')) {
             continue;
         }
-        collect_dep_files(base, &p, out)?;
+        collect_dep_files(base, &p, ancestors, out)?;
     }
+    let _ = ancestors.pop();
     Ok(())
 }
 
@@ -658,7 +681,7 @@ pub fn compute_lock_content(manifest: &Manifest) -> Result<String, Box<Diagnosti
 
     for (dep_name, dep_path) in &manifest.dependencies {
         let mut files = Vec::new();
-        collect_dep_files(dep_path, dep_path, &mut files).map_err(|err| {
+        collect_dep_files(dep_path, dep_path, &mut Vec::new(), &mut files).map_err(|err| {
             manifest_err(
                 "E0003",
                 "file_io_error",

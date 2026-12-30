@@ -12,7 +12,7 @@ use vex_parser::{
     ParamMode, Stmt, TopDecl, TypeExpr, TypeKind, UnaryOp,
 };
 
-use crate::types::{FuncSig, StructInfo, Type};
+use crate::types::{FuncSig, StructInfo, Type, is_place_expr};
 use crate::{TypeCheckedAst, TypedAst};
 
 /// สถานะความเป็นเจ้าของของตัวแปรตาม Control-Flow Move Lattice
@@ -115,6 +115,8 @@ type ScopeSnapshot = Vec<BTreeMap<String, OwnVar>>;
 /// เฟรมติดตามสถานะ `continue` และ `break` ของลูป `for` ที่ครอบอยู่
 #[derive(Debug, Clone)]
 struct LoopFrame {
+    /// ลำดับ scope แรกของ body ลูป (ใช้รันผลของ `defer` ตอน `break`/`continue`)
+    scope_depth: usize,
     /// รายชื่อตัวแปรนอกลูปที่อยู่ในสถานะ `Live` ตอนเริ่มเข้าลูป
     pre_live_outer: Vec<(String, Span)>,
     continue_snapshots: Vec<ScopeSnapshot>,
@@ -129,6 +131,7 @@ pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<
         enums: checked.program.enums().clone(),
         scopes: Vec::new(),
         defer_reads: Vec::new(),
+        defer_moves: Vec::new(),
         loop_depth: 0,
         loop_frames: Vec::new(),
         next_region_id: 0,
@@ -160,6 +163,8 @@ struct OwnershipVerifier {
     scopes: ScopeSnapshot,
     /// รายการตัวแปรที่ถูกอ่านภายใน `defer` แยกตาม lexical scope
     defer_reads: Vec<Vec<(String, Span)>>,
+    /// ตัวแปรที่ `defer` จะโอนความเป็นเจ้าของออกไปตอนจบ scope (มีผลหลัง scope นั้นจบ)
+    defer_moves: Vec<Vec<(String, Span)>>,
     loop_depth: usize,
     loop_frames: Vec<LoopFrame>,
     next_region_id: u32,
@@ -191,11 +196,13 @@ impl OwnershipVerifier {
     fn push_scope(&mut self) {
         self.scopes.push(BTreeMap::new());
         self.defer_reads.push(Vec::new());
+        self.defer_moves.push(Vec::new());
     }
 
     fn pop_scope(&mut self) {
         let _ = self.scopes.pop();
         let _ = self.defer_reads.pop();
+        let _ = self.defer_moves.pop();
     }
 
     fn bind_var(
@@ -250,6 +257,7 @@ impl OwnershipVerifier {
     fn check_func(&mut self, func: &FuncDecl) {
         self.scopes.clear();
         self.defer_reads.clear();
+        self.defer_moves.clear();
         self.loop_depth = 0;
         self.loop_frames.clear();
         self.region_stack.clear();
@@ -286,6 +294,7 @@ impl OwnershipVerifier {
             if !terminated {
                 let top_idx = self.defer_reads.len().saturating_sub(1);
                 self.check_defer_reads_down_to(top_idx);
+                self.apply_defer_moves_down_to(top_idx);
             }
             self.pop_scope();
         }
@@ -300,6 +309,7 @@ impl OwnershipVerifier {
                 let origin = self.expr_local_ref_origin(value);
                 let region = self.expr_escape_region(value);
                 let tainted = self.expr_zero_on_free_tainted(value);
+                self.consume_into_binding(name, value);
                 self.bind_var(name.clone(), ty, None, origin, region, tainted);
                 false
             }
@@ -323,6 +333,9 @@ impl OwnershipVerifier {
                     .as_ref()
                     .and_then(|t| self.resolve_type_readonly(t))
                     .or_else(|| value.as_ref().and_then(|v| self.infer_expr_type(v)));
+                if let Some(val) = value {
+                    self.consume_into_binding(name, val);
+                }
                 self.bind_var(name.clone(), var_ty, None, origin, region, tainted);
                 false
             }
@@ -333,6 +346,7 @@ impl OwnershipVerifier {
             } => {
                 if matches!(&target.kind, ExprKind::Ident(n) if n == "_") {
                     self.check_expr(value);
+                    self.consume_into_binding("_", value);
                     return false;
                 }
                 if let ExprKind::Ident(name) = &target.kind {
@@ -367,6 +381,10 @@ impl OwnershipVerifier {
                         );
                     }
                     self.check_local_ref_escape_to_var(name, origin, span);
+                    // `x = x` เป็น no-op ใน `vex-ir` จึงไม่ถือว่าโอนความเป็นเจ้าของ
+                    if !matches!(&value.kind, ExprKind::Ident(src) if src == name) {
+                        self.consume_owned(value);
+                    }
                     if let Some(var) = self.lookup_var_mut(name) {
                         var.state = MoveState::Live;
                         var.local_ref_origin = origin;
@@ -381,6 +399,12 @@ impl OwnershipVerifier {
                 let value_origin = self.expr_local_ref_origin(value);
                 let value_region = self.expr_escape_region(value);
                 let value_tainted = self.expr_zero_on_free_tainted(value);
+                if matches!(target.kind, ExprKind::Index { .. }) && self.expr_owns_container(value)
+                {
+                    self.emit_owned_element_forbidden(value);
+                } else {
+                    self.consume_owned(value);
+                }
                 if let Some(root) = Self::extract_place_path(target).map(|p| p.root) {
                     self.check_local_ref_escape_to_var(&root, value_origin, span);
                     if let Some(reg) = value_region {
@@ -487,10 +511,14 @@ impl OwnershipVerifier {
                         );
                     }
                 }
+                if let Some(expr) = value {
+                    self.consume_owned(expr);
+                }
                 self.check_defer_reads_down_to(0);
                 true
             }
             Stmt::Break { .. } => {
+                self.apply_loop_defer_moves();
                 if let Some(frame) = self.loop_frames.last_mut() {
                     let snap = self.scopes.clone();
                     frame.break_snapshots.push(snap);
@@ -498,6 +526,7 @@ impl OwnershipVerifier {
                 true
             }
             Stmt::Continue { .. } => {
+                self.apply_loop_defer_moves();
                 if let Some(frame) = self.loop_frames.last_mut() {
                     let snap = self.scopes.clone();
                     frame.continue_snapshots.push(snap);
@@ -549,12 +578,23 @@ impl OwnershipVerifier {
                         self.check_expr(expr);
                     }
                 }
+                // `defer` ที่ลงทะเบียนก่อนหน้าจะรันทีหลัง (LIFO) จึงห้ามแตะตัวแปรที่ `defer` นี้โอนออกไปแล้ว
+                self.check_defer_reads_down_to(0);
+                let mut moves = Vec::new();
                 for (sc, saved) in self.scopes.iter_mut().zip(saved_states) {
                     for (name, state) in saved {
                         if let Some(var) = sc.get_mut(&name) {
+                            if state == MoveState::Live
+                                && let Some(span) = var.state.move_span()
+                            {
+                                moves.push((name, span.clone()));
+                            }
                             var.state = state;
                         }
                     }
+                }
+                if let Some(top) = self.defer_moves.last_mut() {
+                    top.extend(moves);
                 }
                 let mut reads = Vec::new();
                 match body {
@@ -568,8 +608,154 @@ impl OwnershipVerifier {
             }
             Stmt::Expr { expr, .. } => {
                 self.check_expr(expr);
+                self.consume_into_binding("_", expr);
                 false
             }
+        }
+    }
+
+    fn type_owns_container(&self, ty: &Type) -> bool {
+        ty.owns_container(&self.structs, &self.enums)
+    }
+
+    fn expr_owns_container(&self, expr: &Expr) -> bool {
+        self.infer_expr_type(expr)
+            .is_some_and(|t| self.type_owns_container(&t))
+    }
+
+    /// โอนความเป็นเจ้าของของ `value` ให้ตัวแปรใหม่; การทิ้งลง `_` ไม่โอนค่าที่ยังมีเจ้าของเดิมอยู่
+    fn consume_into_binding(&mut self, name: &str, value: &Expr) {
+        if name != "_" || !is_place_expr(value) {
+            self.consume_owned(value);
+        }
+    }
+
+    /// บันทึกการโอนความเป็นเจ้าของ container ออกจากทุกตัวแปรที่ `expr` นำค่าไป (`D-025`)
+    ///
+    /// ต้องสอดคล้องกับ `mark_moved` ใน `vex-ir` ซึ่งปลดการ free ของตัวแปรต้นทางชุดเดียวกัน
+    fn consume_owned(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                let Some(var) = self.lookup_var(name) else {
+                    return;
+                };
+                if !var.ty.as_ref().is_some_and(|t| self.type_owns_container(t)) {
+                    return;
+                }
+                if var.is_inout_param || var.is_let_param {
+                    self.emit_move_out_of_borrowed_param(name, var.is_inout_param, &expr.span);
+                    return;
+                }
+                // จับการโอนตัวแปรเดียวกันซ้ำในนิพจน์เดียว เช่น `Pair { a: v, b: v }`
+                self.check_var_live(name, &expr.span);
+                if let Some(var) = self.lookup_var_mut(name) {
+                    var.state = MoveState::Moved(expr.span.clone());
+                }
+            }
+            ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Unary {
+                op: UnaryOp::Deref, ..
+            } => {
+                if self.expr_owns_container(expr) {
+                    self.emit_partial_move(expr);
+                }
+            }
+            ExprKind::Dbg { expr: inner } => self.consume_owned(inner),
+            ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if matches!(n.as_str(), "Ok" | "Err")) => {
+                for arg in args {
+                    self.consume_owned(&arg.expr);
+                }
+            }
+            ExprKind::StructLit { fields, .. } | ExprKind::GenericStructLit { fields, .. } => {
+                for f in fields {
+                    self.consume_owned(&f.value);
+                }
+            }
+            ExprKind::EnumVariant { args, .. } => {
+                for arg in args {
+                    self.consume_owned(arg);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_move_out_of_borrowed_param(&mut self, name: &str, is_inout: bool, span: &Span) {
+        let (kind, mode) = if is_inout {
+            ("cannot_move_inout_param", "inout")
+        } else {
+            ("cannot_move_let_param", "let")
+        };
+        self.emit_with_edit(
+            "E0204",
+            kind,
+            span.clone(),
+            format!(
+                "cannot move owned container out of `{mode}` parameter `{name}` (caller retains ownership)"
+            ),
+            format!(
+                "ห้ามโอน container ออกจากพารามิเตอร์ `{mode}` (`{name}`) เนื่องจากผู้เรียกยังคงเป็นเจ้าของ"
+            ),
+            SuggestedEdit {
+                span: span.clone(),
+                replacement: name.to_string(),
+                description: format!("เปลี่ยนหัวฟังก์ชันของพารามิเตอร์ `{name}` เป็น `move {name} ...`"),
+            },
+        );
+    }
+
+    fn emit_partial_move(&mut self, expr: &Expr) {
+        self.emit_with_edit(
+            "E0204",
+            "partial_move_forbidden",
+            expr.span.clone(),
+            "partial or indirect `move` is not allowed; move the whole variable instead",
+            "ห้าม `move` เฉพาะบางฟิลด์/สมาชิก slice หรือผ่าน pointer ต้อง `move` ทั้งตัวแปร",
+            SuggestedEdit {
+                span: expr.span.clone(),
+                replacement: Self::expr_snippet(expr),
+                description: "ย้ายค่าทั้งตัวแปร หรือใช้งานฟิลด์ผ่านตัวแปรเดิมโดยไม่โอนออก".to_string(),
+            },
+        );
+    }
+
+    /// ปฏิเสธการเก็บค่าที่เป็นเจ้าของ container ลงใน container/slice (`D-025`, `KL-006`)
+    ///
+    /// `get` คัดลอกสมาชิกออกมาแบบ bitwise จึงทำให้มีเจ้าของซ้ำสองราย และ runtime ไม่ free สมาชิกซ้อน
+    fn emit_owned_element_forbidden(&mut self, value: &Expr) {
+        self.emit_with_edit(
+            "E0204",
+            "owned_container_element",
+            value.span.clone(),
+            "cannot store a value that owns a `Vec`/`Map`/`SlotMap` inside another container or slice",
+            "ห้ามเก็บค่าที่เป็นเจ้าของ `Vec`/`Map`/`SlotMap` ลงใน container หรือ slice อื่น",
+            SuggestedEdit {
+                span: value.span.clone(),
+                replacement: Self::expr_snippet(value),
+                description: "เก็บเป็นดัชนีหรือ `Handle[T]` แทนการซ้อน container".to_string(),
+            },
+        );
+    }
+
+    /// ทำเครื่องหมาย `Moved` ให้ตัวแปรที่ `defer` ของ scope ตั้งแต่ `start_idx` โอนออกไปแล้ว
+    fn apply_defer_moves_down_to(&mut self, start_idx: usize) {
+        let moves: Vec<(String, Span)> = self
+            .defer_moves
+            .iter()
+            .skip(start_idx)
+            .flat_map(|v| v.iter().cloned())
+            .collect();
+        for (name, span) in moves {
+            if let Some(var) = self.lookup_var_mut(&name) {
+                var.state = MoveState::Moved(span);
+            }
+        }
+    }
+
+    fn apply_loop_defer_moves(&mut self) {
+        if let Some(depth) = self.loop_frames.last().map(|f| f.scope_depth) {
+            self.apply_defer_moves_down_to(depth);
         }
     }
 
@@ -658,6 +844,7 @@ impl OwnershipVerifier {
 
         self.loop_depth += 1;
         self.loop_frames.push(LoopFrame {
+            scope_depth: self.scopes.len(),
             pre_live_outer,
             continue_snapshots: Vec::new(),
             break_snapshots: Vec::new(),
@@ -847,6 +1034,10 @@ impl OwnershipVerifier {
             ExprKind::Field { base, .. } => self.check_expr(base),
             ExprKind::Try { expr: inner } => {
                 self.check_expr(inner);
+                // `?` ย้าย payload ออกจาก `Result` ทั้งสองแขนง จึงใช้ `Result` ตัวเดิมซ้ำไม่ได้
+                if self.expr_owns_container(inner) {
+                    self.consume_owned(inner);
+                }
                 // จุด `?` อาจ early-return จึงต้องตรวจตัวแปรใน `defer` ณ จุดนี้ด้วย
                 self.check_defer_reads_down_to(0);
             }
@@ -894,20 +1085,35 @@ impl OwnershipVerifier {
             }
             ExprKind::PointerCast { expr: inner, .. } => self.check_expr(inner),
             ExprKind::UnsafeBlock(block) => {
-                let _ = self.check_block(block, true);
+                self.push_scope();
+                let mut terminated = false;
+                for (idx, stmt) in block.stmts.iter().enumerate() {
+                    if terminated {
+                        break;
+                    }
+                    if idx + 1 == block.stmts.len()
+                        && let Stmt::Expr { expr: tail, .. } = stmt
+                    {
+                        // ค่าท้ายบล็อกถูกย้ายออกเป็นผลลัพธ์ของบล็อก
+                        self.check_expr(tail);
+                        self.consume_owned(tail);
+                    } else {
+                        terminated = self.check_stmt(stmt);
+                    }
+                }
+                if !terminated {
+                    let top_idx = self.defer_reads.len().saturating_sub(1);
+                    self.check_defer_reads_down_to(top_idx);
+                    self.apply_defer_moves_down_to(top_idx);
+                }
+                self.pop_scope();
             }
         }
     }
 
     fn check_call(&mut self, callee: &Expr, args: &[CallArg]) {
         if let ExprKind::Field { base, name } = &callee.kind {
-            if let ExprKind::Ident(alias) = &base.kind
-                && self.lookup_var(alias).is_none()
-                && matches!(
-                    alias.as_str(),
-                    "text" | "io" | "collections" | "os" | "net" | "clock"
-                )
-            {
+            if self.std_module_alias(base).is_some() {
                 for arg in args {
                     self.check_expr(&arg.expr);
                 }
@@ -943,6 +1149,27 @@ impl OwnershipVerifier {
                     any_arg_local_origin,
                     self.expr_local_ref_origin(&arg.expr),
                 );
+            }
+            if name == "must" && self.infer_expr_type(base) == Some(Type::TestingT) {
+                for arg in args {
+                    if self.expr_owns_container(&arg.expr) {
+                        self.consume_owned(&arg.expr);
+                    }
+                }
+            }
+            if matches!(name.as_str(), "Insert" | "push" | "insert") {
+                let elem_owns = match self.infer_expr_type(base) {
+                    Some(Type::SlotMap(elem) | Type::Vec(elem)) => self.type_owns_container(&elem),
+                    Some(Type::Map { key, val }) => {
+                        self.type_owns_container(&key) || self.type_owns_container(&val)
+                    }
+                    _ => false,
+                };
+                if let Some(last) = args.last()
+                    && (elem_owns || args.iter().any(|a| self.expr_owns_container(&a.expr)))
+                {
+                    self.emit_owned_element_forbidden(&last.expr);
+                }
             }
             // Local O(n) Type-Directed (`D-016`): SlotMap.Insert / Vec.push / Map.insert ห้ามเก็บค่าจาก @arena ชั้นในลง container ชั้นนอก
             if matches!(name.as_str(), "Insert" | "push" | "insert")
@@ -1323,7 +1550,45 @@ impl OwnershipVerifier {
                 && !var.is_let_param
             {
                 var.state = MoveState::Moved(arg.span.clone());
+            } else if arg.mode == ParamMode::Move && !is_place_expr(&arg.expr) {
+                // เช่น `f(move Ok(v))` โอน `v` ไปพร้อมค่าที่ห่ออยู่
+                self.consume_owned(&arg.expr);
             }
+        }
+    }
+
+    /// คืนชื่อโมดูล std เมื่อ `base` เป็น alias ของโมดูล ไม่ใช่ตัวแปรที่ชื่อซ้ำกัน
+    fn std_module_alias<'e>(&self, base: &'e Expr) -> Option<&'e str> {
+        match &base.kind {
+            ExprKind::Ident(alias)
+                if self.lookup_var(alias).is_none()
+                    && matches!(
+                        alias.as_str(),
+                        "text" | "io" | "collections" | "os" | "net" | "clock"
+                    ) =>
+            {
+                Some(alias)
+            }
+            _ => None,
+        }
+    }
+
+    /// ชนิดคืนค่าของฟังก์ชัน std (`collections.*_new` ขึ้นกับบริบทจึงไม่ทราบจากตรงนี้)
+    fn std_call_type(module: &str, func: &str) -> Option<Type> {
+        let str_result = |ok: Type| Type::Result {
+            ok: Box::new(ok),
+            err: Box::new(Type::Str),
+        };
+        match (module, func) {
+            ("text", "nfc") => Some(Type::Str),
+            ("text", "is_valid_utf8") => Some(Type::Bool),
+            ("text", _) => Some(Type::Usize),
+            ("io", "read_line") | ("os", "getenv") => Some(str_result(Type::Str)),
+            ("io", _) | ("os", "exit") => Some(Type::Void),
+            ("os", "args") => Some(Type::Slice(Box::new(Type::Str))),
+            ("clock", "now_ms") => Some(Type::U64),
+            ("net", "tcp_connect") => Some(str_result(Type::I32)),
+            _ => None,
         }
     }
 
@@ -1468,7 +1733,11 @@ impl OwnershipVerifier {
                 Self::collect_expr_reads(lhs, out);
                 Self::collect_expr_reads(rhs, out);
             }
-            ExprKind::Call { args, .. } => {
+            ExprKind::Call { callee, args } => {
+                // receiver ของเมธอด (`v.len()`) ถือเป็นการอ่านตัวแปรเช่นกัน
+                if let ExprKind::Field { base, .. } = &callee.kind {
+                    Self::collect_expr_reads(base, out);
+                }
                 for a in args {
                     Self::collect_expr_reads(&a.expr, out);
                 }
@@ -1694,6 +1963,9 @@ impl OwnershipVerifier {
                 _ => None,
             },
             ExprKind::Call { callee, args } => match &callee.kind {
+                ExprKind::Field { base, name } if self.std_module_alias(base).is_some() => self
+                    .std_module_alias(base)
+                    .and_then(|module| Self::std_call_type(module, name)),
                 ExprKind::Field { base, name } => match self.infer_expr_type(base)? {
                     Type::SlotMap(elem) => match name.as_str() {
                         "Insert" => Some(Type::Handle(elem)),
@@ -1772,6 +2044,27 @@ impl OwnershipVerifier {
             },
             ExprKind::UnsafeBlock(block) => {
                 if let Some(Stmt::Expr { expr: tail, .. }) = block.stmts.last() {
+                    // ตัวแปรภายในบล็อกออกจาก scope ไปแล้ว จึงอนุมานจากจุดประกาศในบล็อก
+                    if let ExprKind::Ident(tail_name) = &tail.kind {
+                        for stmt in block.stmts.iter().rev() {
+                            match stmt {
+                                Stmt::ShortVarDecl { name, value, .. } if name == tail_name => {
+                                    return self.infer_expr_type(value);
+                                }
+                                Stmt::VarDecl {
+                                    name, ty, value, ..
+                                } if name == tail_name => {
+                                    return ty
+                                        .as_ref()
+                                        .and_then(|t| self.resolve_type_readonly(t))
+                                        .or_else(|| {
+                                            value.as_ref().and_then(|v| self.infer_expr_type(v))
+                                        });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     self.infer_expr_type(tail)
                 } else {
                     Some(Type::Void)
@@ -1824,6 +2117,24 @@ impl OwnershipVerifier {
         match &expr.kind {
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Field { base, name } = &callee.kind {
+                    if let Some(module) = self.std_module_alias(base) {
+                        return match (module, name.as_str()) {
+                            ("collections", "vec_new" | "map_new") => {
+                                self.region_stack.last().copied()
+                            }
+                            // `nfc` คืน `str` จึงสืบทอด region ของอาร์กิวเมนต์ตาม `D-016`
+                            ("text", "nfc") => args.iter().fold(None, |deepest, a| {
+                                Self::deeper_region(deepest, self.expr_escape_region(&a.expr))
+                            }),
+                            _ => None,
+                        };
+                    }
+                    if name == "must" && self.infer_expr_type(base) == Some(Type::TestingT) {
+                        if !self.expr_can_hold_region_ref(expr) {
+                            return None;
+                        }
+                        return args.first().and_then(|a| self.expr_escape_region(&a.expr));
+                    }
                     if matches!(name.as_str(), "Get" | "get") {
                         if matches!(
                             self.infer_expr_type(base),
@@ -1942,7 +2253,12 @@ impl OwnershipVerifier {
     fn expr_zero_on_free_tainted(&self, expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Call { callee, args } => {
-                if let ExprKind::Field { base, .. } = &callee.kind {
+                if let ExprKind::Field { base, name } = &callee.kind {
+                    if self.std_module_alias(base) == Some("collections")
+                        && matches!(name.as_str(), "vec_new" | "map_new")
+                    {
+                        return self.region_stack.last().is_some_and(|r| r.zero_on_free);
+                    }
                     return self.expr_zero_on_free_tainted(base)
                         || args.iter().any(|a| self.expr_zero_on_free_tainted(&a.expr));
                 }
@@ -2038,6 +2354,14 @@ impl OwnershipVerifier {
             }
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Field { base, name } = &callee.kind {
+                    if name == "must" && self.infer_expr_type(base) == Some(Type::TestingT) {
+                        if !self.expr_can_hold_region_ref(expr) {
+                            return None;
+                        }
+                        return args
+                            .first()
+                            .and_then(|a| self.expr_local_ref_origin(&a.expr));
+                    }
                     if matches!(name.as_str(), "Get" | "get") {
                         if matches!(
                             self.infer_expr_type(base),

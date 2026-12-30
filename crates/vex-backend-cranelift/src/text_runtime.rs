@@ -21,29 +21,35 @@ pub fn utf8_codepoint_count(s: &str) -> usize {
     s.chars().count()
 }
 
-/// ตรวจว่าเป็นอักขระขยาย grapheme cluster (combining marks ไทย/ลาว/ละติน, `ำ`, ZWJ, VS)
+/// ช่วงอักขระขยาย grapheme cluster แบบ inclusive (combining marks ไทย/ลาว/ละติน, `ำ`, ZWJ, VS)
+///
+/// ตารางทั้งสามในไฟล์นี้เป็นแหล่งความจริงเดียวของ JIT และ AOT (`c_tables`) เพื่อไม่ให้สองฝั่งเพี้ยนจากกัน (`D-054`)
+const GRAPHEME_EXTENDERS: &[(char, char)] = &[
+    // Thai combining marks + SARA AM (U+0E33 ไม่ให้แยกจากพยัญชนะฐาน เช่น `กำ` = 1 cluster)
+    ('\u{0E31}', '\u{0E31}'),
+    ('\u{0E33}', '\u{0E3A}'),
+    ('\u{0E47}', '\u{0E4E}'),
+    // Lao equivalents
+    ('\u{0EB1}', '\u{0EB1}'),
+    ('\u{0EB3}', '\u{0EBC}'),
+    ('\u{0EC8}', '\u{0ECD}'),
+    // Latin & general Unicode combining marks
+    ('\u{0300}', '\u{036F}'),
+    ('\u{1AB0}', '\u{1AFF}'),
+    ('\u{1DC0}', '\u{1DFF}'),
+    ('\u{20D0}', '\u{20FF}'),
+    ('\u{FE20}', '\u{FE2F}'),
+    // Variation selectors & Zero-Width Joiner
+    ('\u{FE00}', '\u{FE0F}'),
+    ('\u{200D}', '\u{200D}'),
+];
+
+/// ตรวจว่าเป็นอักขระขยาย grapheme cluster หรือไม่
 #[must_use]
 pub fn is_grapheme_extender(ch: char) -> bool {
-    matches!(
-        ch,
-        // Thai combining marks + SARA AM (U+0E33 ไม่ให้แยกจากพยัญชนะฐาน เช่น `กำ` = 1 cluster)
-        '\u{0E31}'
-            | '\u{0E33}'..='\u{0E3A}'
-            | '\u{0E47}'..='\u{0E4E}'
-            // Lao equivalents
-            | '\u{0EB1}'
-            | '\u{0EB3}'..='\u{0EBC}'
-            | '\u{0EC8}'..='\u{0ECD}'
-            // Latin & general Unicode combining marks
-            | '\u{0300}'..='\u{036F}'
-            | '\u{1AB0}'..='\u{1AFF}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{20D0}'..='\u{20FF}'
-            | '\u{FE20}'..='\u{FE2F}'
-            // Variation selectors & Zero-Width Joiner
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{200D}'
-    )
+    GRAPHEME_EXTENDERS
+        .iter()
+        .any(|&(lo, hi)| (lo..=hi).contains(&ch))
 }
 
 /// คืน byte index ของขอบเขต grapheme cluster ถัดไปเริ่มจาก `byte_idx`
@@ -105,70 +111,108 @@ pub fn utf8_grapheme_count(s: &str) -> usize {
     count
 }
 
+/// ช่วง Canonical Combining Class แบบ inclusive: `(ต้น, ท้าย, ccc)`
+const COMBINING_CLASSES: &[(char, char, u8)] = &[
+    ('\u{0E3A}', '\u{0E3A}', 9),   // พินทุ (ไทย)
+    ('\u{0E38}', '\u{0E39}', 103), // สระอุ / สระอู
+    ('\u{0E48}', '\u{0E4B}', 107), // วรรณยุกต์ไทย
+    ('\u{0327}', '\u{0327}', 202), // cedilla
+    ('\u{0316}', '\u{0333}', 220), // Latin below (ยกเว้น cedilla ที่จับก่อนแล้ว)
+    ('\u{0300}', '\u{0314}', 230),
+    ('\u{033E}', '\u{0344}', 230),
+    ('\u{0346}', '\u{034E}', 230),
+];
+
 fn combining_class(ch: char) -> u8 {
-    match ch {
-        '\u{0E3A}' => 9,                // พินทุ (ไทย)
-        '\u{0E38}'..='\u{0E39}' => 103, // สระอุ / สระอู
-        '\u{0E48}'..='\u{0E4B}' => 107, // วรรณยุกต์ไทย
-        '\u{0327}' => 202,              // cedilla
-        '\u{0316}'..='\u{0333}' => 220, // Latin below
-        '\u{0300}'..='\u{0314}' | '\u{033E}'..='\u{0344}' | '\u{0346}'..='\u{034E}' => 230,
-        _ => 0,
-    }
+    COMBINING_CLASSES
+        .iter()
+        .find(|&&(lo, hi, _)| (lo..=hi).contains(&ch))
+        .map_or(0, |&(_, _, ccc)| ccc)
 }
 
+/// คู่ `(base, mark, composed)` ของ NFC composition
+const COMPOSE_PAIRS: &[(char, char, char)] = &[
+    ('a', '\u{0300}', 'à'),
+    ('a', '\u{0301}', 'á'),
+    ('a', '\u{0302}', 'â'),
+    ('a', '\u{0303}', 'ã'),
+    ('a', '\u{0308}', 'ä'),
+    ('e', '\u{0300}', 'è'),
+    ('e', '\u{0301}', 'é'),
+    ('e', '\u{0302}', 'ê'),
+    ('e', '\u{0308}', 'ë'),
+    ('i', '\u{0300}', 'ì'),
+    ('i', '\u{0301}', 'í'),
+    ('i', '\u{0302}', 'î'),
+    ('i', '\u{0308}', 'ï'),
+    ('o', '\u{0300}', 'ò'),
+    ('o', '\u{0301}', 'ó'),
+    ('o', '\u{0302}', 'ô'),
+    ('o', '\u{0303}', 'õ'),
+    ('o', '\u{0308}', 'ö'),
+    ('u', '\u{0300}', 'ù'),
+    ('u', '\u{0301}', 'ú'),
+    ('u', '\u{0302}', 'û'),
+    ('u', '\u{0308}', 'ü'),
+    ('n', '\u{0303}', 'ñ'),
+    ('c', '\u{0327}', 'ç'),
+    ('A', '\u{0300}', 'À'),
+    ('A', '\u{0301}', 'Á'),
+    ('A', '\u{0302}', 'Â'),
+    ('A', '\u{0303}', 'Ã'),
+    ('A', '\u{0308}', 'Ä'),
+    ('E', '\u{0300}', 'È'),
+    ('E', '\u{0301}', 'É'),
+    ('E', '\u{0302}', 'Ê'),
+    ('E', '\u{0308}', 'Ë'),
+    ('I', '\u{0300}', 'Ì'),
+    ('I', '\u{0301}', 'Í'),
+    ('I', '\u{0302}', 'Î'),
+    ('I', '\u{0308}', 'Ï'),
+    ('O', '\u{0300}', 'Ò'),
+    ('O', '\u{0301}', 'Ó'),
+    ('O', '\u{0302}', 'Ô'),
+    ('O', '\u{0303}', 'Õ'),
+    ('O', '\u{0308}', 'Ö'),
+    ('U', '\u{0300}', 'Ù'),
+    ('U', '\u{0301}', 'Ú'),
+    ('U', '\u{0302}', 'Û'),
+    ('U', '\u{0308}', 'Ü'),
+    ('N', '\u{0303}', 'Ñ'),
+    ('C', '\u{0327}', 'Ç'),
+];
+
 fn compose_pair(base: char, mark: char) -> Option<char> {
-    match (base, mark) {
-        ('a', '\u{0300}') => Some('à'),
-        ('a', '\u{0301}') => Some('á'),
-        ('a', '\u{0302}') => Some('â'),
-        ('a', '\u{0303}') => Some('ã'),
-        ('a', '\u{0308}') => Some('ä'),
-        ('e', '\u{0300}') => Some('è'),
-        ('e', '\u{0301}') => Some('é'),
-        ('e', '\u{0302}') => Some('ê'),
-        ('e', '\u{0308}') => Some('ë'),
-        ('i', '\u{0300}') => Some('ì'),
-        ('i', '\u{0301}') => Some('í'),
-        ('i', '\u{0302}') => Some('î'),
-        ('i', '\u{0308}') => Some('ï'),
-        ('o', '\u{0300}') => Some('ò'),
-        ('o', '\u{0301}') => Some('ó'),
-        ('o', '\u{0302}') => Some('ô'),
-        ('o', '\u{0303}') => Some('õ'),
-        ('o', '\u{0308}') => Some('ö'),
-        ('u', '\u{0300}') => Some('ù'),
-        ('u', '\u{0301}') => Some('ú'),
-        ('u', '\u{0302}') => Some('û'),
-        ('u', '\u{0308}') => Some('ü'),
-        ('n', '\u{0303}') => Some('ñ'),
-        ('c', '\u{0327}') => Some('ç'),
-        ('A', '\u{0300}') => Some('À'),
-        ('A', '\u{0301}') => Some('Á'),
-        ('A', '\u{0302}') => Some('Â'),
-        ('A', '\u{0303}') => Some('Ã'),
-        ('A', '\u{0308}') => Some('Ä'),
-        ('E', '\u{0300}') => Some('È'),
-        ('E', '\u{0301}') => Some('É'),
-        ('E', '\u{0302}') => Some('Ê'),
-        ('E', '\u{0308}') => Some('Ë'),
-        ('I', '\u{0300}') => Some('Ì'),
-        ('I', '\u{0301}') => Some('Í'),
-        ('I', '\u{0302}') => Some('Î'),
-        ('I', '\u{0308}') => Some('Ï'),
-        ('O', '\u{0300}') => Some('Ò'),
-        ('O', '\u{0301}') => Some('Ó'),
-        ('O', '\u{0302}') => Some('Ô'),
-        ('O', '\u{0303}') => Some('Õ'),
-        ('O', '\u{0308}') => Some('Ö'),
-        ('U', '\u{0300}') => Some('Ù'),
-        ('U', '\u{0301}') => Some('Ú'),
-        ('U', '\u{0302}') => Some('Û'),
-        ('U', '\u{0308}') => Some('Ü'),
-        ('N', '\u{0303}') => Some('Ñ'),
-        ('C', '\u{0327}') => Some('Ç'),
-        _ => None,
+    COMPOSE_PAIRS
+        .iter()
+        .find(|&&(b, m, _)| b == base && m == mark)
+        .map(|&(_, _, composed)| composed)
+}
+
+/// สร้าง C header ของตารางข้างต้นสำหรับ runtime shim ของ `vex build`
+#[must_use]
+pub fn c_tables() -> String {
+    let mut out = String::from(
+        "typedef struct { uint32_t lo, hi, ccc; } vex_cp_range_t;\n\
+         typedef struct { uint32_t base, mark, composed; } vex_compose_t;\n\
+         static const vex_cp_range_t VEX_GRAPHEME_EXT[] = {\n",
+    );
+    for &(lo, hi) in GRAPHEME_EXTENDERS {
+        out.push_str(&format!("{{0x{:X},0x{:X},0}},\n", lo as u32, hi as u32));
     }
+    out.push_str("};\nstatic const vex_cp_range_t VEX_CCC[] = {\n");
+    for &(lo, hi, ccc) in COMBINING_CLASSES {
+        out.push_str(&format!("{{0x{:X},0x{:X},{ccc}}},\n", lo as u32, hi as u32));
+    }
+    out.push_str("};\nstatic const vex_compose_t VEX_COMPOSE[] = {\n");
+    for &(base, mark, composed) in COMPOSE_PAIRS {
+        out.push_str(&format!(
+            "{{0x{:X},0x{:X},0x{:X}}},\n",
+            base as u32, mark as u32, composed as u32
+        ));
+    }
+    out.push_str("};\n");
+    out
 }
 
 /// Canonical Ordering + NFC composition (ไทย + ละตินพื้นฐาน, ไม่แยก `U+0E33` `ำ`)

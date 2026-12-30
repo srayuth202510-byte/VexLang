@@ -137,3 +137,33 @@
 - **อาการ:** เมื่อมี `a/util.vex` และ `b/util.vex` ผลของ `vex graph` เหลือเพียงโหนด `util.vex` เดียวและรวมขอบ/ฟังก์ชันชนกัน
 - **สาเหตุ:** `node_label` ใน `crates/vex-cli/src/modules.rs` ใช้เฉพาะ `file_name()` และ `seen_nodes` ใช้ชื่อสั้นเป็น key เช่นเดียวกับ `crates/vex-cli/src/graph.rs` ที่ dedup โหนดโดยไม่รวม `span.file`
 - **การแก้ไข:** ส่ง `base_dir` (canonical) เข้า `collect_module_graph` เพื่อสร้าง label แบบ relative path (`a/util.vex`, `b/util.vex`), เปลี่ยน `GraphCollector::seen_nodes` เป็น key ด้วย `PathBuf` และเปลี่ยน `graph.rs::seen_nodes` เป็น `(kind, name, span.file)`
+
+## BUG-015 — Use-After-Move ของ container ผ่าน `:=` / `var` / `=` / wrapper กลายเป็น NULL เงียบ (`P1`)
+- **อาการ:** `v2 := v1; v1.push(99); v1.len()` ผ่าน `vex check` แล้ว `push` หายและ `len()` ได้ 0; `w := h.v` และการโอนพารามิเตอร์ `let`/`inout` ทำให้มีเจ้าของสองราย; `__vex_map_get(NULL, ...)` คืน `Err` โดยไม่เขียนข้อความ ผู้เรียกจึงอ่านขยะบน stack
+- **สาเหตุ:** `vex-ir` null slot ต้นทางแล้ว แต่ `ownership.rs` ตั้ง `Moved` เฉพาะ `move x` ที่จุดเรียก
+- **การแก้ไข:** `consume_owned` ใน `ownership.rs` คู่กับ `mark_moved` ใน `lower.rs` (`D-025`), ติดตามการโอนใน `defer` จนจบ scope, นับ receiver ของเมธอดเป็นการอ่านใน `defer`, และให้ `get` บน NULL เขียนข้อความ `Err` เสมอทั้ง JIT/AOT
+
+## BUG-016 — Region/Taint หลุดผ่าน `collections.*_new`, `text.nfc` และ `t.must` (`P1`, `INH-002`)
+- **อาการ:** คืน `text.nfc(arena_str(..))` ออกนอก `@arena` ผ่าน `vex check` แล้วไบนารีอ่านหน่วยความจำที่คืนไปแล้ว; `t.must(...)` และ `collections.vec_new(...)` ไม่สืบทอด region
+- **สาเหตุ:** แขน `ExprKind::Field` ใน `expr_escape_region`/`expr_local_ref_origin` รู้จักเฉพาะ `Get`/`get`
+- **การแก้ไข:** รวมการรู้จักโมดูล std ไว้ที่ `std_module_alias` และเพิ่มแขน `vec_new`/`map_new`/`nfc`/`must`
+
+## BUG-017 — Container ใน `Result`/`struct`/`enum` ไม่ถูก free และ double-free เมื่อ `?` ซ้ำ (`P1`)
+- **อาการ:** `a := vr?; b := vr?` จบด้วย `free(): invalid pointer` ทั้ง JIT และ AOT; container ใน aggregate, ค่าชั่วคราวที่ถูกทิ้ง และตัวแปรใน `unsafe { }`/`defer { }` leak
+- **สาเหตุ:** `cleanup_scopes` ลงทะเบียนเฉพาะตัวแปรที่ชนิดเป็น container ตรงๆ
+- **การแก้ไข:** `OwnedSlot` + `emit_drop_value` แบบ recursive พร้อม drop flag (`D-025`); ตรวจด้วยการวนจองภายใต้ `ulimit -v`
+
+## BUG-018 — AOT `text.nfc` เป็น no-op และ grapheme ไม่ตรงกับ JIT (`D-022`, `D-054`)
+- **สาเหตุ:** C shim มีตาราง/อัลกอริทึมย่อของตัวเองแยกจาก `text_runtime.rs`
+- **การแก้ไข:** ให้ `text_runtime.rs` เป็นแหล่งความจริงเดียวและสร้าง `vex_text_tables.h` จากตารางชุดเดียวกัน; เทสต์เทียบ stdout ของ JIT กับ AOT ทุก byte index
+
+## BUG-019 — AOT `os.args()` ว่างเสมอ และ `clock.now_ms()` คืน 0 เสมอ (`D-054`)
+- **สาเหตุ:** เป็น stub ที่คืนค่าปลอมซึ่งดูเหมือนสำเร็จ
+- **การแก้ไข:** `main` ย้ายไปอยู่ใน C shim เพื่อเก็บ argc/argv แล้วเรียก `__vex_entry`; ใช้ `clock_gettime`; อาร์กิวเมนต์ที่ไม่ใช่ UTF-8 หรืออ่านนาฬิกาไม่ได้จบด้วย `E0910`
+
+## BUG-020 — AOT `Vec`/`Map` ไม่ตรวจการจองล้มเหลวและ overflow (`P1`)
+- **การแก้ไข:** ทุกการจองของ `Vec`/`Map` ผ่าน `vex_xrealloc`/`vex_grow_cap` ที่จบด้วย `E0910: out of memory` (exit 1) แทนการคืน NULL
+
+## BUG-021 — `collect_dep_files` เดินตาม directory symlink ที่วนหรือชี้ออกนอก dependency
+- **อาการ:** loop เดียวถูกระบบปฏิบัติการตัดด้วย `ELOOP` แต่หลาย loop แตกแขนงแบบ exponential และ symlink ออกนอกรากทำให้สแกนไฟล์นอก dependency
+- **การแก้ไข:** ติดตาม canonical path ของโฟลเดอร์แม่และคืน `E0003` ทันทีเมื่อวนหรือออกนอกราก
