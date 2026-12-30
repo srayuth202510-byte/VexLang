@@ -380,6 +380,7 @@ impl ModuleLowerer {
             arena_zero_flags: Vec::new(),
             next_region_id: 0,
             loop_stack: Vec::new(),
+            temps: Vec::new(),
             ret_sema: sig.ret.clone(),
             ret_ir,
         };
@@ -497,6 +498,8 @@ struct LoopTarget {
     continue_bb: BlockId,
     break_bb: BlockId,
     defer_depth: usize,
+    /// จำนวนค่าชั่วคราวที่ค้างอยู่ก่อนเข้าลูป (ค่าที่เกินจากนี้ต้องคืนก่อนกระโดดออก)
+    temp_depth: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -528,6 +531,8 @@ struct FnLowerer<'m> {
     arena_zero_flags: Vec<bool>,
     next_region_id: u32,
     loop_stack: Vec<LoopTarget>,
+    /// ค่าชั่วคราวที่เป็นเจ้าของ container และรอคืนเมื่อจบ statement (`D-026`)
+    temps: Vec<(ValueId, Type, Span)>,
     ret_sema: Type,
     ret_ir: IrType,
 }
@@ -946,12 +951,46 @@ impl<'m> FnLowerer<'m> {
 
     /// คำนวณนิพจน์แล้วทิ้งผล: ค่าชั่วคราวถูกคืนทันที ส่วนค่าที่ยังมีเจ้าของเดิมปล่อยไว้ตามเดิม
     fn lower_discard(&mut self, expr: &Expr, expected: Option<&Type>, span: &Span) {
+        let mark = self.temps.len();
         if let Some((val, sema_ty, _)) = self.lower_expr(expr, expected)
             && !is_place_expr(expr)
         {
             self.mark_moved(expr, span);
             self.emit_drop_value(val, &sema_ty, span);
         }
+        self.finish_temps(mark);
+    }
+
+    /// จดค่าชั่วคราวที่ถูกใช้แบบยืม (receiver, อ่านฟิลด์, อาร์กิวเมนต์ `let`) ไว้คืนเมื่อจบ statement
+    fn hold_temp(&mut self, expr: &Expr, val: ValueId, ty: &Type) {
+        if !is_place_expr(expr) && self.owns_container(ty) {
+            self.mark_moved(expr, &expr.span);
+            self.temps.push((val, ty.clone(), expr.span.clone()));
+        }
+    }
+
+    /// คืนค่าชั่วคราวที่ค้างตั้งแต่ `mark` โดยยังไม่เอาออกจากรายการ (ใช้บนเส้นทางที่กระโดดออกก่อน)
+    fn emit_temps_from(&mut self, mark: usize) {
+        let pending: Vec<_> = self.temps.iter().skip(mark).cloned().collect();
+        for (val, ty, span) in pending.iter().rev() {
+            if self.is_terminated() {
+                break;
+            }
+            self.emit_drop_value(*val, ty, span);
+        }
+    }
+
+    fn finish_temps(&mut self, mark: usize) {
+        self.emit_temps_from(mark);
+        self.temps.truncate(mark);
+    }
+
+    /// คำนวณเงื่อนไขแล้วคืนค่าชั่วคราวทันที ก่อนแตกแขนงหรือวนรอบถัดไป
+    fn lower_cond(&mut self, cond: &Expr) -> Option<ValueId> {
+        let mark = self.temps.len();
+        let out = self.lower_expr(cond, Some(&Type::Bool));
+        self.finish_temps(mark);
+        out.map(|(val, _, _)| val)
     }
 
     /// ประกาศตัวแปรท้องถิ่นจาก `value` พร้อมโอนความเป็นเจ้าของ container มายัง scope ปัจจุบัน
@@ -1010,6 +1049,42 @@ impl<'m> FnLowerer<'m> {
     }
 
     fn emit_null_slot(&mut self, slot: SlotId, span: &Span) {
+        let ptr = self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
+        self.emit_null_place(ptr, span);
+    }
+
+    /// ทำให้ container ทุกตัวในฟิลด์ที่ถูกย้ายออกเป็น null เพื่อให้ drop ของ struct แม่ข้ามไป
+    fn emit_null_owned_field(&mut self, ptr: ValueId, ty: &Type, span: &Span) {
+        if Self::is_owned_container(ty) {
+            self.emit_null_place(ptr, span);
+            return;
+        }
+        let Type::Struct(name) = ty else {
+            return;
+        };
+        let (Some(&struct_id), Some(info)) = (
+            self.module.struct_ids.get(name),
+            self.module.ast_structs.get(name).cloned(),
+        ) else {
+            return;
+        };
+        for (idx, field) in info.fields.iter().enumerate() {
+            if self.owns_container(&field.ty) {
+                let addr = self.emit_val(
+                    IrType::Ptr,
+                    IrInstKind::FieldAddr {
+                        base_ptr: ptr,
+                        struct_id,
+                        field_idx: idx as u32,
+                    },
+                    span.clone(),
+                );
+                self.emit_null_owned_field(addr, &field.ty, span);
+            }
+        }
+    }
+
+    fn emit_null_place(&mut self, ptr: ValueId, span: &Span) {
         let zero_u = self.emit_val(
             IrType::Usize,
             IrInstKind::ConstInt {
@@ -1028,10 +1103,9 @@ impl<'m> FnLowerer<'m> {
             },
             span.clone(),
         );
-        let slot_addr = self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
         self.emit_void(
             IrInstKind::Store {
-                ptr: slot_addr,
+                ptr,
                 val: null_p,
                 ty: IrType::Ptr,
             },
@@ -1066,6 +1140,12 @@ impl<'m> FnLowerer<'m> {
                     } else if let Some(flag) = var.drop_flag {
                         self.emit_drop_flag(flag, false, span);
                     }
+                }
+            }
+            // `vex-sema` ยอมเฉพาะสาย `a.b.c` จากตัวแปรที่เป็นเจ้าของเอง (`movable_field_root`)
+            ExprKind::Field { .. } => {
+                if let Some((ptr, ty, _)) = self.owned_field_place(expr) {
+                    self.emit_null_owned_field(ptr, &ty, span);
                 }
             }
             ExprKind::Dbg { expr: inner } => self.mark_moved(inner, span),
@@ -1266,7 +1346,42 @@ impl<'m> FnLowerer<'m> {
         )
     }
 
+    /// คืนที่อยู่ของฟิลด์เมื่อฟิลด์นั้นเป็นเจ้าของ container และรากเป็นตัวแปรของฟังก์ชันนี้
+    fn owned_field_place(&mut self, expr: &Expr) -> Option<(ValueId, Type, IrType)> {
+        let mut path = Vec::new();
+        let mut cur = expr;
+        while let ExprKind::Field { base, name } = &cur.kind {
+            path.push(name);
+            cur = base;
+        }
+        let ExprKind::Ident(root) = &cur.kind else {
+            return None;
+        };
+        let mut ty = self
+            .lookup_var(root)
+            .filter(|v| !v.is_indirect)?
+            .sema_ty
+            .clone();
+        for name in path.iter().rev() {
+            let Type::Struct(sname) = &ty else {
+                return None;
+            };
+            let info = self.module.ast_structs.get(sname)?;
+            ty = info.fields.iter().find(|f| f.name == **name)?.ty.clone();
+        }
+        if !self.owns_container(&ty) {
+            return None;
+        }
+        self.lower_place_addr(expr)
+    }
+
     fn lower_stmt(&mut self, stmt: &Stmt) {
+        let mark = self.temps.len();
+        self.lower_stmt_inner(stmt);
+        self.finish_temps(mark);
+    }
+
+    fn lower_stmt_inner(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::ShortVarDecl { name, value, span } => {
                 self.lower_local_decl(name, value, None, span);
@@ -1359,6 +1474,7 @@ impl<'m> FnLowerer<'m> {
                     let expected = self.ret_sema.clone();
                     if let Some((val, _, _)) = self.lower_expr(expr, Some(&expected)) {
                         self.mark_moved(expr, span);
+                        self.emit_temps_from(0);
                         self.emit_defers_down_to(0);
                         self.terminate(IrTerminator::Ret {
                             value: Some(val),
@@ -1366,6 +1482,7 @@ impl<'m> FnLowerer<'m> {
                         });
                     }
                 } else {
+                    self.emit_temps_from(0);
                     self.emit_defers_down_to(0);
                     self.terminate(IrTerminator::Ret {
                         value: None,
@@ -1375,6 +1492,7 @@ impl<'m> FnLowerer<'m> {
             }
             Stmt::Break { span } => {
                 if let Some(target) = self.loop_stack.last().copied() {
+                    self.emit_temps_from(target.temp_depth);
                     self.emit_defers_down_to(target.defer_depth);
                     self.terminate(IrTerminator::Br {
                         target: target.break_bb,
@@ -1384,6 +1502,7 @@ impl<'m> FnLowerer<'m> {
             }
             Stmt::Continue { span } => {
                 if let Some(target) = self.loop_stack.last().copied() {
+                    self.emit_temps_from(target.temp_depth);
                     self.emit_defers_down_to(target.defer_depth);
                     self.terminate(IrTerminator::Br {
                         target: target.continue_bb,
@@ -1398,9 +1517,12 @@ impl<'m> FnLowerer<'m> {
                 body,
                 span,
             } => {
+                let mark = self.temps.len();
                 let Some((size_val, _, _)) = self.lower_expr(size, Some(&Type::Usize)) else {
                     return;
                 };
+                // ค่าชั่วคราวของนิพจน์ขนาดไม่ควรค้างข้ามทั้งบล็อก `@arena`
+                self.finish_temps(mark);
                 let region_id = self.next_region_id;
                 self.next_region_id += 1;
                 let handle = self.emit_val(
@@ -1439,7 +1561,7 @@ impl<'m> FnLowerer<'m> {
                 }
             }
             Stmt::ContractCheck { kind, cond, span } => {
-                let Some((cond_val, _, _)) = self.lower_expr(cond, Some(&Type::Bool)) else {
+                let Some(cond_val) = self.lower_cond(cond) else {
                     return;
                 };
                 let cont_bb = self.new_block();
@@ -1469,7 +1591,7 @@ impl<'m> FnLowerer<'m> {
     }
 
     fn lower_if(&mut self, if_stmt: &IfStmt) {
-        let Some((cond, _, _)) = self.lower_expr(&if_stmt.cond, Some(&Type::Bool)) else {
+        let Some(cond) = self.lower_cond(&if_stmt.cond) else {
             return;
         };
         let then_bb = self.new_block();
@@ -1530,6 +1652,7 @@ impl<'m> FnLowerer<'m> {
                     continue_bb: body_bb,
                     break_bb: exit_bb,
                     defer_depth: self.cleanup_scopes.len(),
+                    temp_depth: self.temps.len(),
                 });
                 self.lower_block(body, true);
                 let _ = self.loop_stack.pop();
@@ -1551,7 +1674,7 @@ impl<'m> FnLowerer<'m> {
                 });
 
                 self.cur_bb = cond_bb;
-                if let Some((cond_val, _, _)) = self.lower_expr(cond, Some(&Type::Bool)) {
+                if let Some(cond_val) = self.lower_cond(cond) {
                     self.terminate(IrTerminator::CondBr {
                         cond: cond_val,
                         then_bb: body_bb,
@@ -1565,6 +1688,7 @@ impl<'m> FnLowerer<'m> {
                     continue_bb: cond_bb,
                     break_bb: exit_bb,
                     defer_depth: self.cleanup_scopes.len(),
+                    temp_depth: self.temps.len(),
                 });
                 self.lower_block(body, true);
                 let _ = self.loop_stack.pop();
@@ -1598,7 +1722,7 @@ impl<'m> FnLowerer<'m> {
 
                 self.cur_bb = cond_bb;
                 if let Some(cond_expr) = cond {
-                    if let Some((cond_val, _, _)) = self.lower_expr(cond_expr, Some(&Type::Bool)) {
+                    if let Some(cond_val) = self.lower_cond(cond_expr) {
                         self.terminate(IrTerminator::CondBr {
                             cond: cond_val,
                             then_bb: body_bb,
@@ -1619,6 +1743,7 @@ impl<'m> FnLowerer<'m> {
                     continue_bb: post_bb,
                     break_bb: exit_bb,
                     defer_depth: self.cleanup_scopes.len(),
+                    temp_depth: self.temps.len(),
                 });
                 self.lower_block(body, true);
                 let _ = self.loop_stack.pop();
@@ -1937,6 +2062,7 @@ impl<'m> FnLowerer<'m> {
             }
             ExprKind::Field { base, name } => {
                 let (base_val, base_sema, _) = self.lower_expr(base, None)?;
+                self.hold_temp(base, base_val, &base_sema);
                 match base_sema {
                     Type::Str if name == "ptr" => {
                         let ptr = self.emit_val(
@@ -2167,6 +2293,7 @@ impl<'m> FnLowerer<'m> {
                     },
                     expr.span.clone(),
                 );
+                self.emit_temps_from(0);
                 self.emit_defers_down_to(0);
                 self.terminate(IrTerminator::Ret {
                     value: Some(ret_res),
@@ -2414,7 +2541,8 @@ impl<'m> FnLowerer<'m> {
             }
 
             self.cur_bb = rhs_bb;
-            if let Some((rval, _, _)) = self.lower_expr(rhs, Some(&Type::Bool)) {
+            // rhs อาจไม่ถูกคำนวณ จึงต้องคืนค่าชั่วคราวให้จบภายในแขนงนี้
+            if let Some(rval) = self.lower_cond(rhs) {
                 let slot_addr_r =
                     self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
                 self.emit_void(
@@ -2702,7 +2830,8 @@ impl<'m> FnLowerer<'m> {
                             arg.expr.span.clone(),
                         );
                         arg_vals.push(ptr);
-                    } else if let Some((v, _, _)) = self.lower_expr(&arg.expr, Some(expected_ty)) {
+                    } else if let Some((v, ty, _)) = self.lower_expr(&arg.expr, Some(expected_ty)) {
+                        self.hold_temp(&arg.expr, v, &ty);
                         arg_vals.push(v);
                     }
                 } else if let Some((v, _, _)) = self.lower_expr(&arg.expr, None) {
@@ -2731,7 +2860,10 @@ impl<'m> FnLowerer<'m> {
                     if let Some((ptr, _, _)) = self.lower_place_addr(&arg.expr) {
                         arg_vals.push(ptr);
                     }
-                } else if let Some((v, _, _)) = self.lower_expr(&arg.expr, Some(expected_ty)) {
+                } else if let Some((v, ty, _)) = self.lower_expr(&arg.expr, Some(expected_ty)) {
+                    if mode == ParamMode::Let {
+                        self.hold_temp(&arg.expr, v, &ty);
+                    }
                     arg_vals.push(v);
                 }
             }
@@ -2906,6 +3038,7 @@ impl<'m> FnLowerer<'m> {
         span: &Span,
     ) -> Option<(ValueId, Type, IrType)> {
         let (map_val, map_sema, _) = self.lower_expr(base, None)?;
+        self.hold_temp(base, map_val, &map_sema);
         if map_sema == Type::TestingT {
             match method {
                 "Fail" => {

@@ -657,8 +657,17 @@ impl OwnershipVerifier {
             | ExprKind::Unary {
                 op: UnaryOp::Deref, ..
             } => {
-                if self.expr_owns_container(expr) {
+                if !self.expr_owns_container(expr) {
+                    return;
+                }
+                let Some(root) = self.movable_field_root(expr).map(str::to_string) else {
                     self.emit_partial_move(expr);
+                    return;
+                };
+                // ย้ายออกหนึ่งฟิลด์แล้วห้ามใช้ทั้งตัวแปร; ฟิลด์ที่เหลือยังถูกคืนตอนออก scope
+                self.check_var_live(&root, &expr.span);
+                if let Some(var) = self.lookup_var_mut(&root) {
+                    var.state = MoveState::Moved(expr.span.clone());
                 }
             }
             ExprKind::Dbg { expr: inner } => self.consume_owned(inner),
@@ -705,6 +714,45 @@ impl OwnershipVerifier {
         );
     }
 
+    /// คืนตัวแปรรากเมื่อย้าย container ออกจากฟิลด์ `a.b.c` ได้อย่างปลอดภัย (`D-026`)
+    ///
+    /// รากต้องเป็นตัวแปรที่ฟังก์ชันนี้เป็นเจ้าของ และฟิลด์ต้องแทนสถานะ "ย้ายออกแล้ว" ด้วย null ได้ทั้งหมด
+    fn movable_field_root<'e>(&self, expr: &'e Expr) -> Option<&'e str> {
+        fn root(expr: &Expr) -> Option<&str> {
+            match &expr.kind {
+                ExprKind::Ident(name) => Some(name),
+                ExprKind::Field { base, .. } => root(base),
+                _ => None,
+            }
+        }
+        if !matches!(expr.kind, ExprKind::Field { .. }) {
+            return None;
+        }
+        let name = root(expr)?;
+        let var = self.lookup_var(name)?;
+        let ty = self.infer_expr_type(expr)?;
+        (!var.is_inout_param && !var.is_let_param && self.is_nullable_owned(&ty)).then_some(name)
+    }
+
+    fn is_nullable_owned(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Vec(_) | Type::Map { .. } | Type::SlotMap(_) => true,
+            Type::Struct(name) => self.structs.get(name).is_some_and(|info| {
+                info.fields
+                    .iter()
+                    .all(|f| !self.type_owns_container(&f.ty) || self.is_nullable_owned(&f.ty))
+            }),
+            _ => false,
+        }
+    }
+
+    /// ค่าชั่วคราวที่ใช้แบบยืม (receiver/อาร์กิวเมนต์ `let`) ถูกคืนเมื่อจบ statement จึงโอนตัวแปรที่ห่ออยู่ไปด้วย
+    fn consume_temporary(&mut self, expr: &Expr) {
+        if !is_place_expr(expr) && self.expr_owns_container(expr) {
+            self.consume_owned(expr);
+        }
+    }
+
     fn emit_partial_move(&mut self, expr: &Expr) {
         self.emit_with_edit(
             "E0204",
@@ -733,7 +781,7 @@ impl OwnershipVerifier {
             SuggestedEdit {
                 span: value.span.clone(),
                 replacement: Self::expr_snippet(value),
-                description: "เก็บเป็นดัชนีหรือ `Handle[T]` แทนการซ้อน container".to_string(),
+                description: "รวมสมาชิกไว้ใน `Vec` แบนตัวเดียว แล้วเก็บ struct `{ start, len }` แทนการซ้อน container".to_string(),
             },
         );
     }
@@ -1031,7 +1079,10 @@ impl OwnershipVerifier {
                     });
                 }
             }
-            ExprKind::Field { base, .. } => self.check_expr(base),
+            ExprKind::Field { base, .. } => {
+                self.check_expr(base);
+                self.consume_temporary(base);
+            }
             ExprKind::Try { expr: inner } => {
                 self.check_expr(inner);
                 // `?` ย้าย payload ออกจาก `Result` ทั้งสองแขนง จึงใช้ `Result` ตัวเดิมซ้ำไม่ได้
@@ -1120,6 +1171,7 @@ impl OwnershipVerifier {
                 return;
             }
             self.check_expr(base);
+            self.consume_temporary(base);
             let mut deepest_arg_region = None;
             let mut any_arg_zero_tainted = false;
             let mut any_arg_local_origin = None;
@@ -1253,6 +1305,11 @@ impl OwnershipVerifier {
                 }
                 self.check_expr(&arg.expr);
             }
+            if sig_opt.is_some_and(|s| s.is_extern) {
+                for arg in args {
+                    self.consume_temporary(&arg.expr);
+                }
+            }
             return;
         }
 
@@ -1343,7 +1400,9 @@ impl OwnershipVerifier {
                             op: UnaryOp::Deref,
                             ..
                         }
-                ) {
+                ) && !(self.expr_owns_container(&arg.expr)
+                    && self.movable_field_root(&arg.expr).is_some())
+                {
                     let snippet = Self::expr_snippet(&arg.expr);
                     self.emit_with_edit(
                         "E0204",
@@ -1553,6 +1612,10 @@ impl OwnershipVerifier {
             } else if arg.mode == ParamMode::Move && !is_place_expr(&arg.expr) {
                 // เช่น `f(move Ok(v))` โอน `v` ไปพร้อมค่าที่ห่ออยู่
                 self.consume_owned(&arg.expr);
+            } else if arg.mode == ParamMode::Move && self.movable_field_root(&arg.expr).is_some() {
+                self.consume_owned(&arg.expr);
+            } else if arg.mode == ParamMode::Let {
+                self.consume_temporary(&arg.expr);
             }
         }
     }

@@ -35,11 +35,11 @@
 - **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-sema/src/types.rs](../../crates/vex-sema/src/types.rs)
 - **สถานะ:** ปิดแล้ว (`D-024`): syntax `(*const T)(p)` / `(*mut T)(p)` รองรับ pointer↔pointer แบบครอบชนิด pointer และต้องอยู่ใน `unsafe { ... }`
 
-## KL-006 — ขอบเขตของ Drop สำหรับค่า Owned (`D-025`)
+## KL-006 — ขอบเขตของ Drop สำหรับค่า Owned (`D-025`, `D-026`)
 - **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-ir/src/lower.rs](../../crates/vex-ir/src/lower.rs), [crates/vex-sema/src/ownership.rs](../../crates/vex-sema/src/ownership.rs)
 - **ข้อจำกัด:**
-  - ซ้อน container ใน container/slice ไม่ได้ (`Vec[Vec[T]]`, `Map[K, Vec[T]]`) — ปฏิเสธด้วย `E0204`
-  - ย้าย container ออกจากฟิลด์ของ `struct` หรือ payload ของ `enum` ไม่ได้ (ใช้งานผ่านตัวแปรเดิมได้)
-  - ค่าชั่วคราวที่ใช้เป็น receiver หรืออาร์กิวเมนต์ `let` โดยไม่ผูกตัวแปร เช่น `mkv().len()` ยัง leak (ไม่ใช่ UAF) ให้ผูกตัวแปรก่อน
+  - ซ้อน container ใน container/slice ไม่ได้ (`Vec[Vec[T]]`, `Map[K, Vec[T]]`) — ปฏิเสธด้วย `E0204`; ให้ใช้ `Vec` แบนตัวเดียวคู่กับ `Vec` ของ struct `{ start, len }`
+  - ย้ายฟิลด์ที่มี `Result`/`enum` ถือ container อยู่ หรือย้าย payload ของ `enum` ไม่ได้ และย้ายสองฟิลด์จาก struct เดียวกันไม่ได้
+  - ค่าชั่วคราวที่ถูกอ้างด้วย `&` เช่น `&mkv()` ยัง leak (ไม่ใช่ UAF) เพราะ pointer อาจอยู่นานกว่า statement
   - เขียนทับ aggregate ผ่าน raw pointer (`*p = ...`) ไม่คืนค่าเดิม เพราะพิสูจน์ไม่ได้ว่ายังมีชีวิต
-- **แผนแก้ไข:** Phase 4 เพิ่ม temporary drop scope และ element drop glue ใน runtime
+- **แผนแก้ไข:** Phase 4 เพิ่ม element drop glue ใน runtime

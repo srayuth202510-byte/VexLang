@@ -137,7 +137,14 @@ fn bug015_every_way_of_moving_a_container_marks_source_moved() {
         ("defer_reads_moved", "E0208", main("    v := mkv()\n    defer { _ = v.len() }\n    w := v")),
         ("two_defers_move", "E0208", main("    h := mkh()\n    defer { _ = eat(move h) }\n    defer { _ = eat(move h) }")),
         ("defer_in_loop", "E0208", main("    h := mkh()\n    for var i i64 = 0; i < 2; i = i + 1 {\n        defer { _ = eat(move h) }\n    }")),
-        ("field_move", "E0204", main("    h := mkh()\n    w := h.v")),
+        ("use_after_field_move", "E0208", main("    h := mkh()\n    w := h.v\n    _ = h.n")),
+        ("field_moved_twice", "E0208", main("    h := mkh()\n    p := Pair { a: h.v, b: h.v }")),
+        ("field_move_in_loop", "E0208", main("    h := mkh()\n    for var i i64 = 0; i < 2; i = i + 1 {\n        w := h.v\n    }")),
+        ("field_move_via_pointer", "E0204", main("    h := mkh()\n    p := &h\n    unsafe {\n        w := (*p).v\n    }")),
+        ("field_move_from_let", "E0204", "func f(h Holder) Vec[i64] {\n    return h.v\n}\npub func main() i32 { return 0 }".to_string()),
+        ("field_move_from_inout", "E0204", "func f(inout h Holder) {\n    w := h.v\n}\npub func main() i32 { return 0 }".to_string()),
+        ("result_field_move", "E0204", "type Boxed struct {\n    r Result[Vec[i64], str]\n}\npub func main() i32 {\n    b := Boxed { r: mkr() }\n    r := b.r\n    return 0\n}".to_string()),
+        ("wrapped_in_temporary", "E0208", main("    v := mkv()\n    _ = Shape.List(v).tag\n    _ = v.len()")),
         ("nested_container", "E0204", main("    var o Vec[Vec[i64]] = vec_new(1)\n    o.push(mkv())")),
         ("let_param", "E0204", "func f(v Vec[i64]) Vec[i64] {\n    return v\n}\npub func main() i32 { return 0 }".to_string()),
         ("inout_param", "E0204", "func f(inout v Vec[i64]) {\n    w := v\n}\npub func main() i32 { return 0 }".to_string()),
@@ -290,6 +297,139 @@ pub func main() i32 {
     let jit = vex(&["run", path_str(&dir.0.join("drops.vex"))]);
     assert_eq!(jit.status.code(), Some(0), "JIT: {}", stderr(&jit));
 }
+
+/// เพดานหน่วยความจำเดียวกับ `bug017`: ย้ายออกจากฟิลด์ และค่าชั่วคราวที่ถูกยืม (`D-026`)
+#[test]
+fn d026_field_moves_and_temporaries_are_freed_exactly_once() {
+    let dir = TempDir::new("d026");
+    let bin = dir.build("temps.vex", TEMPS_SRC);
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -v 1048576 && exec \"$0\"", path_str(&bin)])
+        .output();
+    let out = must(out, "run built binary");
+    assert_eq!(out.status.code(), Some(0), "AOT: {}", stderr(&out));
+
+    let jit = vex(&["run", path_str(&dir.0.join("temps.vex"))]);
+    assert_eq!(jit.status.code(), Some(0), "JIT: {}", stderr(&jit));
+}
+
+const TEMPS_SRC: &str = r#"package main
+import "std/collections"
+
+type Holder struct {
+    v Vec[i64]
+    w Vec[i64]
+    n i64
+}
+
+type Outer struct {
+    h Holder
+    m Vec[i64]
+}
+
+func big(n i64) Vec[i64] {
+    var v Vec[i64] = vec_new(131072)
+    v.push(n)
+    return v
+}
+
+func mkh(n i64) Holder {
+    return Holder { v: big(n), w: big(n + 1), n: n }
+}
+
+func mk(ok bool) Result[Vec[i64], str] {
+    if ok {
+        return Ok(big(1))
+    }
+    return Err("no")
+}
+
+func take_field(move h Holder) Vec[i64] {
+    return h.v
+}
+
+func eat(move v Vec[i64]) usize {
+    return v.len()
+}
+
+func size(v Vec[i64], n usize) usize {
+    return v.len() + n
+}
+
+func is_full(r Result[Vec[i64], str]) bool {
+    return r.is_ok
+}
+
+func fail() Result[usize, str] {
+    return Err("x")
+}
+
+func early() Result[usize, str] {
+    return Ok(size(big(1), fail()?))
+}
+
+func missing() Result[i64, str] {
+    x := big(1).get(5)?
+    return Ok(x)
+}
+
+func fields(i i64) Result[i64, str] {
+    var h Holder = mkh(i)
+    v := h.v
+    h = Holder { v: big(9), w: big(9), n: 9 }
+    a := v.get(0)?
+    b := take_field(move h).get(0)?
+    o := Outer { h: mkh(5), m: big(6) }
+    inner := o.h
+    if i % 2 == 0 {
+        k := mkh(1)
+        _ = eat(move k.w)
+    }
+    c := inner.w.get(0)?
+    if a != i || b != 9 || c != 6 {
+        return Err("value")
+    }
+    return Ok(0)
+}
+
+func temps(i i64) Result[i64, str] {
+    n := big(1).len() + mkh(2).v.len()
+    if n != usize(2) || size(big(1), big(2).len()) != usize(2) {
+        return Err("size")
+    }
+    if i > 5 && big(3).len() == usize(1) || mk(false).is_ok {
+        _ = mkh(3).n
+    }
+    owned := big(4)
+    if !is_full(Ok(owned)) || !mk(true).is_ok {
+        return Err("full")
+    }
+    var k usize = usize(0)
+    for k < big(1).len() + usize(1) {
+        k = k + usize(1)
+        if big(1).len() != usize(1) {
+            break
+        }
+    }
+    defer { _ = big(8).len() }
+    if early().is_ok || missing().is_ok {
+        return Err("early")
+    }
+    return Ok(mkh(7).n)
+}
+
+pub func main() i32 {
+    for var i i64 = 0; i < 1000; i = i + 1 {
+        if fields(i).is_err {
+            return 3
+        }
+        if temps(i).is_err {
+            return 4
+        }
+    }
+    return 0
+}
+"#;
 
 #[test]
 fn bug018_aot_text_matches_jit() {
