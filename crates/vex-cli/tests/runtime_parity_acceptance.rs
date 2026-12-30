@@ -1050,6 +1050,105 @@ func main() i32 {
     );
 }
 
+/// การแทนที่เรียกด้วยเนื้อฟังก์ชันใน `--release` ต้องไม่เปลี่ยนผล หรือบรรทัดที่ panic ชี้
+#[test]
+fn inlined_functions_behave_like_calls() {
+    let dir = TempDir::new("inline");
+    let src = r#"package main
+use std/io
+type P struct {
+    x i64
+    name str
+}
+func min(a i64, b i64) i64 {
+    if a < b { return a }
+    return b
+}
+func grade(n i64) str {
+    if n > 80 { return "สูง" }
+    if n > 50 { return "กลาง" }
+    return "ต่ำ"
+}
+func sum_to(n i64) i64 {
+    var total i64 = 0
+    for var i i64 = 1; i <= n; i += 1 { total += i }
+    return total
+}
+func add(inout n i64, by i64) {
+    if by < 0 { return }
+    n += by
+}
+func moved(p P, by i64) P {
+    var q = p
+    q.x += by
+    return q
+}
+func half(n i64) Result[i64, str] {
+    if n % 2 != 0 { return Err("คี่") }
+    return Ok(n / 2)
+}
+func quarter(n i64) Result[i64, str] {
+    h := half(n)?
+    return Ok(half(h)?)
+}
+func deferred(n i64) i64 {
+    defer io.println("defer ", n)
+    return n + 1
+}
+func down(n i64) i64 {
+    if n <= 0 { return 0 }
+    return 1 + down(n - 1)
+}
+func at(xs []i64, i usize) i64 {
+    return xs[i]
+}
+func main() Result[void, str] {
+    var n i64 = 0
+    for var i i64 = 0; i < 5; i += 1 {
+        add(inout n, min(i, 3))
+        add(inout n, -1)
+        io.println(i, " ", min(min(i, 2), min(3, 1)), " ", sum_to(i), " ", grade(i * 25))
+    }
+    first := P { x: 1, name: "p" }
+    second := moved(moved(first, 10), 100)
+    io.println(n, " ", first.x, " ", second.x, second.name)
+    io.println(quarter(12)?, " ", quarter(6).is_err, " ", quarter(5).is_err)
+    io.println(deferred(1) + deferred(10), " ", down(20))
+    @arena(1KB) {
+        var xs []i64 = arena_alloc(4)
+        xs[3] = 7
+        io.println(at(xs, 3))
+        io.println(at(xs, 4))
+    }
+    return Ok()
+}
+"#;
+    must(std::fs::write(dir.0.join("inline.vex"), src), "write");
+    let vex = |args: &[&str]| {
+        observe(
+            Command::new(env!("CARGO_BIN_EXE_vex"))
+                .args(args)
+                .current_dir(&dir.0),
+            b"",
+        )
+    };
+    let dev = vex(&["run", "inline.vex"]);
+    let release = vex(&["run", "--release", "inline.vex"]);
+    let built = vex(&["build", "--release", "inline.vex", "-o", "inline.bin"]);
+    assert_eq!(built.code, Some(0), "{built:?}");
+    let native = observe(&mut Command::new(dir.0.join("inline.bin")), b"");
+    assert_eq!(dev, release);
+    assert_eq!(dev.stdout, native.stdout);
+    assert_eq!(dev.stderr, native.stderr);
+    assert_eq!(
+        dev.stdout,
+        "0 0 0 ต่ำ\n1 1 1 ต่ำ\n2 1 3 ต่ำ\n3 1 6 กลาง\n4 1 10 สูง\n9 1 111p\n\
+         3 true true\ndefer 1\ndefer 10\n13 20\n7\n",
+        "{dev:?}"
+    );
+    assert!(dev.stderr.contains("inline.vex:47:12"), "{dev:?}");
+}
+
 /// `Map` ต้องหาเจอทุก key หลังขยายหลายรอบ และเวลาต้องไม่โตเป็นกำลังสองของจำนวน key (`BUG-034`)
 #[test]
 fn big_maps_find_every_key_quickly() {

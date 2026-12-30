@@ -3,13 +3,14 @@
 //! โมดูลนี้ปราศจาก `unsafe` โดยสิ้นเชิง (`#[forbid(unsafe_code)]`)
 
 use cranelift_codegen::Context;
+use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     AbiParam, Block as ClBlock, InstBuilder, MemFlags, Signature, SourceLoc, StackSlot,
     StackSlotData, StackSlotKind, TrapCode, Type as ClType, Value as ClValue, types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_module::{DataDescription, DataId, FuncId as ClFuncId, Linkage, Module};
+use cranelift_module::{DataDescription, DataId, FuncId as ClFuncId, Linkage, Module, ModuleError};
 use std::collections::{BTreeMap, BTreeSet};
 use vex_diag::{Diagnostic, Severity, Span};
 use vex_ir::{
@@ -436,7 +437,7 @@ where
             fl.builder.finalize();
         }
 
-        module.define_function(cl_id, &mut ctx).map_err(|e| {
+        define_aligned(module, cl_id, &mut ctx).map_err(|e| {
             backend_err(
                 &func.span,
                 format!("failed to compile function `{}`: {e}", func.name),
@@ -448,6 +449,24 @@ where
     }
 
     Ok(func_ids)
+}
+
+/// `Module::define_function` วางฟังก์ชันติดกันโดยไม่จัดแนว ลูปเดียวกันจึงเร็วช้าต่างกันได้ตามขนาดของฟังก์ชันก่อนหน้า
+const FUNCTION_ALIGN: u64 = 32;
+
+fn define_aligned<M: Module>(
+    module: &mut M,
+    id: ClFuncId,
+    ctx: &mut Context,
+) -> Result<(), Box<ModuleError>> {
+    let code = ctx
+        .compile(module.isa(), &mut ControlPlane::default())
+        .map_err(|e| Box::new(e.into()))?;
+    let align = FUNCTION_ALIGN.max(u64::from(code.buffer.alignment));
+    let (bytes, relocs) = (code.code_buffer().to_vec(), code.buffer.relocs().to_vec());
+    module
+        .define_function_bytes(id, &ctx.func, align, &bytes, &relocs)
+        .map_err(Box::new)
 }
 
 /// อาร์กิวเมนต์ `u8` ของฟังก์ชันใน `rt/vexrt.zig`; LLVM ถือว่าผู้เรียกล้างบิตบนให้แล้ว

@@ -19,7 +19,7 @@ use vex_diag::{
     Diagnostic, DiagnosticsReport, Lang, Severity, escape_json_str, explain_code,
     known_guide_topics, lookup_guide_topic, render_guide_index_json, render_guide_index_text,
 };
-use vex_ir::{IrModule, IrType, Verified, instrument_trace, lower};
+use vex_ir::{IrModule, IrType, Verified, inline_small_functions, instrument_trace, lower};
 use vex_sema::{CheckOptions, check_with_options};
 
 const EXIT_COMPILE_ERROR: u8 = 1;
@@ -528,19 +528,22 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     );
                 }
             };
-            if parsed.trace {
-                ir = match instrument_trace(ir) {
-                    Ok(tr) => tr,
-                    Err(diags) => {
-                        let to_stdout = parsed.format == OutputFormat::Json;
-                        return (
-                            EXIT_COMPILE_ERROR,
-                            render_diagnostics(diags, parsed.format, parsed.lang),
-                            to_stdout,
-                        );
-                    }
-                };
-            }
+            let prepared = if parsed.trace {
+                instrument_trace(ir)
+            } else {
+                inline_small_functions(ir)
+            };
+            ir = match prepared {
+                Ok(ir) => ir,
+                Err(diags) => {
+                    let to_stdout = parsed.format == OutputFormat::Json;
+                    return (
+                        EXIT_COMPILE_ERROR,
+                        render_diagnostics(diags, parsed.format, parsed.lang),
+                        to_stdout,
+                    );
+                }
+            };
             match run_jit_with_args(&ir, &parsed.program_args, parsed.trace_arena, parsed.trace) {
                 Ok((code, trace_opt)) => {
                     if let Some(ref tr) = trace_opt {
@@ -587,7 +590,10 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             }
-            let ir = match compile_to_ir(path, parsed.release, parsed.locked) {
+            let compiled = compile_to_ir(path, parsed.release, parsed.locked).and_then(|ir| {
+                inline_small_functions(ir).map_err(|diags| (EXIT_COMPILE_ERROR, diags))
+            });
+            let ir = match compiled {
                 Ok(ir) => ir,
                 Err((code, diags)) => {
                     let to_stdout = parsed.format == OutputFormat::Json;
@@ -1098,19 +1104,22 @@ fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
                 );
             }
         };
-        if parsed.trace {
-            ir = match instrument_trace(ir) {
-                Ok(tr) => tr,
-                Err(diags) => {
-                    let to_stdout = parsed.format == OutputFormat::Json;
-                    return (
-                        EXIT_COMPILE_ERROR,
-                        render_diagnostics(diags, parsed.format, parsed.lang),
-                        to_stdout,
-                    );
-                }
-            };
-        }
+        let prepared = if parsed.trace {
+            instrument_trace(ir)
+        } else {
+            inline_small_functions(ir)
+        };
+        ir = match prepared {
+            Ok(ir) => ir,
+            Err(diags) => {
+                let to_stdout = parsed.format == OutputFormat::Json;
+                return (
+                    EXIT_COMPILE_ERROR,
+                    render_diagnostics(diags, parsed.format, parsed.lang),
+                    to_stdout,
+                );
+            }
+        };
 
         let mut test_names = Vec::new();
         for func in ir.functions() {

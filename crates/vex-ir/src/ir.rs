@@ -754,9 +754,14 @@ pub enum IrInstKind {
 
 impl IrInstKind {
     /// เรียก `f` กับทุกค่าที่คำสั่งนี้ใช้
+    pub fn for_each_operand(&self, mut f: impl FnMut(ValueId)) {
+        self.clone().for_each_operand_mut(|val| f(*val));
+    }
+
+    /// เรียก `f` กับทุกค่าที่คำสั่งนี้ใช้ เพื่ออ่านหรือเปลี่ยน
     ///
     /// แจกแจงทุกฟิลด์โดยไม่ใช้ `_` หรือ `..` เพื่อให้คำสั่งหรือฟิลด์ใหม่คอมไพล์ไม่ผ่านจนกว่าจะระบุที่นี่
-    pub fn for_each_operand(&self, mut f: impl FnMut(ValueId)) {
+    pub fn for_each_operand_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
         match self {
             Self::ConstInt { ty: _, bits: _ }
             | Self::ConstFloat { ty: _, bits: _ }
@@ -775,20 +780,20 @@ impl IrInstKind {
                 struct_id: _,
                 field_idx: _,
             } => {
-                f(*base_ptr);
+                f(base_ptr);
             }
             Self::Load { ptr, ty: _ } => {
-                f(*ptr);
+                f(ptr);
             }
             Self::Store { ptr, val, ty: _ } => {
-                f(*ptr);
-                f(*val);
+                f(ptr);
+                f(val);
             }
             Self::UnaryNeg { ty: _, operand } => {
-                f(*operand);
+                f(operand);
             }
             Self::UnaryNot { operand } => {
-                f(*operand);
+                f(operand);
             }
             Self::BinOp {
                 op: _,
@@ -797,8 +802,8 @@ impl IrInstKind {
                 lhs,
                 rhs,
             } => {
-                f(*lhs);
-                f(*rhs);
+                f(lhs);
+                f(rhs);
             }
             Self::Cmp {
                 op: _,
@@ -806,8 +811,8 @@ impl IrInstKind {
                 lhs,
                 rhs,
             } => {
-                f(*lhs);
-                f(*rhs);
+                f(lhs);
+                f(rhs);
             }
             Self::Cast {
                 from: _,
@@ -815,23 +820,23 @@ impl IrInstKind {
                 val,
                 signed: _,
             } => {
-                f(*val);
+                f(val);
             }
             Self::StructInit {
                 struct_id: _,
                 fields,
             } => {
-                fields.iter().copied().for_each(&mut f);
+                fields.iter_mut().for_each(&mut f);
             }
             Self::EnumInit {
                 enum_id: _,
                 variant: _,
                 fields,
             } => {
-                fields.iter().copied().for_each(&mut f);
+                fields.iter_mut().for_each(&mut f);
             }
             Self::EnumTag { val, enum_id: _ } => {
-                f(*val);
+                f(val);
             }
             Self::EnumFieldGet {
                 val,
@@ -839,26 +844,26 @@ impl IrInstKind {
                 variant: _,
                 field_idx: _,
             } => {
-                f(*val);
+                f(val);
             }
             Self::FieldGet {
                 base,
                 struct_id: _,
                 field_idx: _,
             } => {
-                f(*base);
+                f(base);
             }
             Self::StrPtr { val } => {
-                f(*val);
+                f(val);
             }
             Self::StrLen { val } => {
-                f(*val);
+                f(val);
             }
             Self::Call { func_id: _, args } => {
-                args.iter().copied().for_each(&mut f);
+                args.iter_mut().for_each(&mut f);
             }
             Self::CallExtern { extern_id: _, args } => {
-                args.iter().copied().for_each(&mut f);
+                args.iter_mut().for_each(&mut f);
             }
             Self::DbgPrint {
                 label_id: _,
@@ -866,36 +871,36 @@ impl IrInstKind {
                 val,
                 val_ty: _,
             } => {
-                f(*val);
+                f(val);
             }
             Self::ResultOk { result_id: _, val } => {
-                val.iter().copied().for_each(&mut f);
+                val.iter_mut().for_each(&mut f);
             }
             Self::ResultErr { result_id: _, val } => {
-                val.iter().copied().for_each(&mut f);
+                val.iter_mut().for_each(&mut f);
             }
             Self::ResultTag { val, result_id: _ } => {
-                f(*val);
+                f(val);
             }
             Self::ResultUnwrapOk { val, result_id: _ } => {
-                f(*val);
+                f(val);
             }
             Self::ResultUnwrapErr { val, result_id: _ } => {
-                f(*val);
+                f(val);
             }
             Self::SlicePtr { val } => {
-                f(*val);
+                f(val);
             }
             Self::SliceLen { val } => {
-                f(*val);
+                f(val);
             }
             Self::SliceIndex {
                 slice,
                 index,
                 elem_ty: _,
             } => {
-                f(*slice);
-                f(*index);
+                f(slice);
+                f(index);
             }
             Self::SliceRange {
                 base,
@@ -903,17 +908,17 @@ impl IrInstKind {
                 end,
                 elem_ty: _,
             } => {
-                f(*base);
-                start.iter().copied().for_each(&mut f);
-                end.iter().copied().for_each(&mut f);
+                f(base);
+                start.iter_mut().for_each(&mut f);
+                end.iter_mut().for_each(&mut f);
             }
             Self::SliceIndexAddr {
                 slice,
                 index,
                 elem_ty: _,
             } => {
-                f(*slice);
-                f(*index);
+                f(slice);
+                f(index);
             }
             Self::SliceIndexStore {
                 slice,
@@ -921,16 +926,16 @@ impl IrInstKind {
                 val,
                 elem_ty: _,
             } => {
-                f(*slice);
-                f(*index);
-                f(*val);
+                f(slice);
+                f(index);
+                f(val);
             }
             Self::ArenaEnter {
                 region_id: _,
                 size,
                 zero_on_free: _,
             } => {
-                f(*size);
+                f(size);
             }
             Self::ArenaAlloc {
                 handle,
@@ -938,23 +943,23 @@ impl IrInstKind {
                 elem_size: _,
                 elem_align: _,
             } => {
-                f(*handle);
-                f(*len);
+                f(handle);
+                f(len);
             }
             Self::ArenaConcat { handle, parts } => {
-                f(*handle);
-                parts.iter().for_each(|(_, v)| f(*v));
+                f(handle);
+                parts.iter_mut().for_each(|(_, v)| f(v));
             }
             Self::ArenaCopyStr { handle, src } => {
-                f(*handle);
-                f(*src);
+                f(handle);
+                f(src);
             }
             Self::ArenaExit {
                 handle,
                 region_id: _,
                 zero_on_free: _,
             } => {
-                f(*handle);
+                f(handle);
             }
             Self::SlotMapNew {
                 cap,
@@ -962,19 +967,19 @@ impl IrInstKind {
                 elem_align: _,
                 zero_on_free: _,
             } => {
-                f(*cap);
+                f(cap);
             }
             Self::SlotMapInsert {
                 map,
                 val,
                 elem_ty: _,
             } => {
-                f(*map);
-                f(*val);
+                f(map);
+                f(val);
             }
             Self::SlotMapRemove { map, handle } => {
-                f(*map);
-                f(*handle);
+                f(map);
+                f(handle);
             }
             Self::SlotMapGet {
                 map,
@@ -982,47 +987,47 @@ impl IrInstKind {
                 result_id: _,
                 elem_ty: _,
             } => {
-                f(*map);
-                f(*handle);
+                f(map);
+                f(handle);
             }
             Self::SlotMapLen { map } => {
-                f(*map);
+                f(map);
             }
             Self::SlotMapFree { map } => {
-                f(*map);
+                f(map);
             }
             Self::StrByteAt { val, index } => {
-                f(*val);
-                f(*index);
+                f(val);
+                f(index);
             }
             Self::TestFail { msg } => {
-                f(*msg);
+                f(msg);
             }
             Self::TestAssert { cond, msg } => {
-                f(*cond);
-                f(*msg);
+                f(cond);
+                f(msg);
             }
             Self::StdCall {
                 op: _,
                 args,
                 result_id: _,
             } => {
-                args.iter().copied().for_each(&mut f);
+                args.iter_mut().for_each(&mut f);
             }
             Self::VecNew {
                 cap,
                 elem_size: _,
                 elem_align: _,
             } => {
-                f(*cap);
+                f(cap);
             }
             Self::VecPush {
                 vec,
                 val,
                 elem_ty: _,
             } => {
-                f(*vec);
-                f(*val);
+                f(vec);
+                f(val);
             }
             Self::VecGet {
                 vec,
@@ -1030,14 +1035,14 @@ impl IrInstKind {
                 result_id: _,
                 elem_ty: _,
             } => {
-                f(*vec);
-                f(*index);
+                f(vec);
+                f(index);
             }
             Self::VecLen { vec } => {
-                f(*vec);
+                f(vec);
             }
             Self::VecFree { vec } => {
-                f(*vec);
+                f(vec);
             }
             Self::MapNew {
                 cap,
@@ -1046,7 +1051,7 @@ impl IrInstKind {
                 val_size: _,
                 val_align: _,
             } => {
-                f(*cap);
+                f(cap);
             }
             Self::MapInsert {
                 map,
@@ -1055,9 +1060,9 @@ impl IrInstKind {
                 key_ty: _,
                 val_ty: _,
             } => {
-                f(*map);
-                f(*key);
-                f(*val);
+                f(map);
+                f(key);
+                f(val);
             }
             Self::MapGet {
                 map,
@@ -1066,14 +1071,14 @@ impl IrInstKind {
                 key_ty: _,
                 val_ty: _,
             } => {
-                f(*map);
-                f(*key);
+                f(map);
+                f(key);
             }
             Self::MapLen { map } => {
-                f(*map);
+                f(map);
             }
             Self::MapFree { map } => {
-                f(*map);
+                f(map);
             }
         }
     }

@@ -4,6 +4,7 @@
 //! รับเฉพาะ [`TypedAst`] จาก `vex-sema` และต้องผ่าน verifier (`verify::verify_raw_module`)
 //! ครบทุก invariant ก่อนคืน `IrModule<Verified>` ที่ฟิลด์ภายในทั้งหมดเป็น private
 
+mod inline;
 mod ir;
 mod lower;
 mod verify;
@@ -223,6 +224,45 @@ pub fn instrument_trace(module: IrModule<Verified>) -> Result<IrModule<Verified>
     })
 }
 
+/// แทนการเรียกฟังก์ชันเล็กด้วยเนื้อฟังก์ชันนั้น พร้อม re-verify (`P8`)
+///
+/// ทำเฉพาะโปรไฟล์ `Release` เพื่อให้ build แบบ dev ยังตั้ง breakpoint และเห็น stack ครบทุกฟังก์ชัน
+/// ห้ามเรียกหลัง [`instrument_trace`] เพราะ event ผูกกับ block เดิม (โมดูลแบบนั้นจะคืนกลับโดยไม่เปลี่ยน)
+pub fn inline_small_functions(
+    mut module: IrModule<Verified>,
+) -> Result<IrModule<Verified>, Vec<Diagnostic>> {
+    if module.profile != BuildProfile::Release || !inline::run(&mut module.functions) {
+        return Ok(module);
+    }
+    let enums = module.enums;
+    let raw = ir::RawIrModule {
+        package: module.package,
+        span: module.span,
+        profile: module.profile,
+        structs: module.structs,
+        results: module.results,
+        externs: module.externs,
+        functions: module.functions,
+        strings: module.strings,
+    };
+    let errors = verify::verify_raw_module_with_enums(&raw, &enums);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(IrModule {
+        package: raw.package,
+        span: raw.span,
+        profile: raw.profile,
+        structs: raw.structs,
+        enums,
+        results: raw.results,
+        externs: raw.externs,
+        functions: raw.functions,
+        strings: raw.strings,
+        _state: PhantomData,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,6 +430,41 @@ func f(mp *mut P, n u64) bool {
 "#;
         let ir = lower_src(src, CheckOptions::dev()).unwrap();
         assert_eq!(ir.functions()[0].name, "f");
+    }
+
+    #[test]
+    fn inlines_small_leaf_functions_only_in_release() {
+        let src = r#"package main
+func min(a i64, b i64) i64 {
+    if a < b { return a }
+    return b
+}
+func down(n i64) i64 {
+    if n <= 0 { return 0 }
+    return down(n - 1)
+}
+func main() i32 {
+    var n i64 = 0
+    for n < 3 { n += min(1, 2) }
+    return i32(min(n, down(n)))
+}
+"#;
+        let calls = |opts, name: &str| -> Vec<String> {
+            let ir = inline_small_functions(lower_src(src, opts).unwrap()).unwrap();
+            let func = ir.functions().iter().find(|f| f.name == name).unwrap();
+            let insts = func.blocks.iter().flat_map(|b| &b.insts);
+            insts
+                .filter_map(|i| match &i.kind {
+                    IrInstKind::Call { func_id, .. } => {
+                        Some(ir.functions()[func_id.0 as usize].name.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(calls(CheckOptions::dev(), "main"), ["min", "down", "min"]);
+        assert_eq!(calls(CheckOptions::release(), "main"), ["down"]);
+        assert_eq!(calls(CheckOptions::release(), "down"), ["down"]);
     }
 
     #[test]
