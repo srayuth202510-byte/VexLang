@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use vex_diag::{known_guide_topics, lookup_guide_topic};
+use vex_diag::{explain_code, known_guide_topics, lookup_guide_topic};
 
 fn repo_root() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -134,6 +134,24 @@ fn every_vex_guide_example_passes_vex_check() {
             String::from_utf8_lossy(&out.stdout).contains("\"ok\":true"),
             "guide example `{topic}` did not return ok:true"
         );
+
+        // ตัวอย่างต้องทำงานถูกจริง ไม่ใช่แค่ผ่าน type check
+        let (cmd, name) = if *topic == "testing" {
+            ("test", format!("{topic}_test.vex"))
+        } else {
+            ("run", format!("{topic}.vex"))
+        };
+        let file = tmp_dir.join(name);
+        if let Err(err) = std::fs::write(&file, entry.example) {
+            panic!("failed to write example for `{topic}`: {err}");
+        }
+        let out = run_cmd(Command::new(vex_bin()).args([cmd, path_str(&file)]));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "guide example `{topic}` failed vex {cmd}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -165,4 +183,92 @@ fn vex_skill_file_exists_with_valid_frontmatter_and_key_references() {
             "SKILL.md missing expected reference `{needle}`"
         );
     }
+}
+
+/// ตัวอย่างใน `SKILL.md` ต้องรันได้ และเอกสารต้องรู้จักทุกคำสั่งและทุกหัวข้อที่มีจริง (`D-054`)
+#[test]
+fn vex_skill_example_runs_and_lists_every_command_and_topic() {
+    let skill_path = repo_root().join("skills/vex/SKILL.md");
+    let content = match std::fs::read_to_string(&skill_path) {
+        Ok(s) => s,
+        Err(err) => panic!("failed to read {}: {err}", skill_path.display()),
+    };
+
+    let help = run_cmd(Command::new(vex_bin()).arg("--help"));
+    let help = String::from_utf8_lossy(&help.stdout).into_owned();
+    let commands: Vec<&str> = help
+        .lines()
+        .skip_while(|l| *l != "Commands:")
+        .skip(1)
+        .take_while(|l| !l.trim().is_empty())
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    assert!(commands.contains(&"check"), "cannot read commands: {help}");
+    for command in commands {
+        assert!(
+            content.contains(&format!("\nvex {command} ")),
+            "SKILL.md does not list `vex {command}`"
+        );
+    }
+    let Some(topics) = content
+        .lines()
+        .find(|l| l.starts_with("Built-in guide topics:"))
+    else {
+        panic!("SKILL.md has no guide topic list");
+    };
+    for topic in known_guide_topics() {
+        assert!(
+            topics.contains(&format!("`{topic}`")),
+            "SKILL.md does not list guide topic `{topic}`"
+        );
+    }
+
+    let examples: Vec<&str> = content
+        .split("```vex\n")
+        .skip(1)
+        .filter_map(|rest| rest.split("```").next())
+        .collect();
+    assert!(!examples.is_empty(), "SKILL.md has no `vex` example");
+    let file = std::env::temp_dir().join(format!("vex_skill_{}.vex", std::process::id()));
+    for example in examples {
+        if let Err(err) = std::fs::write(&file, example) {
+            panic!("failed to write SKILL.md example: {err}");
+        }
+        let out = run_cmd(Command::new(vex_bin()).args(["run", path_str(&file)]));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "SKILL.md example failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let _ = std::fs::remove_file(&file);
+}
+
+/// ตัวอย่างของ `E0106` ต้องแจ้ง `E0106` จริง และคำสงวนที่ใช้งานแล้วต้องไม่ถูกบอกว่าจองไว้
+#[test]
+fn explain_e0106_matches_the_lexer() {
+    let Some(entry) = explain_code("E0106") else {
+        panic!("missing explanation for E0106");
+    };
+    let file = std::env::temp_dir().join(format!("vex_e0106_{}.vex", std::process::id()));
+    let check = |name: &str| {
+        let src = format!("package main\nfunc main() {{\n    {name}\n}}\n");
+        if let Err(err) = std::fs::write(&file, src) {
+            panic!("failed to write example: {err}");
+        }
+        let out = run_cmd(Command::new(vex_bin()).args(["check", path_str(&file)]));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let bad = check(entry.bad_example);
+    assert!(bad.contains("E0106"), "bad example reported: {bad}");
+    for word in ["interface", "switch", "case", "default", "range"] {
+        assert!(entry.summary_en.contains(&format!("`{word}`")), "{word}");
+        assert!(check(&format!("{word} := 1")).contains("E0106"), "{word}");
+    }
+    for word in ["defer", "enum", "import", "inout", "move", "match", "use"] {
+        let err = check(&format!("{word} := 1"));
+        assert!(err.contains("E015"), "`{word}` reported: {err}");
+    }
+    let _ = std::fs::remove_file(&file);
 }

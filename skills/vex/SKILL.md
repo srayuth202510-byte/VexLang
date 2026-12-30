@@ -1,9 +1,9 @@
 ---
 name: vex
-description: Guide for writing, checking, running, building, and testing VexLang (.vex) programs using the `vex` CLI (Go-style syntax, Thai/UTF-8 identifiers, local ownership/exclusivity, @arena/zero_on_free, SlotMap/Handle, Result/?, defer, and Positive Evidence testing).
+description: Guide for writing, checking, running, building, and testing VexLang (.vex) programs using the `vex` CLI (Go-style syntax, Thai/UTF-8 identifiers, generics, enum/match, local ownership/exclusivity, @arena/zero_on_free, SlotMap/Handle, Vec/Map, Result/?, defer, contracts, modules, and Positive Evidence testing).
 ---
 
-# VexLang Authoring Skill (Phase 1–2)
+# VexLang Authoring Skill
 
 Use this skill when writing or repairing `.vex` source code or `*_test.vex` test files. (Compiler-internal contributor rules live separately in `AGENTS.md`.)
 
@@ -13,12 +13,17 @@ Use this skill when writing or repairing `.vex` source code or `*_test.vex` test
 vex guide [topic] [--format=text|json] [--lang=en|th]
 vex explain <code> [--format=text|json] [--lang=en|th]
 vex check <file.vex> [--release] [--format=json] [--lang=en|th]
-vex run <file.vex> [--release] [--trace-arena]
+vex run <file.vex> [--release] [--trace] [--trace-arena]
 vex build <file.vex> [-o <out>] [--release]
-vex test [path] [-f <substring>] [--trace-arena] [--format=json] [--lang=en|th]
+vex test [path] [-f <substring>] [--trace] [--trace-arena] [--format=json] [--lang=en|th]
+vex fmt [file...] [--check | -w]
+vex inspect <file.vex> [--unsafe] --json
+vex graph [file|dir] --json
 ```
 
-Built-in guide topics: `syntax`, `types`, `ownership`, `arena`, `errors`, `slotmap`, `testing`.
+In a project (a folder with `vex.toml`), `check`, `run`, `build` and `test` also take `--locked`.
+
+Built-in guide topics: `syntax`, `types`, `ownership`, `arena`, `errors`, `slotmap`, `modules`, `std`, `testing`.
 
 ## Recommended Edit-Check-Repair Loop
 
@@ -27,20 +32,58 @@ Built-in guide topics: `syntax`, `types`, `ownership`, `arena`, `errors`, `slotm
 3. On error, apply the returned `suggested_edits` (exact `file:line:col` + byte span) and query `vex explain <code> --format=json` when you need the rule and bad/good examples.
 4. Run `vex test [path] --format=json` and verify `"ok": true` AND `"tests_ran" > 0`. (Note: `vex test` has `retries = 0` and fails closed with `E0920` when 0 tests ran.)
 
-## Core Language Rules (Shipped in Phase 1–2)
+## Complete Example
+
+```vex
+package main
+
+use std/io
+
+type Shape enum {
+    Empty
+    Circle(i64)
+    Rect(i64, i64)
+}
+
+func area(s Shape) Result[i64, str]
+    requires s.tag < 3
+{
+    match s {
+        Circle(r) { return Ok(3 * r * r) }
+        Rect(w, h) { return Ok(w * h) }
+        Empty { return Err("empty shape") }
+    }
+}
+
+func main() Result[void, str] {
+    io.println("area = ", area(Shape.Rect(6, 7))?)
+    match area(Shape.Empty) {
+        Ok(_) { return Err("expected a failure") }
+        Err(msg) { io.println("error: ", msg) }
+    }
+    return Ok()
+}
+```
+
+## Core Language Rules
 
 - **Bindings & Syntax:** Every file starts with `package <name>`. Use `pub` to export, `x := expr` for immutable, `var x [T] = expr` for mutable (must initialize, `E0206`). Thai/UTF-8 identifiers (`UAX #31` + NFC) are first-class; NFC/NFD collisions fail `E0201`. Only `for` loops exist (`for {}`, `for cond {}`, `for init; cond; post {}`).
-- **Types & Math:** No implicit numeric conversions (`E0202`); cast explicitly with `T(expr)`. `+`, `-`, `*` trap overflow in dev (`E0910`); use `+%`, `-%`, `*%` for wrapping. Built-in parameterized types: `Result[T, E]`, `[]T`, `SlotMap[T]`, `Handle[T]`.
-- **Ownership & Exclusivity:** Parameters default to immutable `let`. Write `inout` (mutable place required, `E0205`) or `move` at **both** declaration and call site (`E0204`). Overlapping paths with `inout`/`move` fail `E0204`; disjoint struct fields (`p.x`, `p.y`) are allowed. Use-after-move / `MaybeMoved` / move-in-loop fail `E0208`. Returning `&local` / `&inout` or storing `&inout` in a struct fails `E0209`.
+- **Types & Math:** No implicit numeric conversions (`E0202`); cast explicitly with `T(expr)`. `+`, `-`, `*` trap overflow in dev (`E0910`); use `+%`, `-%`, `*%` for wrapping. Built-in parameterized types: `Result[T, E]`, `[]T`, `SlotMap[T]`, `Handle[T]`, `Vec[T]`, `Map[K, V]`.
+- **Generics & Enums:** `type Box[T] struct { val T }`, `type Maybe[T] enum { None; Some(T) }`, `func id[T](x T) T`. Function type arguments are always inferred (`id(1)`, never `id[i64](1)`; `E0212` if impossible); generic struct literals name them (`Box[i64] { val: 1 }`). Build variants with `Shape.Circle(7)`, `Maybe.Some(8)`, or `var m Maybe[i64] = Maybe.None`; `.tag` is `u32`.
+- **Ownership & Exclusivity:** Parameters default to immutable `let`. Write `inout` (mutable place required, `E0205`) or `move` at **both** declaration and call site (`E0204`). Overlapping paths with `inout`/`move` fail `E0204`; disjoint struct fields (`p.x`, `p.y`) are allowed. Use-after-move / `MaybeMoved` / move-in-loop fail `E0208`. Returning `&local` / `&inout` or storing `&inout` in a struct fails `E0209`. `Vec`/`Map`/`SlotMap` and values holding them move implicitly on `:=`, `=`, `return` and `?` (`E0208` on reuse) and cannot be stored in another container (`E0204`).
 - **Errors & `defer`:** `Ok(...)` / `Err(...)` use contextual `Result[T, E]`; postfix `?` requires exact error type `E`. `defer` runs LIFO before `SlotMapFree` and `@arena` exit; `return`/`?`/`break`/`continue` cannot escape `defer` (`E0213`). Read payloads with `match r { Ok(n) { ... } Err(msg) { ... } }` (also on `enum`; bare variant names, `_` skips a field, `else` takes the rest and comes last). Every case must be handled (`E0215`); bound names are immutable, containers inside them are read-only (`E0204`), and `match` is a statement, not a value (`D-028`). Error Return Trace is a zero-alloc 16-frame ring buffer storing only `(file, line, col)` (never payload).
+- **Contracts:** `requires <bool>` / `ensures <bool>` lines go between the return type and `{` and see only parameters. Violations panic with `E0214` in dev builds; `--release` skips them.
+- **Modules & Projects:** `use std/io`, `use calc` (loads `calc.vex` next to the file), `use lib/math`: one per line after `package`, no quotes, no `.vex` (`E0151`). Call through the last part, `calc.add(1, 2)`; only `pub` names are visible; cycles fail `E0230`. `vex.toml` needs `name` and `version`; in a project `unsafe`, `extern "C"`, `std/os`, `std/net`, `std/clock` need the capabilities `unsafe`, `ffi`, `os`, `net`, `clock` (`E0242`).
 - **Arenas & Secrets (`INH-002`):** Use `@arena(size)` or `@arena(size, zero_on_free)` with `arena_alloc(len)` (contextual `[]T`) and `arena_str(s)`. Arena values cannot escape the block (`E0209`); Copy scalars like `.len` or `buf[0]` may escape. `dbg(...)` on any data derived from `@arena(..., zero_on_free)` is forbidden (`E0221`). Pass `--trace-arena` (JIT) or `VEX_TRACE_ARENA=1` (AOT) for metadata-only JSON events.
-- **`SlotMap[T]` & `Handle[T]`:** Create with `var m SlotMap[T] = slotmap_new(cap)`. Methods: `m.Insert(val)`, `m.Remove(h)` (mutable receiver required, `E0205`), `m.Get(h)` (`Result[T, str]`), `m.Len()`. Handle fields: `h.index`, `h.generation` (`u32`). Stale handles report `E0911` with `created_at`/`removed_at` origin in dev (no payload) and `Err("stale handle")` in `--release`.
-- **Printing & Bytes:** `io.print`/`io.println`/`io.eprint` (`use std/io`) take one or more `str`, integer or `bool` values and add no spaces: `io.println("n = ", n)`. Floats are rejected (`E0202`). `text.from_utf8(buf, start, end)` (`use std/text`, inside `@arena` only) copies checked bytes of a `[]u8` and returns `Result[str, str]` (`D-029`).
-- **Testing & Safety:** Put tests in `*_test.vex` as `func Test<Name>(inout t testing.T)` (optionally returning `Result[void, E]`) using `t.Assert(cond, msg)` and `t.Fail(msg)`. `vex build` rejects `*_test.vex` (exit `64`, `E0001`). Wrap raw pointer dereferences and `extern "C"` calls in `unsafe { ... }` (`E0210`). `dbg(expr)` is forbidden in `--release` (`E0220`).
+- **`SlotMap[T]` & `Handle[T]`:** Create with `var m SlotMap[T] = slotmap_new(cap)` (or `slotmap_new(cap, zero_on_free)`). Methods: `m.Insert(val)`, `m.Remove(h)` (mutable receiver required, `E0205`), `m.Get(h)` (`Result[T, str]`), `m.Len()`. Handle fields: `h.index`, `h.generation` (`u32`). Stale handles report `E0911` with `created_at`/`removed_at` origin in dev (no payload) and `Err("stale handle")` in `--release`.
+- **Printing & Bytes:** `io.print`/`io.println`/`io.eprint` (`use std/io`) take one or more `str`, integer or `bool` values and add no spaces: `io.println("n = ", n)`. Floats are rejected (`E0202`). `text.from_utf8(buf, start, end)` (`use std/text`, inside `@arena` only) copies checked bytes of a `[]u8` and returns `Result[str, str]` (`D-029`). Forward its error with `?`; `return Err(msg)` inside the arena fails `E0209`.
+- **Collections & OS:** `var v Vec[i64] = collections.vec_new(4)` (`push`, `get`, `len`), `var m Map[str, i64] = collections.map_new(4)` (`insert`, `get`, `len`) with `use std/collections`; `get` returns `Result[T, str]`. `os.args()`, `os.getenv(name)`, `os.exit(code)` with `use std/os` (under `vex run`, `os.args()` includes the `vex run <file>` arguments); `clock.now_ms()` with `use std/clock`.
+- **Testing & Safety:** Put tests in `*_test.vex` as `func Test<Name>(inout t testing.T)` (optionally returning `Result[void, E]`) using `t.Assert(cond, msg)`, `t.Fail(msg)`, `t.eq(a, b)` and `t.must(result)`. `vex build` rejects `*_test.vex` (exit `64`, `E0001`). Wrap raw pointer dereferences and `extern "C"` calls in `unsafe { ... }` (`E0210`). `dbg(expr)` is forbidden in `--release` (`E0220`).
 
-## Not Implemented Yet (Deferred to Phase 3–4 — Do Not Emit)
+## Not Implemented Yet (Do Not Emit)
 
-- User-defined generics (`type Box[T] struct`, `func id[T](...)` — rejected with `E0212`)
-- `interface`, `switch`, `case`, `default`, `range` (reserved keywords — `E0106`; use `match` instead of `switch`)
-- `vex fmt`, `vex inspect`, `vex graph` (return `E0900`)
-- `vex.toml` / `vex.lock`, function contracts (`requires`/`ensures`), LLVM backend
+- `interface`, `switch`, `case`, `default`, `range`: reserved words (`E0106`). Use `match` and `for`.
+- `import "path"`: replaced by `use path` (`E0151`).
+- `match` on numbers, `str` or `bool`, guards, nested patterns, or `match` as a value.
+- `str` concatenation with `+`, slicing such as `buf[a:b]`, number-to-`str` conversion, format strings, printing floats.
+- Global variables, network access (`net.tcp_connect` always returns `Err`), and the LLVM backend.

@@ -1,6 +1,6 @@
 //! คู่มือภาษาในตัวสำหรับ `vex guide [topic]` (`D-015` #1)
 //!
-//! เก็บเนื้อหากติกาภาษา Vex ที่ใช้งานได้จริงใน Phase 1–2 (ทั้ง EN/TH และ text/JSON)
+//! เก็บเนื้อหากติกาภาษา Vex ที่ใช้งานได้จริง (ทั้ง EN/TH และ text/JSON)
 //! โดยทุกตัวอย่าง `example` เป็นโปรแกรม `.vex` ฉบับสมบูรณ์ที่ต้องผ่าน `vex check` จริง (`D-054`)
 
 use crate::{Lang, escape_json_str};
@@ -80,6 +80,8 @@ const KNOWN_TOPICS: &[&str] = &[
     "arena",
     "errors",
     "slotmap",
+    "modules",
+    "std",
     "testing",
 ];
 
@@ -128,32 +130,49 @@ pub func main() i32 {
     },
     GuideTopic {
         topic: "types",
-        title_en: "Types, Explicit Casts & Checked Arithmetic",
-        title_th: "ชนิดข้อมูล, การแปลงชนิดชัดเจน และคำนวณแบบตรวจ overflow",
-        summary_en: "Vex forbids implicit numeric conversions (`D-006`) and traps integer overflow/div-by-zero in dev builds (`E0910`). Phase 2 ships built-in parameterized types only (`E0212` for user generics).",
-        summary_th: "Vex ห้าม implicit numeric conversion (`D-006`) และตรวจ overflow/หารศูนย์ใน dev build (`E0910`) โดย Phase 2 รองรับเฉพาะชนิดพารามิเตอร์แบบ built-in (user generics คือ `E0212` ใน Phase 3)",
+        title_en: "Types, Generics, `enum` & Checked Arithmetic",
+        title_th: "ชนิดข้อมูล, generics, `enum` และคำนวณแบบตรวจ overflow",
+        summary_en: "Vex forbids implicit numeric conversions (`D-006`) and traps integer overflow/div-by-zero in dev builds (`E0910`). Structs, enums and functions can take type parameters (`D-018`).",
+        summary_th: "Vex ห้าม implicit numeric conversion (`D-006`) และตรวจ overflow/หารศูนย์ใน dev build (`E0910`) ส่วน struct, enum และฟังก์ชันรับ type parameter ได้ (`D-018`)",
         rules_en: &[
             "Primitives: `i8..i64`, `isize`, `u8..u64`, `usize`, `f32`, `f64`, `bool`, `str`, `void`, `*const T`, `*mut T`.",
             "Always cast explicitly with `T(expr)` when mixing numeric widths or signedness (E0202).",
             "`+`, `-`, `*` check overflow in dev builds; use `+%`, `-%`, `*%` for intentional wrapping.",
-            "Built-in parameterized types: `Result[T, E]`, `[]T`, `SlotMap[T]`, `Handle[T]`.",
-            "User-defined `type Foo[T] struct` and `func f[T](...)` are rejected with E0212 until Phase 3.",
+            "Built-in parameterized types: `Result[T, E]`, `[]T`, `SlotMap[T]`, `Handle[T]`, `Vec[T]`, `Map[K, V]`.",
+            "Generics: declare `type Box[T] struct`, `type Maybe[T] enum` and `func id[T](x T) T`. Function type arguments are inferred from the call arguments, never written (`id(1)`, not `id[i64](1)`); if they cannot be inferred it is E0212. Generic struct literals name them: `Box[i64] { val: 1 }`.",
+            "Enums: `type Shape enum { Unit; Circle(i64) }`, build with `Shape.Circle(7)`, read with `match` (see `errors`) or the `u32` field `.tag`.",
         ],
         rules_th: &[
             "ชนิดพื้นฐาน: `i8..i64`, `isize`, `u8..u64`, `usize`, `f32`, `f64`, `bool`, `str`, `void`, `*const T`, `*mut T`",
             "ต้องแปลงชนิดตัวเลขอย่างชัดเจนด้วย `T(expr)` เสมอ (`E0202`)",
             "`+`, `-`, `*` ตรวจ overflow ใน dev build; ใช้ `+%`, `-%`, `*%` เมื่อต้องการ wrap-around",
-            "ชนิดพารามิเตอร์ built-in: `Result[T, E]`, `[]T`, `SlotMap[T]`, `Handle[T]`",
-            "การประกาศ generic โดยผู้ใช้ (`type Foo[T] struct`, `func f[T](...)`) คืน `E0212` จนกว่าจะถึง Phase 3",
+            "ชนิดพารามิเตอร์ built-in: `Result[T, E]`, `[]T`, `SlotMap[T]`, `Handle[T]`, `Vec[T]`, `Map[K, V]`",
+            "Generics: ประกาศ `type Box[T] struct`, `type Maybe[T] enum` และ `func id[T](x T) T` ได้ โดยฟังก์ชันอนุมานชนิดจากอาร์กิวเมนต์เสมอ (`id(1)` ไม่ใช่ `id[i64](1)`) ถ้าอนุมานไม่ได้คือ `E0212` ส่วน struct literal ต้องระบุชนิด: `Box[i64] { val: 1 }`",
+            "Enum: `type Shape enum { Unit; Circle(i64) }` สร้างด้วย `Shape.Circle(7)` และอ่านด้วย `match` (ดูหัวข้อ `errors`) หรือฟิลด์ `.tag` (`u32`)",
         ],
         example: r#"package main
 
-func combine(a u64, b u32) u64 {
-    return a +% u64(b)
+type Pair[A, B] struct {
+    first A
+    second B
+}
+
+type Maybe[T] enum {
+    None
+    Some(T)
+}
+
+func first_or[T](m Maybe[T], fallback T) T {
+    match m {
+        Some(v) { return v }
+        None { return fallback }
+    }
 }
 
 func main() i32 {
-    if combine(10, 32) == 42 {
+    p := Pair[u8, i64] { first: 2, second: 40 }
+    m := Maybe.Some(i64(p.first) + p.second)
+    if first_or(m, 0) == 42 && m.tag == 1 {
         return 0
     }
     return 1
@@ -172,6 +191,7 @@ func main() i32 {
             "Overlapping paths with `inout`/`move` in one call fail E0204, while disjoint fields (`p.x`, `p.y`) are allowed.",
             "Using a variable after `move`, from a `MaybeMoved` branch, or moved inside a `for` loop without re-init fails E0208.",
             "Returning `&local` / `&inout` or storing `&inout` in a struct field fails E0209.",
+            "`Vec`, `Map`, `SlotMap` and values holding them move on `:=`, `=`, `return` and `?` without writing `move`; using the old variable is E0208. They cannot be stored inside another container (E0204).",
         ],
         rules_th: &[
             "จุดเรียกฟังก์ชันต้องระบุ `inout` หรือ `move` ให้ตรงกับหัวฟังก์ชัน (`E0204`)",
@@ -179,6 +199,7 @@ func main() i32 {
             "ห้ามส่ง path ที่ซ้อนทับกันเมื่อมี `inout`/`move` (`E0204`) แต่ส่งฟิลด์แยกกัน (`p.x`, `p.y`) ได้",
             "ห้ามใช้ตัวแปรหลัง `move`, หลังแขนง `MaybeMoved`, หรือ `move` นอกลูปใน `for` โดยไม่กำหนดค่าใหม่ (`E0208`)",
             "ห้าม `return &local` / `&inout` และห้ามเก็บ `&inout` ในฟิลด์ `struct` (`E0209`)",
+            "`Vec`, `Map`, `SlotMap` และค่าที่ถือชนิดเหล่านี้ถูกย้ายเมื่อใช้ `:=`, `=`, `return` และ `?` โดยไม่ต้องเขียน `move` ใช้ตัวแปรเดิมต่อคือ `E0208` และเก็บซ้อนใน container อื่นไม่ได้ (`E0204`)",
         ],
         example: r#"package main
 
@@ -261,6 +282,7 @@ func main() i32 {
             "`defer { ... }` and `defer expr` run LIFO on normal exit, `return`, `?`, `break`, and `continue`.",
             "`return`, `?`, `break`, and `continue` may not escape a `defer` block (E0213).",
             "`func main()` may return `void`, `i32`, or `Result[void|i32, E]`.",
+            "Contracts go between the return type and `{`: `requires d > 0`, `ensures ...`. They see only parameters, panic with E0214 in dev builds, and are not checked in `--release`.",
             "Read a `Result` or `enum` with `match v { Ok(n) { ... } Err(msg) { ... } }`: bare variant names, `_` skips a field, `else` takes the rest; every case must be handled (E0215). `match` is a statement, not a value.",
         ],
         rules_th: &[
@@ -269,6 +291,7 @@ func main() i32 {
             "`defer { ... }` และ `defer expr` รันแบบ LIFO ทุกเส้นทางออก (`return`, `?`, `break`, `continue`)",
             "ห้ามใช้ `return`, `?`, `break`, `continue` ข้ามออกจาก `defer` (`E0213`)",
             "`func main()` คืน `void`, `i32` หรือ `Result[void|i32, E]` ได้",
+            "สัญญาของฟังก์ชันเขียนระหว่างชนิดคืนค่ากับ `{`: `requires d > 0`, `ensures ...` เห็นเฉพาะพารามิเตอร์ ผิดสัญญาจะ panic ด้วย `E0214` ใน dev build และไม่ถูกตรวจใน `--release`",
             "อ่านค่าใน `Result` หรือ `enum` ด้วย `match v { Ok(n) { ... } Err(msg) { ... } }`: เขียนเฉพาะชื่อ variant, `_` ข้าม field, `else` รับที่เหลือ และต้องครบทุกกรณี (`E0215`) โดย `match` เป็นคำสั่ง ไม่ใช่ค่า",
         ],
         example: r#"package main
@@ -305,14 +328,14 @@ func main() Result[i32, str] {
         summary_en: "`SlotMap[T]` provides safe slot reuse without raw pointers via generational `Handle[T]` (`index: u32`, `generation: u32`). Stale handles report `E0911` with `created_at`/`removed_at` origin in dev builds and `Err(\"stale handle\")` in `--release`.",
         summary_th: "`SlotMap[T]` ใช้ `Handle[T]` แบบ generational (`index: u32`, `generation: u32`) แทน raw pointer หากใช้ stale handle โหมด dev จะแจ้ง `E0911` พร้อม `created_at`/`removed_at` โดยไม่พิมพ์ payload (`INH-002`) และ `--release` คืน `Err(\"stale handle\")`",
         rules_en: &[
-            "Initialize with contextual typing: `var m SlotMap[T] = slotmap_new(cap)`.",
+            "Initialize with contextual typing: `var m SlotMap[T] = slotmap_new(cap)`, or `slotmap_new(cap, zero_on_free)` for secrets.",
             "`m.Insert(val)` and `m.Remove(h)` require a mutable `SlotMap` (`var` or `inout`, else E0205).",
             "`m.Get(h)` returns `Result[T, str]`; `m.Len()` returns `usize`; `h.index` and `h.generation` are `u32`.",
             "`SlotMap[T]` is owned and automatically freed/zero-wiped at scope exit (after `defer`, before `@arena`).",
             "Inside `@arena(..., zero_on_free)`, `SlotMap` data is volatile-wiped on remove/free and `dbg(val)` from `Get` is E0221.",
         ],
         rules_th: &[
-            "สร้างด้วย contextual typing: `var m SlotMap[T] = slotmap_new(cap)`",
+            "สร้างด้วย contextual typing: `var m SlotMap[T] = slotmap_new(cap)` หรือ `slotmap_new(cap, zero_on_free)` สำหรับข้อมูลลับ",
             "`m.Insert(val)` และ `m.Remove(h)` ต้องเรียกบน `SlotMap` ที่แก้ไขได้ (`var`/`inout`, ไม่งั้น `E0205`)",
             "`m.Get(h)` คืน `Result[T, str]`, `m.Len()` คืน `usize`, ส่วน `h.index`/`h.generation` เป็น `u32`",
             "`SlotMap[T]` จะถูก free/zero-wipe อัตโนมัติตอนออก scope (หลัง `defer` และก่อน `@arena`)",
@@ -334,20 +357,99 @@ func main() Result[i32, str] {
 "#,
     },
     GuideTopic {
+        topic: "modules",
+        title_en: "Modules, `vex.toml`, Capabilities & Project Tools",
+        title_th: "โมดูล, `vex.toml`, capabilities และเครื่องมือโปรเจกต์",
+        summary_en: "Import a module with `use path` (`D-027`). A `vex.toml` turns a folder into a project with a lock file and explicit capabilities (`D-019`).",
+        summary_th: "นำเข้าโมดูลด้วย `use path` (`D-027`) และเมื่อมี `vex.toml` โฟลเดอร์จะเป็นโปรเจกต์ที่มี lock file และต้องขอ capabilities ชัดเจน (`D-019`)",
+        rules_en: &[
+            "`use calc` loads `calc.vex` next to the importing file; `use lib/math` loads `lib/math.vex`. One module per line, after `package`, without quotes or `.vex` (E0151).",
+            "Only `pub` names are visible, through the last part of the path: `calc.add(1, 2)`. Import cycles are E0230.",
+            "`vex.toml` needs `name` and `version`; optional: `edition`, `capabilities`, `dependencies`. Unknown keys are E0240.",
+            "In a project, `unsafe`, `extern \"C\"`, `std/os`, `std/net` and `std/clock` need `capabilities = [\"unsafe\", \"ffi\", \"os\", \"net\", \"clock\"]`; list only what you use (E0242). A single file without `vex.toml` is not restricted.",
+            "`vex.lock` is written for you; `--locked` requires an exact match instead (E0241).",
+            "`vex fmt` formats (`-w` writes, `--check` exits 1 on a difference); `vex inspect <file> --json` lists signatures, layouts and unsafe blocks; `vex graph <file> --json` lists imports and calls.",
+        ],
+        rules_th: &[
+            "`use calc` โหลด `calc.vex` ที่อยู่ข้างไฟล์ที่เรียก และ `use lib/math` โหลด `lib/math.vex` เขียนบรรทัดละโมดูล หลัง `package` ไม่มีเครื่องหมายคำพูดหรือ `.vex` (`E0151`)",
+            "เห็นเฉพาะชื่อที่เป็น `pub` และเรียกผ่านชื่อท้ายของ path เช่น `calc.add(1, 2)`; โมดูลที่ import วนกันคือ `E0230`",
+            "`vex.toml` ต้องมี `name` และ `version` ส่วน `edition`, `capabilities`, `dependencies` ใส่หรือไม่ก็ได้ คีย์ที่ไม่รู้จักคือ `E0240`",
+            "ในโปรเจกต์ การใช้ `unsafe`, `extern \"C\"`, `std/os`, `std/net` และ `std/clock` ต้องมี `capabilities = [\"unsafe\", \"ffi\", \"os\", \"net\", \"clock\"]` โดยใส่เฉพาะที่ใช้ (`E0242`) ส่วนไฟล์เดี่ยวที่ไม่มี `vex.toml` ไม่ถูกจำกัด",
+            "`vex.lock` ถูกเขียนให้อัตโนมัติ; `--locked` บังคับให้ตรงกับไฟล์เดิมแทน (`E0241`)",
+            "`vex fmt` จัดรูปแบบ (`-w` เขียนทับ, `--check` คืน 1 เมื่อไม่ตรง); `vex inspect <file> --json` แสดง signature, layout และ unsafe; `vex graph <file> --json` แสดงการ import และการเรียก",
+        ],
+        example: r#"package main
+
+use std/io
+use std/text
+
+func main() i32 {
+    name := "กำ"
+    io.println(name, " has ", text.utf8_grapheme_count(name), " grapheme")
+    return 0
+}
+"#,
+    },
+    GuideTopic {
+        topic: "std",
+        title_en: "Standard Library: Printing, Text, `Vec`/`Map`, OS & Clock",
+        title_th: "ไลบรารีมาตรฐาน: การพิมพ์, ข้อความ, `Vec`/`Map`, OS และนาฬิกา",
+        summary_en: "Every standard module needs its own `use std/...` line, except `testing.T` (`D-022`). Calls that can fail return `Result[T, str]`.",
+        summary_th: "โมดูลมาตรฐานทุกตัวต้องมีบรรทัด `use std/...` ของตัวเอง ยกเว้น `testing.T` (`D-022`) และการเรียกที่ล้มเหลวได้จะคืน `Result[T, str]`",
+        rules_en: &[
+            "`std/io`: `print`, `println`, `eprint` take one or more `str`, integer or `bool` values and add no spaces; floats are E0202. `read_line()` returns `Result[str, str]`.",
+            "`std/text`: `utf8_byte_len`, `utf8_codepoint_count`, `utf8_grapheme_count`, `grapheme_next(s, i)`, `nfc`, `is_valid_utf8`, and `from_utf8(buf, start, end)` for `[]u8` (inside `@arena`).",
+            "`std/collections`: `var v Vec[T] = collections.vec_new(cap)` with `push`, `get`, `len`; `var m Map[K, V] = collections.map_new(cap)` with `insert`, `get`, `len`. `get` returns `Result[T, str]`.",
+            "`std/os`: `args()`, `getenv(name)`, `exit(code)`. `std/clock`: `now_ms()`. `std/net`: `tcp_connect(addr)` always fails for now.",
+            "`str` has `.len` (bytes) and `s[i]` (`u8`), but no `+`, slicing or number-to-`str` conversion.",
+        ],
+        rules_th: &[
+            "`std/io`: `print`, `println`, `eprint` รับ `str`, จำนวนเต็ม หรือ `bool` ตั้งแต่ 1 ค่า และไม่เติมช่องว่าง ทศนิยมคือ `E0202` ส่วน `read_line()` คืน `Result[str, str]`",
+            "`std/text`: `utf8_byte_len`, `utf8_codepoint_count`, `utf8_grapheme_count`, `grapheme_next(s, i)`, `nfc`, `is_valid_utf8` และ `from_utf8(buf, start, end)` สำหรับ `[]u8` (ใน `@arena`)",
+            "`std/collections`: `var v Vec[T] = collections.vec_new(cap)` มี `push`, `get`, `len`; `var m Map[K, V] = collections.map_new(cap)` มี `insert`, `get`, `len` โดย `get` คืน `Result[T, str]`",
+            "`std/os`: `args()`, `getenv(name)`, `exit(code)` · `std/clock`: `now_ms()` · `std/net`: `tcp_connect(addr)` ยังคืน `Err` เสมอ",
+            "`str` มี `.len` (ไบต์) และ `s[i]` (`u8`) แต่ยังต่อด้วย `+`, ตัดช่วง หรือแปลงตัวเลขเป็น `str` ไม่ได้",
+        ],
+        example: r#"package main
+
+use std/collections
+use std/io
+use std/text
+
+func main() Result[void, str] {
+    var scores Vec[i64] = collections.vec_new(4)
+    scores.push(40)
+    scores.push(2)
+    var ages Map[str, i64] = collections.map_new(4)
+    ages.insert("สมชาย", 30)
+    total := scores.get(0)? + scores.get(1)?
+    io.println("total = ", total, ", age = ", ages.get("สมชาย")?)
+
+    @arena(64) {
+        var buf []u8 = arena_alloc(2)
+        buf[0] = 79
+        buf[1] = 75
+        io.println(text.from_utf8(buf, 0, buf.len)?)
+    }
+    return Ok()
+}
+"#,
+    },
+    GuideTopic {
         topic: "testing",
         title_en: "`vex test`, Positive Evidence (`E0920`), `unsafe` & `dbg`",
         title_th: "`vex test`, Positive Evidence (`E0920`), `unsafe` และ `dbg`",
         summary_en: "Tests live in `*_test.vex` files with `func Test<Name>(inout t testing.T)` (optionally returning `Result[void, E]`). `vex test` runs with `retries = 0` and fails closed with `E0920` if zero tests ran (`D-003` / `INH-001`).",
         summary_th: "ไฟล์เทสต์ใช้ชื่อลงท้าย `*_test.vex` และฟังก์ชัน `func Test<Name>(inout t testing.T)` (หรือคืน `Result[void, E]`) รันด้วย `retries = 0` และคืน `E0920` เสมอหากรันได้ 0 เทสต์ (`D-003` / `INH-001`)",
         rules_en: &[
-            "Use `t.Assert(cond, msg)` and `t.Fail(msg)` on `inout t testing.T`.",
+            "Use `t.Assert(cond, msg)`, `t.Fail(msg)`, `t.eq(a, b)` and `t.must(result)` (the `Ok` value, or a failed test) on `inout t testing.T`.",
             "Filter with `-f <substring>`; emit stable JSON with `--format=json` (`ok`, `tests_discovered`, `tests_ran`, `passed`, `failed`, `skipped`, `cases`, `diagnostics`).",
             "`vex build` refuses `*_test.vex` files (exit 64, E0001).",
             "Wrap raw pointer dereferences and `extern \"C\"` calls in `unsafe { ... }` (E0210).",
             "`dbg(expr)` is dev-only and rejected in `--release` (E0220); use `vex explain <code>` for error help.",
         ],
         rules_th: &[
-            "ใช้ `t.Assert(cond, msg)` และ `t.Fail(msg)` บน `inout t testing.T`",
+            "ใช้ `t.Assert(cond, msg)`, `t.Fail(msg)`, `t.eq(a, b)` และ `t.must(result)` (ได้ค่า `Ok` หรือเทสต์ตก) บน `inout t testing.T`",
             "กรองด้วย `-f <substring>` และใช้ `--format=json` เพื่อรับผลลัพธ์ schema คงที่ (`ok`, `tests_discovered`, `tests_ran`, `passed`, `failed`, `skipped`, `cases`, `diagnostics`)",
             "`vex build` ปฏิเสธไฟล์ `*_test.vex` (exit 64, `E0001`)",
             "ต้องครอบการ dereference raw pointer และการเรียก `extern \"C\"` ด้วย `unsafe { ... }` (`E0210`)",
