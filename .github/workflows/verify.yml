@@ -1,0 +1,28 @@
+# รันเกตเดียวกับในเครื่อง (`make verify`) เพื่อไม่ให้รายการตรวจของ CI กับของเครื่องแยกทางกัน (D-054)
+#
+# ไม่ครอบคลุม `make vac-check`: เครื่องมืออยู่ใน repo อื่น จึงยังต้องรันในเครื่องตาม D-011
+name: verify
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  # commit บน main ต้องมีผลครบทุกตัว จึงยกเลิกรอบเก่าเฉพาะ branch อื่น
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # ติดตั้งตาม rust-toolchain.toml ซึ่งเป็นแหล่งความจริงเดียวของเวอร์ชัน
+      - run: rustup toolchain install
+      - run: make verify
