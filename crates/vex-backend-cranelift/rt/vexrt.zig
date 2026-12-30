@@ -13,9 +13,6 @@ const errno = @extern(*const fn () callconv(.c) *c_int, .{
     .name = if (builtin.os.tag == .macos) "__error" else "__errno_location",
 });
 
-/// จุดที่สองทางต่างกัน: `vex run` จดไว้แล้วกลับมาให้ผู้เรียกหยุดเอง ส่วนโปรแกรมจาก `vex build` จบทันที
-extern fn __vex_panic(code: [*]const u8, code_len: u64, en: [*]const u8, en_len: u64, th: [*]const u8, th_len: u64, file: ?[*]const u8, file_len: u64, line: u32, col: u32, byte_start: u64, byte_end: u64) void;
-
 /// บั๊กใน runtime เอง (เกินขอบเขต, overflow) ต้องหยุดทันที (`P1`)
 pub const panic = std.debug.FullPanic(struct {
     fn stop(msg: []const u8, _: ?usize) noreturn {
@@ -36,7 +33,17 @@ fn view(ptr: ?[*]const u8, len: u64) []const u8 {
 }
 
 /// ตำแหน่งในซอร์ส; ชื่อไฟล์ชี้ข้อมูลคงที่ของโปรแกรม
-const Origin = struct { file: []const u8 = "", line: u32 = 0, col: u32 = 0 };
+const Origin = struct {
+    file: []const u8 = "",
+    line: u32 = 0,
+    col: u32 = 0,
+
+    fn describe(at: Origin, msg: *Message, name: []const u8) void {
+        if (at.file.len > 0) return msg.frame(name, at, "");
+        msg.put(name);
+        msg.put("<unknown>");
+    }
+};
 
 /// ล้างแบบที่คอมไพเลอร์ตัดทิ้งไม่ได้
 fn wipe(bytes: []u8) void {
@@ -73,7 +80,9 @@ const Live = struct {
 };
 threadlocal var live: ?*Live = null;
 
+/// คืนหน่วยความจำของรอบนี้; สถานะ panic และ trace ยังอ่านได้จนกว่าจะเริ่มรอบใหม่
 export fn __vex_rt_cleanup() void {
+    trace_arena = false;
     while (live) |node| node.destroy(node);
     while (kept) |node| {
         kept = node.next;
@@ -81,6 +90,264 @@ export fn __vex_rt_cleanup() void {
         free(node);
     }
 }
+
+// --- panic และ trace (`D-013`, `D-021`) ---
+// เก็บเฉพาะตำแหน่ง ห้ามเก็บค่าของโปรแกรม (`INH-002`)
+
+const Str = extern struct {
+    ptr: ?[*]const u8,
+    len: u64,
+
+    fn of(text: []const u8) Str {
+        return .{ .ptr = text.ptr, .len = text.len };
+    }
+    fn get(s: Str) []const u8 {
+        return view(s.ptr, s.len);
+    }
+};
+/// ข้อผิดพลาดที่ทำให้หยุด; ตรงกับ `Report` ใน `runtime.rs` และใช้ได้เฉพาะระหว่างที่ตัวรับทำงาน
+const Report = extern struct {
+    code: Str,
+    en: Str,
+    th: Str,
+    file: Str = .of(""),
+    byte_start: u64 = 0,
+    byte_end: u64 = 0,
+    line: u32 = 0,
+    col: u32 = 0,
+    kind: Kind,
+
+    const Kind = enum(u32) { panic, unhandled_err, test_failure };
+
+    fn print(r: *const Report) void {
+        var out: Out = .{ .fd = 2 };
+        const msg = (if (thai) r.th else r.en).get();
+        if (r.kind == .test_failure) {
+            out.put("test failed at ");
+            out.place(r.file.get(), r.line, r.col);
+            out.put(": ");
+            out.put(msg);
+        } else {
+            out.put("error[");
+            out.put(r.code.get());
+            out.put("]: ");
+            out.put(msg);
+        }
+        if (r.kind == .panic) {
+            out.put("\n  --> ");
+            out.place(r.file.get(), r.line, r.col);
+            out.field(" (bytes ", r.byte_start);
+            out.field("..", r.byte_end);
+            out.put(")");
+        }
+        out.put("\n");
+        out.flush();
+    }
+};
+const Receiver = *const fn (*const Report) callconv(.c) void;
+
+/// จุดเดียวที่สองทางต่างกัน: `vex run` มีตัวรับจดไว้แล้วกลับมาให้โค้ดที่คอมไพล์ return ออกไปเอง
+/// ส่วนโปรแกรมจาก `vex build` ไม่มี จึงพิมพ์แล้วจบทันที
+threadlocal var receiver: ?Receiver = null;
+threadlocal var stopped = false;
+threadlocal var thai = false;
+threadlocal var trace_arena = false;
+
+/// เริ่มรอบใหม่ของเธรดนี้
+export fn __vex_rt_begin(on_report: ?Receiver, use_thai: u8, arena_events: u8) void {
+    receiver = on_report;
+    thai = use_thai != 0;
+    trace_arena = arena_events != 0;
+    stopped = false;
+    err_trace = .{};
+    exec_trace.clear();
+}
+/// ให้โค้ดที่คอมไพล์หยุดโดยไม่มีรายงานจากที่นี่ เช่น `os.exit` ใน `vex test`
+export fn __vex_rt_stop() void {
+    stopped = true;
+}
+export fn __vex_panicked() u8 {
+    return @intFromBool(stopped);
+}
+
+fn stop(report: Report) void {
+    const receive = receiver orelse {
+        report.print();
+        exit(1);
+    };
+    // `t.Fail` จบเฉพาะฟังก์ชันที่เรียก
+    if (report.kind != .test_failure) stopped = true;
+    receive(&report);
+}
+
+export fn __vex_panic(code: ?[*]const u8, code_len: u64, en: ?[*]const u8, en_len: u64, th: ?[*]const u8, th_len: u64, file: ?[*]const u8, file_len: u64, line: u32, col: u32, byte_start: u64, byte_end: u64) void {
+    stop(.{
+        .code = .{ .ptr = code, .len = code_len },
+        .en = .{ .ptr = en, .len = en_len },
+        .th = .{ .ptr = th, .len = th_len },
+        .file = .{ .ptr = file, .len = file_len },
+        .line = line,
+        .col = col,
+        .byte_start = byte_start,
+        .byte_end = byte_end,
+        .kind = .panic,
+    });
+}
+export fn __vex_test_fail(msg: ?[*]const u8, msg_len: u64, file: ?[*]const u8, file_len: u64, line: u32, col: u32) void {
+    const text: Str = .{ .ptr = msg, .len = msg_len };
+    stop(.{ .code = .of("E0910"), .en = text, .th = text, .file = .{ .ptr = file, .len = file_len }, .line = line, .col = col, .kind = .test_failure });
+}
+
+/// เก็บ `size` ตัวล่าสุด และนับตัวที่ถูกทับ
+fn Ring(comptime T: type, comptime size: usize) type {
+    return struct {
+        items: [size]T = undefined,
+        head: usize = 0,
+        len: usize = 0,
+        dropped: u64 = 0,
+
+        const Self = @This();
+        fn clear(ring: *Self) void {
+            ring.head = 0;
+            ring.len = 0;
+            ring.dropped = 0;
+        }
+        fn push(ring: *Self, item: T) void {
+            if (ring.len < size) {
+                ring.items[(ring.head + ring.len) % size] = item;
+                ring.len += 1;
+            } else {
+                ring.items[ring.head] = item;
+                ring.head = (ring.head + 1) % size;
+                ring.dropped += 1;
+            }
+        }
+        /// ตัวที่ `i` นับจากเก่าสุด
+        fn at(ring: *const Self, i: usize) *const T {
+            return &ring.items[(ring.head + i) % size];
+        }
+    };
+}
+
+/// Error Return Trace: จุดกำเนิด `Err(...)` ไม่ถูกทับ แม้ `?` จะเกิน 15 จุด (`BUG-005`)
+const ErrTrace = struct {
+    origin: ?Origin = null,
+    passed: Ring(Origin, 15) = .{},
+
+    /// จำนวนไบต์ที่พอสำหรับทุกบรรทัด
+    fn room(t: *const ErrTrace) usize {
+        var total: usize = 128;
+        if (t.origin) |o| total += o.file.len + 40;
+        for (0..t.passed.len) |i| total += t.passed.at(i).file.len + 40;
+        return total;
+    }
+};
+threadlocal var err_trace: ErrTrace = .{};
+
+export fn __vex_err_trace_clear() void {
+    err_trace.origin = null;
+    err_trace.passed.clear();
+}
+/// `kind`: 0 = จุดกำเนิด `Err(...)`, 1 = จุดส่งต่อ `?`
+export fn __vex_err_trace_push(file: ?[*]const u8, file_len: u64, line: u32, col: u32, kind: u8) void {
+    const at: Origin = .{ .file = view(file, file_len), .line = line, .col = col };
+    if (kind != 0) return err_trace.passed.push(at);
+    err_trace.origin = at;
+    err_trace.passed.clear();
+}
+/// `main` คืน `Err`
+export fn __vex_err_trace_report() void {
+    const room = err_trace.room();
+    const buf = alloc(u8, room * 2);
+    defer if (buf) |b| free(b.ptr);
+    const en_head = "unhandled `Err` returned from `main`";
+    const th_head = "ฟังก์ชัน `main` คืนค่า `Err` ที่ยังไม่ได้จัดการ";
+    var en: Message = .{ .buf = if (buf) |b| b[0..room] else &.{} };
+    var th: Message = .{ .buf = if (buf) |b| b[room..] else &.{} };
+    en.put(en_head);
+    th.put(th_head);
+    if (err_trace.origin) |at| for ([_]*Message{ &en, &th }) |msg| msg.frame("\n  at ", at, " (Err)");
+    if (err_trace.passed.dropped > 0) {
+        en.field("\n  ... (", err_trace.passed.dropped);
+        en.put(" older frames dropped)");
+        th.field("\n  ... (ละเว้นเฟรมเก่ากว่า ", err_trace.passed.dropped);
+        th.put(" เฟรม)");
+    }
+    for (0..err_trace.passed.len) |i| {
+        for ([_]*Message{ &en, &th }) |msg| msg.frame("\n  at ", err_trace.passed.at(i).*, " (?)");
+    }
+    stop(.{ .code = .of("E0910"), .en = .of(en.text(en_head)), .th = .of(th.text(th_head)), .kind = .unhandled_err });
+}
+/// ส่ง Error Return Trace ให้ `emit` ทีละบรรทัด
+export fn __vex_rt_err_trace(ctx: ?*anyopaque, emit: *const fn (?*anyopaque, ?[*]const u8, u64) callconv(.c) void) void {
+    const buf = alloc(u8, err_trace.room()) orelse return;
+    defer free(buf.ptr);
+    var msg: Message = .{ .buf = buf };
+    if (err_trace.origin) |at| {
+        msg.frame("", at, " (Err)");
+        emit(ctx, msg.buf.ptr, msg.len);
+    }
+    if (err_trace.passed.dropped > 0) {
+        msg.len = 0;
+        msg.field("... (", err_trace.passed.dropped);
+        msg.put(" older frames dropped)");
+        emit(ctx, msg.buf.ptr, msg.len);
+    }
+    for (0..err_trace.passed.len) |i| {
+        msg.len = 0;
+        msg.frame("", err_trace.passed.at(i).*, " (?)");
+        emit(ctx, msg.buf.ptr, msg.len);
+    }
+}
+
+/// เหตุการณ์ของ `--trace`; ตรงกับ `TraceEvent` ใน `runtime.rs`
+const TraceEvent = extern struct { function: Str, file: Str, block: u32, line: u32, col: u32, kind: u32 };
+threadlocal var exec_trace: Ring(TraceEvent, 256) = .{};
+
+export fn __vex_trace_event(kind: u8, func: ?[*]const u8, func_len: u64, block: u32, file: ?[*]const u8, file_len: u64, line: u32, col: u32) void {
+    exec_trace.push(.{
+        .function = .{ .ptr = func, .len = func_len },
+        .file = .{ .ptr = file, .len = file_len },
+        .block = block,
+        .line = line,
+        .col = col,
+        .kind = kind,
+    });
+}
+/// เหตุการณ์ที่ `i` นับจากเก่าสุด หรือ null เมื่อหมด
+export fn __vex_rt_trace_at(i: u64) ?*const TraceEvent {
+    return if (i < exec_trace.len) exec_trace.at(@intCast(i)) else null;
+}
+export fn __vex_rt_trace_dropped() u64 {
+    return exec_trace.dropped;
+}
+
+/// ข้อความที่ประกอบตอนหยุด; ถ้าจองบัฟเฟอร์ไม่ได้จะเหลือแค่หัวข้อความ
+const Message = struct {
+    buf: []u8,
+    len: usize = 0,
+
+    fn text(msg: *const Message, head: []const u8) []const u8 {
+        return if (msg.len > 0) msg.buf[0..msg.len] else head;
+    }
+    fn put(msg: *Message, bytes: []const u8) void {
+        const n = @min(bytes.len, msg.buf.len - msg.len);
+        @memcpy(msg.buf[msg.len..][0..n], bytes[0..n]);
+        msg.len += n;
+    }
+    fn field(msg: *Message, name: []const u8, value: u64) void {
+        const number = formatScalar(value, 0);
+        msg.put(name);
+        msg.put(number.text());
+    }
+    fn frame(msg: *Message, before: []const u8, at: Origin, after: []const u8) void {
+        msg.put(before);
+        msg.put(at.file);
+        msg.field(":", at.line);
+        msg.field(":", at.col);
+        msg.put(after);
+    }
+};
 
 // --- `@arena` ---
 
@@ -119,13 +386,6 @@ const Arena = struct {
         out.flush();
     }
 };
-threadlocal var trace_arena = false;
-
-/// `vex run` เปิดตามตัวเลือกของคำสั่ง ส่วนโปรแกรมจาก `vex build` เปิดตามตัวแปรแวดล้อม
-export fn __vex_rt_trace_arena(enabled: u8) void {
-    trace_arena = enabled != 0;
-}
-
 /// คืน null เมื่อจองไม่ได้
 export fn __vex_arena_enter(region_id: u32, cap: u64, zero_on_free: u8, file: ?[*]const u8, file_len: u64, line: u32, col: u32) ?*Arena {
     const size = std.math.cast(usize, cap) orelse return null;
@@ -423,6 +683,11 @@ const Out = struct {
         out.put(name);
         out.put(number.text());
     }
+    fn place(out: *Out, file: []const u8, line: u32, col: u32) void {
+        out.put(file);
+        out.field(":", line);
+        out.field(":", col);
+    }
     /// เนื้อในของสตริง JSON
     fn json(out: *Out, text: []const u8) void {
         for (text) |c| switch (c) {
@@ -596,13 +861,10 @@ export fn __vex_arena_concat(
 
 /// `[file:line:col] label = value (type)` ออก stderr
 fn dbgLine(file: []const u8, line: u32, col: u32, label: []const u8, ty: []const u8, value: []const []const u8) void {
-    var at: Scalar = .{};
-    at.put(":");
-    at.int(line, 10);
-    at.put(":");
-    at.int(col, 10);
     var out: Out = .{ .fd = 2 };
-    for ([_][]const u8{ "[", file, at.text(), "] ", label, " = " }) |part| out.put(part);
+    out.put("[");
+    out.place(file, line, col);
+    for ([_][]const u8{ "] ", label, " = " }) |part| out.put(part);
     for (value) |part| out.put(part);
     for ([_][]const u8{ " (", ty, ")\n" }) |part| out.put(part);
     out.flush();
@@ -929,14 +1191,31 @@ export fn __vex_slotmap_get(
     defer if (buf) |b| free(b.ptr);
     var en: Message = .{ .buf = if (buf) |b| b[0..room] else &.{} };
     var th: Message = .{ .buf = if (buf) |b| b[room..] else &.{} };
-    if (slot) |s| {
-        en.stale("stale SlotMap handle", key, s);
-        th.stale("เข้าถึง Handle ของ SlotMap ที่ถูกลบไปแล้ว", key, s);
-    } else {
-        en.outOfBounds("out-of-bounds SlotMap handle", key, sm.slots.len);
-        th.outOfBounds("Handle ของ SlotMap เกินขอบเขต", key, sm.slots.len);
+    const en_head = if (slot != null) "stale SlotMap handle" else "out-of-bounds SlotMap handle";
+    const th_head = if (slot != null) "เข้าถึง Handle ของ SlotMap ที่ถูกลบไปแล้ว" else "Handle ของ SlotMap เกินขอบเขต";
+    en.put(en_head);
+    th.put(th_head);
+    for ([_]*Message{ &en, &th }) |msg| {
+        msg.field(" (index=", key.index);
+        if (slot) |s| {
+            msg.field(", handle_gen=", key.generation);
+            msg.field(", current_gen=", s.generation);
+            s.created.describe(msg, ", created_at ");
+            s.removed.describe(msg, ", removed_at ");
+        } else msg.field(", cap=", sm.slots.len);
+        msg.put(")");
     }
-    __vex_panic("E0911", 5, en.buf.ptr, en.len, th.buf.ptr, th.len, file, file_len, line, col, byte_start, byte_end);
+    stop(.{
+        .code = .of("E0911"),
+        .en = .of(en.text(en_head)),
+        .th = .of(th.text(th_head)),
+        .file = .{ .ptr = file, .len = file_len },
+        .line = line,
+        .col = col,
+        .byte_start = byte_start,
+        .byte_end = byte_end,
+        .kind = .panic,
+    });
     return 2;
 }
 export fn __vex_slotmap_len(map: ?*const SlotMap) u64 {
@@ -945,42 +1224,3 @@ export fn __vex_slotmap_len(map: ?*const SlotMap) u64 {
 export fn __vex_slotmap_free(map: ?*SlotMap) void {
     if (map) |sm| SlotMap.destroy(&sm.live);
 }
-
-/// ข้อความ `E0911`; ถ้าจองบัฟเฟอร์ไม่ได้จะว่าง แต่ยังรายงานรหัสและตำแหน่ง
-const Message = struct {
-    buf: []u8,
-    len: usize = 0,
-
-    fn put(msg: *Message, bytes: []const u8) void {
-        const n = @min(bytes.len, msg.buf.len - msg.len);
-        @memcpy(msg.buf[msg.len..][0..n], bytes[0..n]);
-        msg.len += n;
-    }
-    fn field(msg: *Message, name: []const u8, value: u64) void {
-        const number = formatScalar(value, 0);
-        msg.put(name);
-        msg.put(number.text());
-    }
-    fn origin(msg: *Message, name: []const u8, from: Origin) void {
-        msg.put(name);
-        if (from.file.len == 0) return msg.put("<unknown>");
-        msg.put(from.file);
-        msg.field(":", from.line);
-        msg.field(":", from.col);
-    }
-    fn stale(msg: *Message, head: []const u8, key: Handle, slot: *const SlotMap.Slot) void {
-        msg.put(head);
-        msg.field(" (index=", key.index);
-        msg.field(", handle_gen=", key.generation);
-        msg.field(", current_gen=", slot.generation);
-        msg.origin(", created_at ", slot.created);
-        msg.origin(", removed_at ", slot.removed);
-        msg.put(")");
-    }
-    fn outOfBounds(msg: *Message, head: []const u8, key: Handle, cap: usize) void {
-        msg.put(head);
-        msg.field(" (index=", key.index);
-        msg.field(", cap=", cap);
-        msg.put(")");
-    }
-};

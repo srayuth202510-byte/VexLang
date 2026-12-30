@@ -634,7 +634,7 @@ fn declare_runtime_helpers<M: Module>(
     err_trace_push_sig.params.push(AbiParam::new(types::I64)); // file_len
     err_trace_push_sig.params.push(AbiParam::new(types::I32)); // line
     err_trace_push_sig.params.push(AbiParam::new(types::I32)); // col
-    err_trace_push_sig.params.push(AbiParam::new(types::I8)); // kind (0 = Err, 1 = ?)
+    err_trace_push_sig.params.push(byte_param()); // kind (0 = Err, 1 = ?)
 
     let mut arena_enter_sig = module.make_signature();
     arena_enter_sig.params.push(AbiParam::new(types::I32)); // region_id
@@ -741,7 +741,7 @@ fn declare_runtime_helpers<M: Module>(
     test_fail_sig.params.push(AbiParam::new(types::I32)); // col
 
     let mut trace_event_sig = module.make_signature();
-    trace_event_sig.params.push(AbiParam::new(types::I8)); // kind
+    trace_event_sig.params.push(byte_param()); // kind
     trace_event_sig.params.push(AbiParam::new(ptr_ty)); // func_ptr
     trace_event_sig.params.push(AbiParam::new(types::I64)); // func_len
     trace_event_sig.params.push(AbiParam::new(types::I32)); // block_id

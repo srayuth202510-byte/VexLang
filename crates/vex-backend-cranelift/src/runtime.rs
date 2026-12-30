@@ -1,16 +1,12 @@
-//! ตัวช่วย runtime สำหรับ `cranelift-jit` (`__vex_panic`, `__vex_panicked`)
+//! ฝั่ง Rust ของ runtime สำหรับ `cranelift-jit`: รับรายงานจาก `rt/vexrt.zig` และส่วนที่ยังไม่ย้าย (`D-039`)
 //!
-//! เก็บสถานะ panic ไว้ใน `thread_local!` เพื่อไม่ให้ unwind ข้ามเฟรม JIT (ปราศจาก UB และปลอดภัยเมื่อรันเทสต์ขนาน)
+//! เก็บรายงานไว้ใน `thread_local!` แล้วให้โค้ด JIT return ออกมาเอง จึงไม่ unwind ข้ามเฟรม JIT
 
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
 use vex_diag::{Diagnostic, Severity, Span};
 
-/// ขนาดคงที่ของ Error Return Trace buffer (zero heap allocation, `D-013`, `BUG-005`)
-/// แบ่งเป็น 1 slot ปักหมุดจุดกำเนิด `Err(...)` + 15 slots ring buffer สำหรับจุดส่งต่อ `?`
-const MAX_ERR_TRACE_FRAMES: usize = 16;
-const MAX_PROP_FRAMES: usize = MAX_ERR_TRACE_FRAMES - 1;
-
-/// ขนาดคงที่ของ IR Execution Trace ring buffer (`D-021`, `INH-002`)
+/// จำนวนเหตุการณ์ล่าสุดที่ `exec_trace` ใน `vexrt.zig` เก็บไว้ (`D-021`, `INH-002`)
 pub const TRACE_RING_CAPACITY: usize = 256;
 
 /// หนึ่ง event ของ IR-level execution trace (metadata เท่านั้น ห้ามมี payload ตาม `INH-002`)
@@ -31,100 +27,9 @@ pub struct ExecutionTrace {
     pub dropped: u64,
 }
 
-#[derive(Clone, Copy)]
-struct TraceSlot {
-    kind: u8,
-    func_ptr: usize,
-    func_len: u64,
-    block_id: u32,
-    file_ptr: usize,
-    file_len: u64,
-    line: u32,
-    col: u32,
-}
-
-impl TraceSlot {
-    const fn empty() -> Self {
-        Self {
-            kind: 0,
-            func_ptr: 0,
-            func_len: 0,
-            block_id: 0,
-            file_ptr: 0,
-            file_len: 0,
-            line: 0,
-            col: 0,
-        }
-    }
-}
-
-struct TraceRingBuffer {
-    slots: [TraceSlot; TRACE_RING_CAPACITY],
-    head: usize,
-    len: usize,
-    dropped: u64,
-}
-
-impl TraceRingBuffer {
-    const fn new() -> Self {
-        Self {
-            slots: [TraceSlot::empty(); TRACE_RING_CAPACITY],
-            head: 0,
-            len: 0,
-            dropped: 0,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ErrTraceFrame {
-    file_ptr: usize,
-    file_len: u64,
-    line: u32,
-    col: u32,
-    /// `0` = จุดกำเนิด `Err(...)`, `1` = จุดส่งต่อ `?`
-    kind: u8,
-}
-
-impl ErrTraceFrame {
-    const fn empty() -> Self {
-        Self {
-            file_ptr: 0,
-            file_len: 0,
-            line: 0,
-            col: 0,
-            kind: 0,
-        }
-    }
-}
-
-struct ErrTraceBuffer {
-    has_origin: bool,
-    origin: ErrTraceFrame,
-    prop_frames: [ErrTraceFrame; MAX_PROP_FRAMES],
-    prop_head: usize,
-    prop_len: usize,
-    dropped: u32,
-}
-
-impl ErrTraceBuffer {
-    const fn new() -> Self {
-        Self {
-            has_origin: false,
-            origin: ErrTraceFrame::empty(),
-            prop_frames: [ErrTraceFrame::empty(); MAX_PROP_FRAMES],
-            prop_head: 0,
-            prop_len: 0,
-            dropped: 0,
-        }
-    }
-}
-
 thread_local! {
     static LAST_PANIC: RefCell<Option<Diagnostic>> = const { RefCell::new(None) };
     static LAST_TEST_FAILURE: RefCell<Option<TestFailure>> = const { RefCell::new(None) };
-    static ERR_TRACE: RefCell<ErrTraceBuffer> = const { RefCell::new(ErrTraceBuffer::new()) };
-    static EXEC_TRACE: RefCell<TraceRingBuffer> = const { RefCell::new(TraceRingBuffer::new()) };
     static ALLOCATED_STRS: RefCell<Vec<Box<[u8]>>> = const { RefCell::new(Vec::new()) };
     static ALLOCATED_SLICE_BUFS: RefCell<Vec<Box<[u64]>>> = const { RefCell::new(Vec::new()) };
     static VIRTUAL_CLOCK_MODE: Cell<bool> = const { Cell::new(false) };
@@ -140,257 +45,114 @@ pub(crate) struct TestFailure {
     pub col: u32,
 }
 
-/// ล้างสถานะ test failure ก่อนรันเทสต์ใหม่
-pub(crate) fn clear_test_failure() {
-    LAST_TEST_FAILURE.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
-}
-
 /// ดึง `TestFailure` ล่าสุด (ถ้ามี)
 pub(crate) fn take_test_failure() -> Option<TestFailure> {
     LAST_TEST_FAILURE.with(|slot| slot.borrow_mut().take())
 }
 
-/// คืนภาพรวม Error Return Trace เป็นข้อความ metadata (ห้ามมี payload ตาม `INH-002`)
-pub(crate) fn snapshot_err_trace() -> Vec<String> {
-    ERR_TRACE.with(|slot| {
-        let buf = slot.borrow();
-        let cap = usize::from(buf.has_origin) + usize::from(buf.dropped > 0) + buf.prop_len;
-        let mut out = Vec::with_capacity(cap);
-        if buf.has_origin {
-            let frame = buf.origin;
-            // SAFETY: file_ptr/file_len มาจาก static rodata ที่ Cranelift emit ไว้ใน JITModule ที่ยังมีชีวิต
-            let file = unsafe { slice_str(frame.file_ptr as *const u8, frame.file_len) };
-            out.push(format!("{file}:{}:{} (Err)", frame.line, frame.col));
-        }
-        if buf.dropped > 0 {
-            out.push(format!("... ({} older frames dropped)", buf.dropped));
-        }
-        for i in 0..buf.prop_len {
-            let frame = buf.prop_frames[(buf.prop_head + i) % MAX_PROP_FRAMES];
-            // SAFETY: file_ptr/file_len มาจาก static rodata ที่ Cranelift emit ไว้ใน JITModule ที่ยังมีชีวิต
-            let file = unsafe { slice_str(frame.file_ptr as *const u8, frame.file_len) };
-            let label = if frame.kind == 0 { "Err" } else { "?" };
-            out.push(format!("{file}:{}:{} ({label})", frame.line, frame.col));
-        }
-        out
-    })
+/// เริ่มรอบใหม่: ล้างรายงานและ trace ของรอบก่อน แล้วให้ `vexrt.zig` ส่งรายงานมาที่เธรดนี้
+pub(crate) fn begin_run(trace_arena: bool) {
+    LAST_PANIC.with(|slot| *slot.borrow_mut() = None);
+    LAST_TEST_FAILURE.with(|slot| *slot.borrow_mut() = None);
+    // SAFETY: เปลี่ยนเฉพาะสถานะของเธรดนี้ และ `receive_report` อยู่ตลอดโปรแกรม
+    // ภาษาไม่มีผลเพราะตัวรับได้ข้อความทั้งสองภาษา
+    unsafe { __vex_rt_begin(Some(receive_report), 0, u8::from(trace_arena)) };
 }
 
-/// callback สำหรับ `t.Fail(msg)` และ `t.Assert(cond, msg)` ฝั่ง JIT
-pub(crate) extern "C" fn vex_test_fail_jit(
-    msg_ptr: *const u8,
-    msg_len: u64,
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-) {
-    // SAFETY: msg/file มาจากสตริงที่ยัง live ระหว่างการเรียกและ static rodata ใน JITModule
-    let (msg, file) = unsafe { (slice_str(msg_ptr, msg_len), slice_str(file_ptr, file_len)) };
-    LAST_TEST_FAILURE.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if guard.is_none() {
-            *guard = Some(TestFailure {
-                message: msg.to_string(),
-                file: file.to_string(),
-                line,
-                col,
-            });
-        }
-    });
-}
-
-/// ล้าง Error Return Trace ring buffer ก่อนรันรอบใหม่
-pub(crate) fn clear_err_trace() {
-    ERR_TRACE.with(|slot| {
-        let mut buf = slot.borrow_mut();
-        buf.has_origin = false;
-        buf.prop_head = 0;
-        buf.prop_len = 0;
-        buf.dropped = 0;
-    });
-}
-
-/// ล้าง IR Execution Trace ring buffer ก่อนรันรอบใหม่ (`D-021`)
-pub(crate) fn clear_exec_trace() {
-    EXEC_TRACE.with(|slot| {
-        let mut buf = slot.borrow_mut();
-        buf.head = 0;
-        buf.len = 0;
-        buf.dropped = 0;
-    });
-}
-
-/// callback ฝั่ง JIT สำหรับบันทึก IR `TraceEvent` ลง fixed 256-slot ring buffer (zero alloc ต่อ event)
-#[allow(clippy::too_many_arguments)]
-pub(crate) extern "C" fn vex_trace_event_jit(
-    kind: u8,
-    func_ptr: *const u8,
-    func_len: u64,
-    block_id: u32,
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-) {
-    let entry = TraceSlot {
-        kind,
-        func_ptr: func_ptr as usize,
-        func_len,
-        block_id,
-        file_ptr: file_ptr as usize,
-        file_len,
-        line,
-        col,
+/// จดรายงานแรกของรอบไว้; รายงานหลังจากนั้นเป็นผลพวงของรายงานแรก
+extern "C" fn receive_report(report: *const Report) {
+    // SAFETY: `vexrt.zig` ส่ง `Report` ที่ใช้ได้ตลอดการเรียกนี้ และทุกข้อความถูกคัดลอกก่อนกลับ
+    let (r, code, en, th, file) = unsafe {
+        let r = &*report;
+        (r, r.code.get(), r.en.get(), r.th.get(), r.file.get())
     };
-    EXEC_TRACE.with(|slot| {
-        let mut buf = slot.borrow_mut();
-        if buf.len < TRACE_RING_CAPACITY {
-            let idx = (buf.head + buf.len) % TRACE_RING_CAPACITY;
-            buf.slots[idx] = entry;
-            buf.len += 1;
-        } else {
-            let idx = buf.head;
-            buf.slots[idx] = entry;
-            buf.head = (buf.head + 1) % TRACE_RING_CAPACITY;
-            buf.dropped = buf.dropped.saturating_add(1);
-        }
-    });
-}
-
-/// ดึง snapshot ของ IR Execution Trace (ต้องเรียกก่อน drop `JITModule` เพื่อให้ rodata pointers ยังมีชีวิต)
-pub(crate) fn snapshot_exec_trace() -> ExecutionTrace {
-    EXEC_TRACE.with(|slot| {
-        let buf = slot.borrow();
-        let mut events = Vec::with_capacity(buf.len);
-        for i in 0..buf.len {
-            let ev = buf.slots[(buf.head + i) % TRACE_RING_CAPACITY];
-            let kind = match ev.kind {
-                0 => "func_enter",
-                1 => "func_exit",
-                2 => "branch",
-                _ => "unknown",
-            };
-            // SAFETY: func_ptr/file_ptr ชี้ไปยัง static rodata ของ JITModule ซึ่งยังมีชีวิตตอนเรียกฟังก์ชันนี้
-            let function = unsafe { slice_str(ev.func_ptr as *const u8, ev.func_len) }.to_string();
-            // SAFETY: เช่นเดียวกับด้านบน
-            let file = unsafe { slice_str(ev.file_ptr as *const u8, ev.file_len) }.to_string();
-            events.push(TraceEventRecord {
-                kind,
-                function,
-                block: ev.block_id,
-                file,
-                line: ev.line,
-                col: ev.col,
+    if r.kind == REPORT_TEST_FAILURE {
+        LAST_TEST_FAILURE.with(|slot| {
+            let _ = slot.borrow_mut().get_or_insert_with(|| TestFailure {
+                message: en.to_string(),
+                file: file.to_string(),
+                line: r.line,
+                col: r.col,
             });
-        }
-        ExecutionTrace {
-            events,
-            dropped: buf.dropped,
-        }
-    })
-}
-
-/// callback สำหรับโค้ด JIT เมื่อเริ่มสร้าง `Err(...)`
-pub(crate) extern "C" fn vex_err_trace_clear_jit() {
-    clear_err_trace();
-}
-
-/// บันทึกตำแหน่ง `(file, line, col)` ลง fixed buffer (ห้ามเก็บ payload ตาม `INH-002`)
-///
-/// เฟรมต้นทาง `Err(...)` (`kind == 0`) จะถูกปักหมุดไว้เสมอ ไม่ถูก evict เมื่อ `?` เกิน 15 เฟรม (`BUG-005`)
-pub(crate) extern "C" fn vex_err_trace_push_jit(
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-    kind: u8,
-) {
-    ERR_TRACE.with(|slot| {
-        let mut buf = slot.borrow_mut();
-        let frame = ErrTraceFrame {
-            file_ptr: file_ptr as usize,
-            file_len,
-            line,
-            col,
-            kind,
-        };
-        if kind == 0 {
-            buf.origin = frame;
-            buf.has_origin = true;
-            buf.prop_head = 0;
-            buf.prop_len = 0;
-            buf.dropped = 0;
-        } else if buf.prop_len < MAX_PROP_FRAMES {
-            let idx = (buf.prop_head + buf.prop_len) % MAX_PROP_FRAMES;
-            buf.prop_frames[idx] = frame;
-            buf.prop_len += 1;
-        } else {
-            let head = buf.prop_head;
-            buf.prop_frames[head] = frame;
-            buf.prop_head = (head + 1) % MAX_PROP_FRAMES;
-            buf.dropped = buf.dropped.saturating_add(1);
-        }
-    });
-}
-
-/// บันทึก Error Return Trace เป็น `Diagnostic` (`E0910`) ใน `LAST_PANIC` เพื่อให้ `vex run`
-/// เรนเดอร์ผ่าน `render_diagnostics` ได้ทั้ง `--format=text|json` และ `--lang=en|th` (`BUG-005`)
-pub(crate) extern "C" fn vex_err_trace_report_jit() {
-    let diag = ERR_TRACE.with(|slot| {
-        let buf = slot.borrow();
-        let mut msg_en = String::from("unhandled `Err` returned from `main`");
-        let mut msg_th = String::from("ฟังก์ชัน `main` คืนค่า `Err` ที่ยังไม่ได้จัดการ");
-        if buf.has_origin {
-            let frame = buf.origin;
-            // SAFETY: file_ptr/file_len มาจาก static rodata ที่ Cranelift emit ไว้ใน JITModule ที่ยังมีชีวิต
-            let file = unsafe { slice_str(frame.file_ptr as *const u8, frame.file_len) };
-            let line = format!("\n  at {file}:{}:{} (Err)", frame.line, frame.col);
-            msg_en.push_str(&line);
-            msg_th.push_str(&line);
-        }
-        if buf.dropped > 0 {
-            msg_en.push_str(&format!("\n  ... ({} older frames dropped)", buf.dropped));
-            msg_th.push_str(&format!("\n  ... (ละเว้นเฟรมเก่ากว่า {} เฟรม)", buf.dropped));
-        }
-        for i in 0..buf.prop_len {
-            let frame = buf.prop_frames[(buf.prop_head + i) % MAX_PROP_FRAMES];
-            // SAFETY: file_ptr/file_len มาจาก static rodata ที่ Cranelift emit ไว้ใน JITModule ที่ยังมีชีวิต
-            let file = unsafe { slice_str(frame.file_ptr as *const u8, frame.file_len) };
-            let label = if frame.kind == 0 { "Err" } else { "?" };
-            let line = format!("\n  at {file}:{}:{} ({label})", frame.line, frame.col);
-            msg_en.push_str(&line);
-            msg_th.push_str(&line);
-        }
-        Diagnostic {
-            code: "E0910",
-            kind: "unhandled_result_err",
-            severity: Severity::Error,
-            span: None,
-            message_en: msg_en,
-            message_th: msg_th,
-            suggested_edits: Vec::new(),
-        }
+        });
+        return;
+    }
+    let unhandled = r.kind == REPORT_UNHANDLED_ERR;
+    let (code, kind) = match code {
+        _ if unhandled => ("E0910", "unhandled_result_err"),
+        "E0911" => ("E0911", "stale_slotmap_handle"),
+        "E0214" => ("E0214", "contract_violation"),
+        "E0912" => ("E0912", "slice_bounds"),
+        "E0913" => ("E0913", "division_by_zero"),
+        _ => ("E0910", "runtime_panic"),
+    };
+    let span = (!unhandled).then(|| Span {
+        file: file.to_string(),
+        line: r.line,
+        col: r.col,
+        byte_start: usize::try_from(r.byte_start).unwrap_or(0),
+        byte_end: usize::try_from(r.byte_end).unwrap_or(0),
     });
     LAST_PANIC.with(|slot| {
         let mut guard = slot.borrow_mut();
         if let Some(existing) = guard.as_mut() {
             if existing.kind == "forbidden_os_exit_in_test" && existing.span.is_none() {
-                existing.span = diag.span;
+                existing.span = span;
             }
         } else {
-            *guard = Some(diag);
+            *guard = Some(Diagnostic {
+                code,
+                kind,
+                severity: Severity::Error,
+                span,
+                message_en: en.to_string(),
+                message_th: th.to_string(),
+                suggested_edits: Vec::new(),
+            });
         }
     });
 }
 
-/// ล้างสถานะ panic ก่อนเริ่มเรียก `main` ในรอบใหม่
-pub(crate) fn clear_panic() {
-    LAST_PANIC.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
+/// คืนภาพรวม Error Return Trace เป็นข้อความ metadata (ห้ามมี payload ตาม `INH-002`)
+///
+/// ต้องเรียกก่อน drop `JITModule` เพราะชื่อไฟล์อยู่ใน rodata ของโมดูล
+pub(crate) fn snapshot_err_trace() -> Vec<String> {
+    extern "C" fn push(out: *mut c_void, ptr: *const u8, len: u64) {
+        // SAFETY: `out` คือตัวแปรของฟังก์ชันที่ครอบอยู่ และข้อความใช้ได้ตลอดการเรียกนี้
+        unsafe { (*out.cast::<Vec<String>>()).push(slice_str(ptr, len).to_string()) };
+    }
+    let mut out: Vec<String> = Vec::new();
+    // SAFETY: `push` ใช้ `out` เฉพาะระหว่างการเรียกนี้
+    unsafe { __vex_rt_err_trace((&raw mut out).cast(), push) };
+    out
+}
+
+/// ดึง snapshot ของ IR Execution Trace (ต้องเรียกก่อน drop `JITModule` เพื่อให้ rodata pointers ยังมีชีวิต)
+pub(crate) fn snapshot_exec_trace() -> ExecutionTrace {
+    let events = (0..)
+        // SAFETY: คืน null เมื่อหมด นอกนั้นชี้เหตุการณ์ของเธรดนี้ซึ่งไม่เปลี่ยนระหว่างอ่าน
+        .map_while(|i| unsafe { __vex_rt_trace_at(i).as_ref() })
+        .map(|ev| TraceEventRecord {
+            kind: match ev.kind {
+                0 => "func_enter",
+                1 => "func_exit",
+                2 => "branch",
+                _ => "unknown",
+            },
+            // SAFETY: ชี้ static rodata ของ JITModule ซึ่งยังมีชีวิตตอนเรียกฟังก์ชันนี้
+            function: unsafe { ev.function.get() }.to_string(),
+            block: ev.block,
+            // SAFETY: เช่นเดียวกับด้านบน
+            file: unsafe { ev.file.get() }.to_string(),
+            line: ev.line,
+            col: ev.col,
+        })
+        .collect();
+    ExecutionTrace {
+        events,
+        // SAFETY: อ่านตัวนับของเธรดนี้
+        dropped: unsafe { __vex_rt_trace_dropped() },
+    }
 }
 
 /// ดึง `Diagnostic` ของ panic ล่าสุดออก (ถ้ามี)
@@ -410,71 +172,6 @@ unsafe fn slice_str<'a>(ptr: *const u8, len: u64) -> &'a str {
     // SAFETY: ผู้เรียกตรวจเงื่อนไข pointer และความยาวจาก rodata ที่โมดูลนี้สร้างเองแล้ว
     let bytes = unsafe { std::slice::from_raw_parts(ptr, byte_len) };
     std::str::from_utf8(bytes).unwrap_or("<invalid-utf8>")
-}
-
-/// ตรวจว่าเกิด runtime panic ในเฟรมที่เพิ่งเรียกหรือไม่ (`1` = panic, `0` = ปกติ)
-pub(crate) extern "C" fn vex_panicked() -> u8 {
-    LAST_PANIC.with(|slot| u8::from(slot.borrow().is_some()))
-}
-
-/// บันทึก runtime panic พร้อม `Span` จริงจากซอร์สโค้ดลง `LAST_PANIC`
-#[unsafe(export_name = "__vex_panic")]
-pub(crate) extern "C" fn vex_panic_jit(
-    code_ptr: *const u8,
-    code_len: u64,
-    msg_en_ptr: *const u8,
-    msg_en_len: u64,
-    msg_th_ptr: *const u8,
-    msg_th_len: u64,
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-    byte_start: u64,
-    byte_end: u64,
-) {
-    // SAFETY: ข้อความ error และชื่อไฟล์ทั้งหมดมาจาก static rodata ที่ Cranelift emit ในโมดูลเดียวกัน
-    let (code_str, msg_en, msg_th, file) = unsafe {
-        (
-            slice_str(code_ptr, code_len),
-            slice_str(msg_en_ptr, msg_en_len),
-            slice_str(msg_th_ptr, msg_th_len),
-            slice_str(file_ptr, file_len),
-        )
-    };
-    let (code, kind) = match code_str {
-        "E0911" => ("E0911", "stale_slotmap_handle"),
-        "E0214" => ("E0214", "contract_violation"),
-        "E0912" => ("E0912", "slice_bounds"),
-        "E0913" => ("E0913", "division_by_zero"),
-        "E0910" => ("E0910", "runtime_panic"),
-        other => (other, "runtime_panic"),
-    };
-    let diag = Diagnostic {
-        code,
-        kind,
-        severity: Severity::Error,
-        span: Some(Span {
-            file: file.to_string(),
-            line,
-            col,
-            byte_start: usize::try_from(byte_start).unwrap_or(0),
-            byte_end: usize::try_from(byte_end).unwrap_or(0),
-        }),
-        message_en: msg_en.to_string(),
-        message_th: msg_th.to_string(),
-        suggested_edits: Vec::new(),
-    };
-    LAST_PANIC.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if let Some(existing) = guard.as_mut() {
-            if existing.kind == "forbidden_os_exit_in_test" && existing.span.is_none() {
-                existing.span = diag.span;
-            }
-        } else {
-            *guard = Some(diag);
-        }
-    });
 }
 
 /// ตั้งโหมด virtual clock สำหรับ `std/clock` ใน test runner (`D-022`)
@@ -508,7 +205,103 @@ pub(crate) fn cleanup_std_allocations() {
 /// ไลบรารีที่ `build.rs` คอมไพล์ไว้
 pub(crate) const STATIC_LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libvexrt.a"));
 
+/// ข้อความใน `vexrt.zig`
+#[repr(C)]
+pub(crate) struct Str {
+    ptr: *const u8,
+    len: u64,
+}
+
+impl Str {
+    /// # Safety
+    /// ข้อความต้องยังมีชีวิตตลอดที่ใช้ผลลัพธ์
+    unsafe fn get(&self) -> &str {
+        // SAFETY: ผู้เรียกรับประกันแล้ว
+        unsafe { slice_str(self.ptr, self.len) }
+    }
+}
+
+/// ตรงกับ `Report` ใน `vexrt.zig`; `kind` 0 คือ panic
+#[repr(C)]
+pub(crate) struct Report {
+    code: Str,
+    en: Str,
+    th: Str,
+    file: Str,
+    byte_start: u64,
+    byte_end: u64,
+    line: u32,
+    col: u32,
+    kind: u32,
+}
+const REPORT_UNHANDLED_ERR: u32 = 1;
+const REPORT_TEST_FAILURE: u32 = 2;
+
+/// ตรงกับ `TraceEvent` ใน `vexrt.zig`
+#[repr(C)]
+pub(crate) struct TraceEvent {
+    function: Str,
+    file: Str,
+    block: u32,
+    line: u32,
+    col: u32,
+    kind: u32,
+}
+
 unsafe extern "C" {
+    /// เริ่มรอบใหม่ของเธรดนี้; ไม่มีตัวรับแปลว่าพิมพ์รายงานแล้วจบโปรเซส
+    fn __vex_rt_begin(
+        on_report: Option<extern "C" fn(*const Report)>,
+        use_thai: u8,
+        trace_arena: u8,
+    );
+    /// ให้โค้ด JIT หยุดโดยไม่มีรายงานจาก `vexrt.zig`
+    fn __vex_rt_stop();
+    fn __vex_rt_err_trace(out: *mut c_void, emit: extern "C" fn(*mut c_void, *const u8, u64));
+    fn __vex_rt_trace_at(i: u64) -> *const TraceEvent;
+    fn __vex_rt_trace_dropped() -> u64;
+    pub(crate) fn __vex_panicked() -> u8;
+    pub(crate) fn __vex_panic(
+        code: *const u8,
+        code_len: u64,
+        en: *const u8,
+        en_len: u64,
+        th: *const u8,
+        th_len: u64,
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+        byte_start: u64,
+        byte_end: u64,
+    );
+    pub(crate) fn __vex_test_fail(
+        msg: *const u8,
+        msg_len: u64,
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+    );
+    pub(crate) fn __vex_err_trace_clear();
+    pub(crate) fn __vex_err_trace_push(
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+        kind: u8,
+    );
+    pub(crate) fn __vex_err_trace_report();
+    pub(crate) fn __vex_trace_event(
+        kind: u8,
+        func: *const u8,
+        func_len: u64,
+        block: u32,
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+    );
     /// คืนหน่วยความจำที่มีอายุเท่าการรันหนึ่งครั้ง ต้องไม่มีโค้ด JIT ใช้อยู่แล้ว
     pub(crate) fn __vex_rt_cleanup();
     pub(crate) fn __vex_str_eq(a: *const u8, a_len: u64, b: *const u8, b_len: u64) -> u8;
@@ -582,8 +375,6 @@ unsafe extern "C" {
     pub(crate) fn __vex_io_print(p: *const u8, len: u64);
     pub(crate) fn __vex_io_println(p: *const u8, len: u64);
     pub(crate) fn __vex_io_eprint(p: *const u8, len: u64);
-    /// เปิด/ปิด metadata JSON ของ `@arena` ในเธรดนี้
-    pub(crate) fn __vex_rt_trace_arena(enabled: u8);
     pub(crate) fn __vex_arena_enter(
         region_id: u32,
         cap: u64,
@@ -842,6 +633,8 @@ pub(crate) extern "C" fn vex_os_exit_jit(code: i32) {
                 });
             }
         });
+        // SAFETY: เปลี่ยนเฉพาะสถานะของเธรดนี้
+        unsafe { __vex_rt_stop() };
         return;
     }
     cleanup_std_allocations();

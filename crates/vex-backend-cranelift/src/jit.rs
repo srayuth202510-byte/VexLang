@@ -23,19 +23,19 @@ pub struct TestRunOutcome {
 }
 
 fn register_jit_symbols(builder: &mut JITBuilder) {
-    builder.symbol("__vex_panic", runtime::vex_panic_jit as *const u8);
-    builder.symbol("__vex_panicked", runtime::vex_panicked as *const u8);
+    builder.symbol("__vex_panic", runtime::__vex_panic as *const u8);
+    builder.symbol("__vex_panicked", runtime::__vex_panicked as *const u8);
     builder.symbol(
         "__vex_err_trace_clear",
-        runtime::vex_err_trace_clear_jit as *const u8,
+        runtime::__vex_err_trace_clear as *const u8,
     );
     builder.symbol(
         "__vex_err_trace_push",
-        runtime::vex_err_trace_push_jit as *const u8,
+        runtime::__vex_err_trace_push as *const u8,
     );
     builder.symbol(
         "__vex_err_trace_report",
-        runtime::vex_err_trace_report_jit as *const u8,
+        runtime::__vex_err_trace_report as *const u8,
     );
     builder.symbol("__vex_str_eq", runtime::__vex_str_eq as *const u8);
     builder.symbol("__vex_dbg_i64", runtime::__vex_dbg_i64 as *const u8);
@@ -71,11 +71,8 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
         "__vex_slotmap_free",
         runtime::__vex_slotmap_free as *const u8,
     );
-    builder.symbol("__vex_test_fail", runtime::vex_test_fail_jit as *const u8);
-    builder.symbol(
-        "__vex_trace_event",
-        runtime::vex_trace_event_jit as *const u8,
-    );
+    builder.symbol("__vex_test_fail", runtime::__vex_test_fail as *const u8);
+    builder.symbol("__vex_trace_event", runtime::__vex_trace_event as *const u8);
     builder.symbol(
         "__vex_text_byte_len",
         runtime::__vex_text_byte_len as *const u8,
@@ -238,14 +235,9 @@ pub(crate) fn run_jit_test_fn_with_trace(
     })?;
 
     let code_ptr = module.get_finalized_function(entry_cl_id);
-    runtime::clear_panic();
-    runtime::clear_test_failure();
-    runtime::clear_err_trace();
-    runtime::clear_exec_trace();
+    runtime::begin_run(trace_arena);
     runtime::set_virtual_clock(true);
     runtime::set_test_runner_mode(true);
-    // SAFETY: ตั้งค่าของเธรดนี้เท่านั้น
-    unsafe { runtime::__vex_rt_trace_arena(u8::from(trace_arena)) };
     // SAFETY: `__vex_test_entry` มีลายเซ็น `() -> i32`, finalize สำเร็จแล้ว และ `module` ยังมีชีวิตอยู่
     let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
     let exit_code = entry();
@@ -260,8 +252,6 @@ pub(crate) fn run_jit_test_fn_with_trace(
     runtime::cleanup_std_allocations();
     // SAFETY: ฟังก์ชันของ Vex คืนค่าแล้ว จึงไม่มีโค้ด JIT ใช้หน่วยความจำนี้อยู่
     unsafe { runtime::__vex_rt_cleanup() };
-    // SAFETY: ตั้งค่าของเธรดนี้เท่านั้น
-    unsafe { runtime::__vex_rt_trace_arena(0) };
 
     if let Some(panic_diag) = runtime::take_panic() {
         return Ok(TestRunOutcome {
@@ -356,13 +346,9 @@ pub(crate) fn run_jit_with_trace(
     let (module, entry_cl_id) = build_jit_module(ir)?;
     let code_ptr = module.get_finalized_function(entry_cl_id);
 
-    runtime::clear_panic();
-    runtime::clear_err_trace();
-    runtime::clear_exec_trace();
+    runtime::begin_run(trace_arena);
     runtime::set_virtual_clock(false);
     runtime::set_test_runner_mode(false);
-    // SAFETY: ตั้งค่าของเธรดนี้เท่านั้น
-    unsafe { runtime::__vex_rt_trace_arena(u8::from(trace_arena)) };
     // SAFETY: `entry_cl_id` สร้างจาก `define_entry_wrapper` ที่มีลายเซ็น `() -> i32`
     // และ `module.finalize_definitions()` ผ่านสำเร็จแล้ว รวมถึง `module` ยังมีชีวิตตลอดการเรียก
     let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
@@ -376,8 +362,6 @@ pub(crate) fn run_jit_with_trace(
     runtime::cleanup_std_allocations();
     // SAFETY: ฟังก์ชันของ Vex คืนค่าแล้ว จึงไม่มีโค้ด JIT ใช้หน่วยความจำนี้อยู่
     unsafe { runtime::__vex_rt_cleanup() };
-    // SAFETY: ตั้งค่าของเธรดนี้เท่านั้น
-    unsafe { runtime::__vex_rt_trace_arena(0) };
 
     if let Some(panic_diag) = runtime::take_panic() {
         return Err(Box::new(panic_diag));
