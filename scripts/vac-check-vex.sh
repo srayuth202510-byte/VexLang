@@ -53,7 +53,7 @@ ready() {
         echo "SKIP [golden] vac-check ที่ติดตั้งยังไม่รองรับ --lang vex"
     else
         golden_repo "$TMP/golden" || die "สร้าง golden repo ไม่สำเร็จ"
-        "$VAC" --lang vex --repo "$TMP/golden" --base HEAD~1 --head HEAD || die "golden fixture ไม่ผ่าน vac-check --lang vex"
+        "$VAC" --lang vex --vex "$VEX" --repo "$TMP/golden" --base HEAD~1 --head HEAD || die "golden fixture ไม่ผ่าน vac-check --lang vex"
         echo "OK   [golden] vac-check --lang vex"
     fi
     echo "[PASS] vex readiness: $files ไฟล์, $total เทสต์รันจริงและผ่าน"
