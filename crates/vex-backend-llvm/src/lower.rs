@@ -324,7 +324,13 @@ declare ptr @__vex_map_new(i64, i8 zeroext, i64, i64, i64)\n\
 declare zeroext i8 @__vex_map_insert(ptr, ptr, ptr)\n\
 declare zeroext i8 @__vex_map_get(ptr, ptr, ptr)\n\
 declare i64 @__vex_map_len(ptr)\n\
-declare void @__vex_map_free(ptr)\n\n",
+declare void @__vex_map_free(ptr)\n\
+declare ptr @__vex_scope_enter()\n\
+declare void @__vex_scope_exit(ptr, i8 zeroext)\n\
+declare ptr @__vex_task_spawn(ptr, ptr, ptr, ptr, i64, i64, i64)\n\
+declare void @__vex_task_join(ptr, ptr, i64)\n\
+declare void @__vex_live_detach(ptr, i8 zeroext)\n\
+declare void @__vex_live_attach(ptr, i8 zeroext)\n\n",
     );
 }
 
@@ -1833,6 +1839,100 @@ impl FnEmitter<'_, '_> {
                     inst.span.file.len(),
                     inst.span.line,
                     inst.span.col
+                );
+                LlvmVal::Void
+            }
+            IrInstKind::StackAlloc { size, align } => {
+                let ptr = self.alloc_raw(*size, *align);
+                LlvmVal::Scalar {
+                    ty: "ptr",
+                    name: ptr,
+                }
+            }
+            IrInstKind::PtrOffset { base, offset } => {
+                let (_, b) = self.scalar(*base, &inst.span)?;
+                let ptr = self.gep_offset(&b, *offset);
+                LlvmVal::Scalar {
+                    ty: "ptr",
+                    name: ptr,
+                }
+            }
+            IrInstKind::ScopeEnter => {
+                let p = self.fresh();
+                let _ = writeln!(self.body, "  {p} = call ptr @__vex_scope_enter()");
+                let is_null = self.fresh();
+                let _ = writeln!(self.body, "  {is_null} = icmp eq ptr {p}, null");
+                self.emit_check_i1(&is_null, "out of memory", "หน่วยความจำไม่พอ", &inst.span);
+                LlvmVal::Scalar { ty: "ptr", name: p }
+            }
+            IrInstKind::ScopeExit { scope, early } => {
+                let (_, s) = self.scalar(*scope, &inst.span)?;
+                let _ = writeln!(
+                    self.body,
+                    "  call void @__vex_scope_exit(ptr {s}, i8 zeroext {})",
+                    u8::from(*early)
+                );
+                LlvmVal::Void
+            }
+            IrInstKind::TaskSpawn {
+                scope,
+                thunk_func,
+                drop_thunk_func,
+                payload_ptr,
+                payload_len,
+                result_offset,
+                result_size,
+            } => {
+                let (_, s) = self.scalar(*scope, &inst.span)?;
+                let (_, pp) = self.scalar(*payload_ptr, &inst.span)?;
+                let drop_arg = drop_thunk_func
+                    .map_or_else(|| "null".to_string(), |fid| format!("@__vex_fn_{}", fid.0));
+                let task = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {task} = call ptr @__vex_task_spawn(ptr {s}, ptr @__vex_fn_{}, ptr {drop_arg}, ptr {pp}, i64 {payload_len}, i64 {result_offset}, i64 {result_size})",
+                    thunk_func.0
+                );
+                let is_null = self.fresh();
+                let _ = writeln!(self.body, "  {is_null} = icmp eq ptr {task}, null");
+                self.emit_check_i1(
+                    &is_null,
+                    "failed to spawn task",
+                    "แตก task ขนานไม่สำเร็จ",
+                    &inst.span,
+                );
+                LlvmVal::Scalar {
+                    ty: "ptr",
+                    name: task,
+                }
+            }
+            IrInstKind::TaskJoin {
+                task,
+                result_ptr,
+                result_size,
+            } => {
+                let (_, t) = self.scalar(*task, &inst.span)?;
+                let rptr = match result_ptr {
+                    Some(rp) => self.scalar(*rp, &inst.span)?.1,
+                    None => "null".to_string(),
+                };
+                let _ = writeln!(
+                    self.body,
+                    "  call void @__vex_task_join(ptr {t}, ptr {rptr}, i64 {result_size})"
+                );
+                LlvmVal::Void
+            }
+            IrInstKind::LiveTransfer { ptr, kind, attach } => {
+                let (_, p) = self.scalar(*ptr, &inst.span)?;
+                let fn_name = if *attach {
+                    "@__vex_live_attach"
+                } else {
+                    "@__vex_live_detach"
+                };
+                let _ = writeln!(
+                    self.body,
+                    "  call void {fn_name}(ptr {p}, i8 zeroext {})",
+                    *kind as u8
                 );
                 LlvmVal::Void
             }

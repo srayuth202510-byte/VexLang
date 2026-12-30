@@ -56,6 +56,11 @@ pub(crate) fn substitute_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeE
             kind: TypeKind::Handle(Box::new(substitute_type_expr(elem, subst))),
             span: ty.span.clone(),
         },
+        TypeKind::Task(elem) => TypeExpr {
+            kind: TypeKind::Task(Box::new(substitute_type_expr(elem, subst))),
+            span: ty.span.clone(),
+        },
+        TypeKind::CancelToken => ty.clone(),
         TypeKind::UserGeneric { name, args } => TypeExpr {
             kind: TypeKind::UserGeneric {
                 name: name.clone(),
@@ -100,6 +105,9 @@ fn substitute_expr(expr: &Expr, subst: &BTreeMap<String, TypeExpr>) -> Expr {
                 .collect(),
         },
         ExprKind::Dbg { expr: inner } => ExprKind::Dbg {
+            expr: Box::new(substitute_expr(inner, subst)),
+        },
+        ExprKind::Spawn { expr: inner } => ExprKind::Spawn {
             expr: Box::new(substitute_expr(inner, subst)),
         },
         ExprKind::Field { base, name } => ExprKind::Field {
@@ -266,6 +274,11 @@ fn substitute_stmt(stmt: &Stmt, subst: &BTreeMap<String, TypeExpr>) -> Stmt {
         } => Stmt::Arena {
             size: substitute_expr(size, subst),
             zero_on_free: *zero_on_free,
+            body: substitute_block(body, subst),
+            span: span.clone(),
+        },
+        Stmt::Scope { token, body, span } => Stmt::Scope {
+            token: token.clone(),
             body: substitute_block(body, subst),
             span: span.clone(),
         },
@@ -464,6 +477,9 @@ fn rewrite_expr(expr: Expr, rw: &Rewrites) -> Expr {
         ExprKind::Dbg { expr: inner } => ExprKind::Dbg {
             expr: Box::new(rewrite_expr(*inner, rw)),
         },
+        ExprKind::Spawn { expr: inner } => ExprKind::Spawn {
+            expr: Box::new(rewrite_expr(*inner, rw)),
+        },
         ExprKind::Field { base, name } => {
             if let Some((_, enum_name, variant)) = rw
                 .enum_units
@@ -636,6 +652,11 @@ fn rewrite_stmt(stmt: Stmt, rw: &Rewrites) -> Stmt {
         } => Stmt::Arena {
             size: rewrite_expr(size, rw),
             zero_on_free,
+            body: rewrite_block(body, rw),
+            span,
+        },
+        Stmt::Scope { token, body, span } => Stmt::Scope {
+            token,
             body: rewrite_block(body, rw),
             span,
         },

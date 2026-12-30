@@ -54,8 +54,8 @@ const KNOWN_CODES: &[&str] = &[
     "E0001", "E0002", "E0003", "E0101", "E0102", "E0103", "E0104", "E0105", "E0106", "E0150",
     "E0151", "E0200", "E0201", "E0202", "E0203", "E0204", "E0205", "E0206", "E0207", "E0208",
     "E0209", "E0210", "E0211", "E0212", "E0213", "E0214", "E0215", "E0220", "E0221", "E0230",
-    "E0240", "E0241", "E0242", "E0300", "E0301", "E0401", "E0402", "E0900", "E0910", "E0911",
-    "E0920", "E0921",
+    "E0240", "E0241", "E0242", "E0250", "E0251", "E0252", "E0300", "E0301", "E0401", "E0402",
+    "E0900", "E0910", "E0911", "E0920", "E0921",
 ];
 
 const EXPLANATIONS: &[ErrorExplanation] = &[
@@ -355,6 +355,33 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         summary_th: "ใน project mode (`vex.toml`) ต้องประกาศสิทธิ์ให้ชัดเจนใน `capabilities`: `unsafe`, `ffi`, `os`, `net`, หรือ `clock` (`D-019`)",
         bad_example: "// vex.toml: capabilities = []\nunsafe { puts(\"hi\") }",
         good_example: "// vex.toml: capabilities = [\"unsafe\", \"ffi\"]\nunsafe { puts(\"hi\") }",
+    },
+    ErrorExplanation {
+        code: "E0250",
+        title_en: "`spawn` used outside `@scope`",
+        title_th: "ใช้ `spawn` นอกบล็อก `@scope`",
+        summary_en: "Every spawned task must be bounded by a lexical `@scope { ... }` block so all threads are joined before leaving the scope (`05-concurrency.md`, `D-041`).",
+        summary_th: "ทุก task ที่แตกออกด้วย `spawn` ต้องอยู่ภายในบล็อก `@scope { ... }` เพื่อให้ทุก thread ทำงานจบและ join ครบก่อนออกจากขอบเขต (`05-concurrency.md`, `D-041`)",
+        bad_example: "t := spawn work(x)",
+        good_example: "@scope {\n    t := spawn work(x)\n    _ = t.join()\n}",
+    },
+    ErrorExplanation {
+        code: "E0251",
+        title_en: "Raw pointer crosses `spawn` outside `unsafe`",
+        title_th: "ส่ง raw pointer ข้าม `spawn` นอกบล็อก `unsafe`",
+        summary_en: "Passing or returning values that contain `*const T` or `*mut T` across `spawn` is forbidden outside `unsafe` because raw pointers bypass data-race exclusivity checks (`P1`, `05-concurrency.md`).",
+        summary_th: "ห้ามส่งหรือคืนค่าที่มี `*const T` หรือ `*mut T` ข้าม `spawn` นอก `unsafe` เพราะ raw pointer อยู่นอกการตรวจ data-race exclusivity (`P1`, `05-concurrency.md`)",
+        bad_example: "@scope {\n    t := spawn worker(p)\n}",
+        good_example: "@scope {\n    t := spawn worker(data[0:500])\n}",
+    },
+    ErrorExplanation {
+        code: "E0252",
+        title_en: "Invalid `spawn` target",
+        title_th: "เป้าหมายของ `spawn` ไม่ถูกต้อง",
+        summary_en: "`spawn` only accepts a direct call to a user-defined function (`spawn f(args...)`). Built-in intrinsics, methods, type casts, and non-call expressions are rejected (`05-concurrency.md`).",
+        summary_th: "`spawn` รับเฉพาะการเรียกฟังก์ชันที่ผู้ใช้ประกาศโดยตรง (`spawn f(args...)`) เท่านั้น ไม่รองรับ intrinsic, method call, type cast หรือนิพจน์อื่น (`05-concurrency.md`)",
+        bad_example: "@scope {\n    t := spawn x\n}",
+        good_example: "@scope {\n    t := spawn compute(x)\n}",
     },
     ErrorExplanation {
         code: "E0300",

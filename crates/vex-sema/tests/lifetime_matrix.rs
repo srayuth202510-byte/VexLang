@@ -570,3 +570,49 @@ fn many_inout_calls_in_one_function_check_quickly() {
     let took = start.elapsed();
     assert!(took.as_secs() < 20, "took {took:?}");
 }
+
+/// แถวบังคับจาก `05-concurrency.md` §4.1 (`D-037`, `D-041`):
+/// `Task[T]`, `CancelToken` และค่าที่คืนจาก `t.join()` ต้องไม่หลุดอายุที่ปลอดภัย
+#[test]
+fn concurrency_scope_and_task_join_lifetimes() {
+    let cases = [
+        (
+            "task_return_escape",
+            "package main\nfunc f() i64 { return 1 }\nfunc bad() Task[i64] { @scope { t := spawn f()\n return t } }\n",
+            "package main\nfunc f() i64 { return 1 }\nfunc good() i64 { @scope { t := spawn f()\n return t.join() } }\n",
+        ),
+        (
+            "task_assign_escape",
+            "package main\nfunc f() i64 { return 1 }\nfunc main() { @scope { var out Task[i64] = spawn f()\n @scope { t := spawn f()\n out = t }\n _ = out.join() } }\n",
+            "package main\nfunc f() i64 { return 1 }\nfunc main() { var out i64 = 0\n @scope { t := spawn f()\n out = t.join() } }\n",
+        ),
+        (
+            "cancel_token_return_escape",
+            "package main\nfunc bad() CancelToken { @scope(tok) { return tok } }\n",
+            "package main\nfunc id(tok CancelToken) CancelToken { return tok }\nfunc good() { @scope(tok) { _ = id(tok) } }\n",
+        ),
+        (
+            "cancel_token_assign_escape",
+            "package main\nfunc main() { @scope(outer) { var out CancelToken = outer\n @scope(tok) { out = tok }\n _ = out } }\n",
+            "package main\nfunc main() { @scope(tok) { local := tok\n _ = local } }\n",
+        ),
+        (
+            "task_join_borrowed_arena_escape",
+            "package main\nfunc echo(s str) str { return s }\nfunc bad() str { @arena(1KB) { s := arena_str(\"in\")\n @scope { t := spawn echo(s)\n return t.join() } } }\n",
+            "package main\nfunc echo(s str) str { return s }\nfunc good(caller str) str { @scope { t := spawn echo(caller)\n return t.join() } }\n",
+        ),
+    ];
+
+    for (name, bad, good) in cases {
+        let bad_codes = codes(bad);
+        assert!(
+            bad_codes.contains(&"E0209"),
+            "{name}: expected E0209, got {bad_codes:?}"
+        );
+        let good_codes = codes(good);
+        assert!(
+            good_codes.is_empty(),
+            "{name}: safe pair failed with {good_codes:?}"
+        );
+    }
+}

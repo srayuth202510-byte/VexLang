@@ -14,6 +14,11 @@ extern fn clock_gettime(clock: c_int, out: *std.c.timespec) c_int;
 extern fn getline(line: *?[*]u8, cap: *usize, stream: *File) isize;
 extern fn feof(stream: *File) c_int;
 extern fn fflush(stream: *File) c_int;
+const Pthread = ?*anyopaque;
+const PthreadStart = *const fn (?*anyopaque) callconv(.c) ?*anyopaque;
+extern fn pthread_create(thread: *Pthread, attr: ?*const anyopaque, start: PthreadStart, arg: ?*anyopaque) c_int;
+extern fn pthread_join(thread: Pthread, retval: ?*?*anyopaque) c_int;
+extern fn pthread_exit(retval: ?*anyopaque) noreturn;
 /// `FILE` ของ C ใช้ร่วมกับโค้ดที่เรียกผ่าน `extern "C"` เพื่อให้ข้อมูลเข้าและออกเรียงตามลำดับ
 const File = opaque {};
 const is_mac = builtin.os.tag == .macos;
@@ -79,6 +84,7 @@ const Live = struct {
     destroy: *const fn (*Live) void,
 
     fn link(node: *Live) void {
+        node.prev = null;
         node.next = live;
         if (live) |head| head.prev = node;
         live = node;
@@ -86,6 +92,8 @@ const Live = struct {
     fn unlink(node: *Live) void {
         if (node.prev) |prev| prev.next = node.next else live = node.next;
         if (node.next) |after| after.prev = node.prev;
+        node.prev = null;
+        node.next = null;
     }
 };
 threadlocal var live: ?*Live = null;
@@ -1553,4 +1561,300 @@ export fn __vex_net_tcp_connect(_: ?[*]const u8, _: u64, out_p: *[*]const u8, ou
     const out: TextResult = .{ .ptr = out_p, .len = out_l };
     _ = out.err("network disabled in safe runtime");
     return -1;
+}
+
+// --- Phase 4 Structured Concurrency M1 (`@scope`, `spawn`, `Task[T]`, `D-041`) ---
+
+fn cloneBytes(bytes: []const u8) []u8 {
+    if (bytes.len == 0) return &.{};
+    const buf = alloc(u8, bytes.len) orelse return &.{};
+    @memcpy(buf, bytes);
+    return buf;
+}
+
+fn freeBytes(bytes: []u8) void {
+    if (bytes.len > 0) free(bytes.ptr);
+}
+
+/// สำเนา `Report` ของ child task ที่อยู่นานกว่า stack ของ child thread
+const OwnedReport = struct {
+    code: []u8,
+    en: []u8,
+    th: []u8,
+    file: []u8,
+    byte_start: u64,
+    byte_end: u64,
+    line: u32,
+    col: u32,
+    kind: Report.Kind,
+
+    fn clone(r: *const Report) OwnedReport {
+        return .{
+            .code = cloneBytes(r.code.get()),
+            .en = cloneBytes(r.en.get()),
+            .th = cloneBytes(r.th.get()),
+            .file = cloneBytes(r.file.get()),
+            .byte_start = r.byte_start,
+            .byte_end = r.byte_end,
+            .line = r.line,
+            .col = r.col,
+            .kind = r.kind,
+        };
+    }
+
+    fn asReport(o: *const OwnedReport) Report {
+        return .{
+            .code = .of(o.code),
+            .en = .of(o.en),
+            .th = .of(o.th),
+            .file = .of(o.file),
+            .byte_start = o.byte_start,
+            .byte_end = o.byte_end,
+            .line = o.line,
+            .col = o.col,
+            .kind = o.kind,
+        };
+    }
+
+    fn deinit(o: *OwnedReport) void {
+        freeBytes(o.code);
+        freeBytes(o.en);
+        freeBytes(o.th);
+        freeBytes(o.file);
+        o.code = &.{};
+        o.en = &.{};
+        o.th = &.{};
+        o.file = &.{};
+    }
+};
+
+const ThunkFn = *const fn (?*anyopaque) callconv(.c) void;
+
+const Scope = struct {
+    live: Live = .{ .destroy = destroy },
+    cancelled: std.atomic.Value(bool) = .init(false),
+    /// 0 = ไม่มี panic, 1 = child แรกกำลังเขียนรายงาน, 2 = รายงานพร้อมอ่าน
+    panic_state: std.atomic.Value(u8) = .init(0),
+    first_panic: OwnedReport = undefined,
+    tasks: ?*Task = null,
+    exited: bool = false,
+    parent_receiver: ?Receiver,
+    parent_thai: bool,
+    parent_trace_arena: bool,
+    parent_testing: bool,
+
+    fn destroy(node: *Live) void {
+        const s: *Scope = @fieldParentPtr("live", node);
+        node.unlink();
+        finishScope(s, true, false);
+        if (s.panic_state.load(.acquire) == 2) {
+            s.first_panic.deinit();
+            s.panic_state.store(0, .release);
+        }
+        free(s);
+    }
+};
+
+const Task = struct {
+    next: ?*Task = null,
+    scope: *Scope,
+    thunk: ThunkFn,
+    drop_result_thunk: ?ThunkFn,
+    payload: ?[*]u8,
+    result_offset: usize,
+    result_size: usize,
+    thread: Pthread = null,
+    has_thread: bool = false,
+    joined: bool = false,
+    completed_ok: std.atomic.Value(bool) = .init(false),
+};
+
+threadlocal var child_scope: ?*Scope = null;
+
+fn childReportReceiver(r: *const Report) callconv(.c) void {
+    stopped = true;
+    const scope = child_scope orelse return;
+    scope.cancelled.store(true, .release);
+    if (scope.panic_state.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) {
+        scope.first_panic = OwnedReport.clone(r);
+        scope.panic_state.store(2, .release);
+    }
+    // โหมด AOT มี `unreachable` หลัง `__vex_panic` จึงต้องคืนหน่วยความจำ/wipe แล้วจบเฉพาะ thread นี้
+    if (scope.parent_receiver == null) {
+        child_scope = null;
+        __vex_rt_cleanup();
+        pthread_exit(null);
+    }
+}
+
+fn taskTrampoline(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const task: *Task = @ptrCast(@alignCast(raw orelse return null));
+    __vex_rt_begin(
+        childReportReceiver,
+        @intFromBool(task.scope.parent_thai),
+        @intFromBool(task.scope.parent_trace_arena),
+        @intFromBool(task.scope.parent_testing),
+    );
+    child_scope = task.scope;
+    task.thunk(task.payload);
+    if (!stopped) task.completed_ok.store(true, .release);
+    child_scope = null;
+    __vex_rt_cleanup();
+    return null;
+}
+
+fn containerLiveNode(ptr: ?*anyopaque, kind: u8) ?*Live {
+    const raw = ptr orelse return null;
+    return switch (kind) {
+        0 => &@as(*Vec, @ptrCast(@alignCast(raw))).live,
+        1 => &@as(*Map, @ptrCast(@alignCast(raw))).live,
+        2 => &@as(*SlotMap, @ptrCast(@alignCast(raw))).live,
+        else => null,
+    };
+}
+
+/// แยก `Live` node ของ container (`0=Vec, 1=Map, 2=SlotMap`) ออกจาก `threadlocal var live` ก่อนโอนข้าม thread (`D-041`)
+export fn __vex_live_detach(ptr: ?*anyopaque, kind: u8) void {
+    const node = containerLiveNode(ptr, kind) orelse return;
+    node.unlink();
+}
+
+/// แนบ `Live` node ของ container เข้า `threadlocal var live` ของ thread ผู้รับ (`D-041`)
+export fn __vex_live_attach(ptr: ?*anyopaque, kind: u8) void {
+    const node = containerLiveNode(ptr, kind) orelse return;
+    node.link();
+}
+
+export fn __vex_scope_enter() ?*Scope {
+    const mem = alloc(Scope, 1) orelse return null;
+    const s = &mem[0];
+    s.* = .{
+        .parent_receiver = receiver,
+        .parent_thai = thai,
+        .parent_trace_arena = trace_arena,
+        .parent_testing = testing,
+    };
+    s.live.link();
+    return s;
+}
+
+export fn __vex_task_spawn(
+    scope: ?*Scope,
+    thunk: ?ThunkFn,
+    drop_thunk: ?ThunkFn,
+    payload: ?[*]const u8,
+    payload_len: u64,
+    result_offset: u64,
+    result_size: u64,
+) ?*Task {
+    const s = scope orelse return null;
+    const fn_ptr = thunk orelse return null;
+    const plen = std.math.cast(usize, payload_len) orelse return null;
+    const roff = std.math.cast(usize, result_offset) orelse return null;
+    const rsz = std.math.cast(usize, result_size) orelse return null;
+    if (roff + rsz > plen) return null;
+
+    var buf: ?[*]u8 = null;
+    if (plen > 0) {
+        const slice = alloc(u8, plen) orelse return null;
+        if (payload) |src| {
+            @memcpy(slice, src[0..plen]);
+        } else {
+            @memset(slice, 0);
+        }
+        buf = slice.ptr;
+    }
+
+    const mem = alloc(Task, 1) orelse {
+        if (buf) |p| free(p);
+        return null;
+    };
+    const t = &mem[0];
+    t.* = .{
+        .scope = s,
+        .thunk = fn_ptr,
+        .drop_result_thunk = drop_thunk,
+        .payload = buf,
+        .result_offset = roff,
+        .result_size = rsz,
+    };
+    if (pthread_create(&t.thread, null, taskTrampoline, t) != 0) {
+        if (buf) |p| free(p);
+        free(t);
+        return null;
+    }
+    t.has_thread = true;
+    t.next = s.tasks;
+    s.tasks = t;
+    return t;
+}
+
+fn finishScope(s: *Scope, early: bool, report_panic: bool) void {
+    if (s.exited) return;
+    s.exited = true;
+    if (early) s.cancelled.store(true, .release);
+
+    var cur = s.tasks;
+    s.tasks = null;
+    while (cur) |t| {
+        const next_task = t.next;
+        if (!t.joined) {
+            if (t.has_thread) {
+                _ = pthread_join(t.thread, null);
+                t.has_thread = false;
+            }
+            t.joined = true;
+            if (t.completed_ok.load(.acquire)) {
+                if (t.drop_result_thunk) |drop_fn| {
+                    drop_fn(t.payload);
+                }
+            }
+        }
+        if (t.payload) |p| free(p);
+        free(t);
+        cur = next_task;
+    }
+
+    if (report_panic and s.panic_state.load(.acquire) == 2) {
+        const rep = s.first_panic.asReport();
+        stop(rep);
+        s.first_panic.deinit();
+        s.panic_state.store(0, .release);
+    }
+}
+
+export fn __vex_task_join(task: ?*Task, result_out: ?[*]u8, result_size: u64) void {
+    const t = task orelse return;
+    if (!t.joined) {
+        if (t.has_thread) {
+            _ = pthread_join(t.thread, null);
+            t.has_thread = false;
+        }
+        t.joined = true;
+    }
+    if (!t.completed_ok.load(.acquire)) {
+        if (t.scope.panic_state.load(.acquire) == 2) {
+            finishScope(t.scope, true, true);
+        }
+        return;
+    }
+    const rsz = std.math.cast(usize, result_size) orelse return;
+    if (rsz > 0 and rsz <= t.result_size) {
+        if (result_out) |dst| {
+            if (t.payload) |src| {
+                @memcpy(dst[0..rsz], src[t.result_offset..][0..rsz]);
+            }
+        }
+    }
+}
+
+export fn __vex_scope_exit(scope: ?*Scope, early: u8) void {
+    const s = scope orelse return;
+    s.live.unlink();
+    finishScope(s, early != 0, true);
+    if (s.panic_state.load(.acquire) == 2) {
+        s.first_panic.deinit();
+        s.panic_state.store(0, .release);
+    }
+    free(s);
 }

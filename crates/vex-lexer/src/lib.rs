@@ -1286,4 +1286,17 @@ pub func main() {
                 .any(|t| t.kind == TokenKind::StrLit("สวัสดี".to_string()))
         );
     }
+
+    #[test]
+    fn spawn_is_keyword_and_scope_stays_ident() {
+        let tokens = tokenize("conc.vex", "@scope { t := spawn work(scope) }").unwrap();
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::KwSpawn));
+        assert_eq!(
+            tokens
+                .iter()
+                .filter(|t| t.kind == TokenKind::Ident("scope".to_string()))
+                .count(),
+            2
+        );
+    }
 }

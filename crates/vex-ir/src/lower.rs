@@ -12,10 +12,10 @@ use vex_parser::{
 use vex_sema::{BuildProfile, FuncSig, Type, TypedAst, is_place_expr};
 
 use crate::ir::{
-    BinOpKind, BlockId, CmpOp, EnumId, ExternId, FuncId, IrBlock, IrEnum, IrEnumVariant,
-    IrExternFn, IrField, IrFunction, IrInst, IrInstKind, IrLocalSlot, IrParam, IrResult, IrStruct,
-    IrTerminator, IrType, OverflowMode, RawIrModule, ResultId, SlotId, StringId, StructId, ValueId,
-    align_up,
+    BinOpKind, BlockId, CmpOp, ContainerKind, EnumId, ExternId, FuncId, IrBlock, IrEnum,
+    IrEnumVariant, IrExternFn, IrField, IrFunction, IrInst, IrInstKind, IrLocalSlot, IrParam,
+    IrResult, IrStruct, IrTerminator, IrType, OverflowMode, RawIrModule, ResultId, SlotId,
+    StringId, StructId, ValueId, align_up,
 };
 
 /// แปลง `TypedAst` เป็น `RawIrModule` (คืน `Err` แบบ fail-closed หากพบสภาพไม่คาดคิด)
@@ -366,6 +366,26 @@ impl ModuleLowerer {
         }
     }
 
+    /// จอง `FuncId` ใหม่สำหรับ thunk ของ `spawn` (`D-041`)
+    fn alloc_thunk_func(&mut self, prefix: &str, span: &Span) -> FuncId {
+        let id = FuncId(self.functions.len() as u32);
+        self.functions.push(IrFunction {
+            id,
+            name: format!("{prefix}_{}", id.0),
+            params: vec![IrParam {
+                name: "ctx".to_string(),
+                ty: IrType::Ptr,
+                val: ValueId(0),
+                span: span.clone(),
+            }],
+            ret: IrType::Void,
+            slots: Vec::new(),
+            blocks: Vec::new(),
+            span: span.clone(),
+        });
+        id
+    }
+
     /// แปลงเนื้อหาฟังก์ชันหนึ่งตัวเป็น basic blocks, local slots และ cleanup scopes
     fn lower_func_body(&mut self, func: &FuncDecl) {
         let Some(&func_id) = self.func_ids.get(&func.name) else {
@@ -395,6 +415,7 @@ impl ModuleLowerer {
             cur_bb: BlockId(0),
             scopes: Vec::new(),
             cleanup_scopes: Vec::new(),
+            scope_handles: Vec::new(),
             arena_handles: Vec::new(),
             arena_zero_flags: Vec::new(),
             next_region_id: 0,
@@ -533,9 +554,10 @@ struct ArenaScopeInfo {
     span: Span,
 }
 
-/// รายการทรัพยากรที่ต้องคืนเมื่อจบ scope ตามลำดับ `defer` → `owned` → `arena` (`D-013`)
+/// รายการทรัพยากรที่ต้องคืนเมื่อจบ scope ตามลำดับ `scope_exit` → `defer` → `owned` → `arena` (`D-013`, `D-041`)
 #[derive(Debug, Clone, Default)]
 struct ScopeCleanup {
+    scope: Option<(ValueId, Span)>,
     defers: Vec<DeferBody>,
     /// ตัวแปรที่เป็นเจ้าของ container ตามลำดับประกาศ (คืนแบบ LIFO หลัง `defer` และก่อน `ArenaExit`)
     owned: Vec<OwnedSlot>,
@@ -550,8 +572,9 @@ struct FnLowerer<'m> {
     blocks: Vec<IrBlock>,
     cur_bb: BlockId,
     scopes: Vec<BTreeMap<String, LocalVar>>,
-    /// stack ของ cleanup (`defer` LIFO → `SlotMapFree` → `@arena` exit) แยกตาม lexical scope (`D-013`)
+    /// stack ของ cleanup (`scope` → `defer` LIFO → `owned` → `@arena` exit) แยกตาม lexical scope (`D-013`, `D-041`)
     cleanup_scopes: Vec<ScopeCleanup>,
+    scope_handles: Vec<ValueId>,
     arena_handles: Vec<ValueId>,
     arena_zero_flags: Vec<bool>,
     next_region_id: u32,
@@ -653,14 +676,14 @@ impl<'m> FnLowerer<'m> {
         let _ = self.cleanup_scopes.pop();
     }
 
-    /// รัน cleanup (`defer` LIFO ก่อน แล้วค่อย `ArenaExit`) ของ scope ปัจจุบัน
+    /// รัน cleanup (`scope` → `defer` LIFO → `owned` → `ArenaExit`) ของ scope ปัจจุบัน
     fn emit_top_scope_defers(&mut self) {
         if let Some(top) = self.cleanup_scopes.last().cloned() {
-            self.emit_scope_cleanup(&top);
+            self.emit_scope_cleanup(&top, false);
         }
     }
 
-    /// รัน cleanup ของทุก scope ตั้งแต่ชั้นในสุดลงไปจนถึง `target_depth` (`D-013`)
+    /// รัน cleanup ของทุก scope ตั้งแต่ชั้นในสุดลงไปจนถึง `target_depth` (`D-013`, `D-041`)
     fn emit_defers_down_to(&mut self, target_depth: usize) {
         let snapshot: Vec<ScopeCleanup> = self
             .cleanup_scopes
@@ -669,12 +692,24 @@ impl<'m> FnLowerer<'m> {
             .cloned()
             .collect();
         for scope in snapshot.into_iter().rev() {
-            self.emit_scope_cleanup(&scope);
+            self.emit_scope_cleanup(&scope, true);
         }
     }
 
-    /// ปล่อยคำสั่ง cleanup ทั้งหมด (`defer` → `owned` → `arena`) ของ scope หนึ่ง
-    fn emit_scope_cleanup(&mut self, scope: &ScopeCleanup) {
+    /// ปล่อยคำสั่ง cleanup ทั้งหมด (`scope` → `defer` → `owned` → `arena`) ของ scope หนึ่ง
+    fn emit_scope_cleanup(&mut self, scope: &ScopeCleanup, early: bool) {
+        // ขั้นที่ 0: หากเป็น `@scope` ต้อง join ทุก task ให้จบก่อนรัน `defer`/`@arena` (`05-concurrency.md` §5.1)
+        if let Some((scope_handle, ref span)) = scope.scope
+            && !self.is_terminated()
+        {
+            self.emit_void(
+                IrInstKind::ScopeExit {
+                    scope: scope_handle,
+                    early,
+                },
+                span.clone(),
+            );
+        }
         // ขั้นที่ 1: รัน defer แบบ LIFO (ระหว่างนี้ SlotMap และ @arena ของ scope ยังมีชีวิตอยู่)
         self.emit_defer_list_lifo(&scope.defers);
         // ขั้นที่ 2: คืน/zero-wipe container ที่ scope นี้เป็นเจ้าของแบบ LIFO
@@ -987,6 +1022,140 @@ impl<'m> FnLowerer<'m> {
                                 span.clone(),
                             );
                             fl.emit_drop_value(f_val, f_ty, span);
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// แยก (`attach=false`) หรือแนบ (`attach=true`) `Live` node ของ container ทั้งหมดใน `val` ข้าม thread (`D-041`)
+    fn emit_live_transfer_value(&mut self, val: ValueId, ty: &Type, attach: bool, span: &Span) {
+        if !self.owns_container(ty) {
+            return;
+        }
+        match ty {
+            Type::Vec(_) => {
+                self.emit_void(
+                    IrInstKind::LiveTransfer {
+                        ptr: val,
+                        kind: ContainerKind::Vec,
+                        attach,
+                    },
+                    span.clone(),
+                );
+            }
+            Type::Map { .. } => {
+                self.emit_void(
+                    IrInstKind::LiveTransfer {
+                        ptr: val,
+                        kind: ContainerKind::Map,
+                        attach,
+                    },
+                    span.clone(),
+                );
+            }
+            Type::SlotMap(_) => {
+                self.emit_void(
+                    IrInstKind::LiveTransfer {
+                        ptr: val,
+                        kind: ContainerKind::SlotMap,
+                        attach,
+                    },
+                    span.clone(),
+                );
+            }
+            Type::Struct(name) => {
+                let (Some(&struct_id), Some(info)) = (
+                    self.module.struct_ids.get(name),
+                    self.module.ast_structs.get(name).cloned(),
+                ) else {
+                    return;
+                };
+                for (idx, field) in info.fields.iter().enumerate() {
+                    if !self.owns_container(&field.ty) {
+                        continue;
+                    }
+                    let Some(f_ir) = self.module.sema_to_ir(&field.ty, span) else {
+                        return;
+                    };
+                    let f_val = self.emit_val(
+                        f_ir,
+                        IrInstKind::FieldGet {
+                            base: val,
+                            struct_id,
+                            field_idx: idx as u32,
+                        },
+                        span.clone(),
+                    );
+                    self.emit_live_transfer_value(f_val, &field.ty, attach, span);
+                }
+            }
+            Type::Result { ok, err } => {
+                let Some(IrType::Result(result_id)) = self.module.sema_to_ir(ty, span) else {
+                    return;
+                };
+                let tag = self.emit_val(
+                    IrType::U8,
+                    IrInstKind::ResultTag { val, result_id },
+                    span.clone(),
+                );
+                for (tag_val, side) in [(0, ok), (1, err)] {
+                    if !self.owns_container(side) {
+                        continue;
+                    }
+                    let Some(side_ir) = self.module.sema_to_ir(side, span) else {
+                        return;
+                    };
+                    let kind = if tag_val == 0 {
+                        IrInstKind::ResultUnwrapOk { val, result_id }
+                    } else {
+                        IrInstKind::ResultUnwrapErr { val, result_id }
+                    };
+                    let is_side = self.emit_tag_eq(tag, IrType::U8, tag_val, span);
+                    self.emit_when(is_side, span, |fl| {
+                        let payload = fl.emit_val(side_ir, kind, span.clone());
+                        fl.emit_live_transfer_value(payload, side, attach, span);
+                    });
+                }
+            }
+            Type::Enum(name) => {
+                let (Some(&enum_id), Some(info)) = (
+                    self.module.enum_ids.get(name),
+                    self.module.ast_enums.get(name).cloned(),
+                ) else {
+                    return;
+                };
+                let tag = self.emit_val(
+                    IrType::U32,
+                    IrInstKind::EnumTag { val, enum_id },
+                    span.clone(),
+                );
+                for (v_idx, variant) in info.variants.iter().enumerate() {
+                    if !variant.fields.iter().any(|t| self.owns_container(t)) {
+                        continue;
+                    }
+                    let is_variant = self.emit_tag_eq(tag, IrType::U32, v_idx as u32, span);
+                    self.emit_when(is_variant, span, |fl| {
+                        for (f_idx, f_ty) in variant.fields.iter().enumerate() {
+                            if !fl.owns_container(f_ty) {
+                                continue;
+                            }
+                            let Some(f_ir) = fl.module.sema_to_ir(f_ty, span) else {
+                                return;
+                            };
+                            let f_val = fl.emit_val(
+                                f_ir,
+                                IrInstKind::EnumFieldGet {
+                                    val,
+                                    enum_id,
+                                    variant: v_idx as u32,
+                                    field_idx: f_idx as u32,
+                                },
+                                span.clone(),
+                            );
+                            fl.emit_live_transfer_value(f_val, f_ty, attach, span);
                         }
                     });
                 }
@@ -1589,6 +1758,48 @@ impl<'m> FnLowerer<'m> {
                 }
             }
             Stmt::Unsafe { body, .. } => self.lower_block(body, true),
+            Stmt::Scope { token, body, span } => {
+                let scope_handle = self.emit_val(IrType::Ptr, IrInstKind::ScopeEnter, span.clone());
+                self.scope_handles.push(scope_handle);
+                self.scopes.push(BTreeMap::new());
+                self.cleanup_scopes.push(ScopeCleanup {
+                    scope: Some((scope_handle, span.clone())),
+                    defers: Vec::new(),
+                    owned: Vec::new(),
+                    arena: None,
+                });
+                if let Some(tok_name) = token {
+                    let slot = self.new_slot(tok_name, IrType::Ptr, span);
+                    let ptr =
+                        self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
+                    self.emit_void(
+                        IrInstKind::Store {
+                            ptr,
+                            val: scope_handle,
+                            ty: IrType::Ptr,
+                        },
+                        span.clone(),
+                    );
+                    if let Some(top) = self.scopes.last_mut() {
+                        top.insert(
+                            tok_name.clone(),
+                            LocalVar {
+                                slot,
+                                sema_ty: Type::CancelToken,
+                                ir_ty: IrType::Ptr,
+                                is_indirect: false,
+                                drop_flag: None,
+                            },
+                        );
+                    }
+                }
+                self.lower_block(body, false);
+                if !self.is_terminated() {
+                    self.emit_top_scope_defers();
+                }
+                self.pop_scope();
+                let _ = self.scope_handles.pop();
+            }
             Stmt::Arena {
                 size,
                 zero_on_free,
@@ -1614,6 +1825,7 @@ impl<'m> FnLowerer<'m> {
                 );
                 self.scopes.push(BTreeMap::new());
                 self.cleanup_scopes.push(ScopeCleanup {
+                    scope: None,
                     defers: Vec::new(),
                     owned: Vec::new(),
                     arena: Some(ArenaScopeInfo {
@@ -2114,6 +2326,10 @@ impl<'m> FnLowerer<'m> {
             vex_parser::TypeKind::Handle(elem) => self
                 .resolve_ast_type(elem)
                 .map(|t| Type::Handle(Box::new(t))),
+            vex_parser::TypeKind::Task(elem) => {
+                self.resolve_ast_type(elem).map(|t| Type::Task(Box::new(t)))
+            }
+            vex_parser::TypeKind::CancelToken => Some(Type::CancelToken),
         }
     }
 
@@ -2329,6 +2545,7 @@ impl<'m> FnLowerer<'m> {
                 self.lower_binary(*op, lhs, rhs, expected, &expr.span)
             }
             ExprKind::Call { callee, args } => self.lower_call(callee, args, expected, &expr.span),
+            ExprKind::Spawn { expr: inner } => self.lower_spawn(inner, &expr.span),
             ExprKind::Dbg { expr: inner } => {
                 let (val, sema_ty, ir_ty) = self.lower_expr(inner, expected)?;
                 // เก็บข้อความนิพจน์ต้นฉบับ (ตำแหน่งไฟล์/บรรทัด/คอลัมน์อยู่ใน inst.span แล้ว)
@@ -3474,6 +3691,322 @@ impl<'m> FnLowerer<'m> {
         Some(())
     }
 
+    /// lower `spawn f(args...)` เป็น `StackAlloc` payload + thunk + `TaskSpawn` (`D-041`)
+    fn lower_spawn(&mut self, inner: &Expr, span: &Span) -> Option<(ValueId, Type, IrType)> {
+        let Some(&scope_handle) = self.scope_handles.last() else {
+            self.module.emit(
+                span,
+                "`spawn` lowered outside `@scope`",
+                "พบ `spawn` นอกบล็อก `@scope` ระหว่าง IR lowering",
+            );
+            return None;
+        };
+        let ExprKind::Call { callee, args } = &inner.kind else {
+            self.module.emit(
+                span,
+                "`spawn` requires a direct function call",
+                "`spawn` ต้องเรียกฟังก์ชันโดยตรง",
+            );
+            return None;
+        };
+        let ExprKind::Ident(fn_name) = &callee.kind else {
+            self.module.emit(
+                span,
+                "`spawn` requires a direct user function identifier",
+                "`spawn` ต้องเรียกชื่อฟังก์ชันของผู้ใช้โดยตรง",
+            );
+            return None;
+        };
+        let (&callee_id, sig) = (
+            self.module.func_ids.get(fn_name)?,
+            self.module.ast_funcs.get(fn_name)?.clone(),
+        );
+        let ret_ir = self.module.sema_to_ir(&sig.ret, span)?;
+
+        // คำนวณ layout ของ packed payload: [args..., result]
+        let mut cursor = 0u32;
+        let mut max_align = 8u32;
+        let mut arg_layouts: Vec<(u32, IrType, Type, ParamMode, u32)> =
+            Vec::with_capacity(sig.params.len());
+        for (p_sema, &mode) in sig.params.iter().zip(sig.param_modes.iter()) {
+            let stored_ir = if mode == ParamMode::Inout {
+                IrType::Ptr
+            } else {
+                self.module.sema_to_ir(p_sema, span)?
+            };
+            let (sz, al) = stored_ir.size_and_align_with(
+                &self.module.structs,
+                &self.module.results,
+                &self.module.enums,
+            );
+            let align = al.max(1);
+            max_align = max_align.max(align);
+            let off = align_up(cursor, align);
+            cursor = off.saturating_add(sz);
+            arg_layouts.push((off, stored_ir, p_sema.clone(), mode, sz));
+        }
+
+        let (res_sz, res_al) = ret_ir.size_and_align_with(
+            &self.module.structs,
+            &self.module.results,
+            &self.module.enums,
+        );
+        let result_offset = if res_sz > 0 {
+            let align = res_al.max(1);
+            max_align = max_align.max(align);
+            align_up(cursor, align)
+        } else {
+            cursor
+        };
+        let payload_len = align_up(result_offset.saturating_add(res_sz), 8).max(8);
+
+        let payload_ptr = self.emit_val(
+            IrType::Ptr,
+            IrInstKind::StackAlloc {
+                size: payload_len,
+                align: max_align,
+            },
+            span.clone(),
+        );
+
+        for (arg, (off, stored_ir, p_sema, mode, sz)) in args.iter().zip(arg_layouts.iter()) {
+            if *sz == 0 {
+                continue;
+            }
+            let field_ptr = if *off == 0 {
+                payload_ptr
+            } else {
+                self.emit_val(
+                    IrType::Ptr,
+                    IrInstKind::PtrOffset {
+                        base: payload_ptr,
+                        offset: *off,
+                    },
+                    arg.span.clone(),
+                )
+            };
+            if *mode == ParamMode::Inout {
+                let (addr, _, _) = self.lower_place_addr(&arg.expr)?;
+                self.emit_void(
+                    IrInstKind::Store {
+                        ptr: field_ptr,
+                        val: addr,
+                        ty: IrType::Ptr,
+                    },
+                    arg.span.clone(),
+                );
+            } else {
+                let (val, _, _) = self.lower_expr(&arg.expr, Some(p_sema))?;
+                if *mode == ParamMode::Move && self.owns_container(p_sema) {
+                    self.mark_moved(&arg.expr, &arg.span);
+                    self.emit_live_transfer_value(val, p_sema, false, &arg.span);
+                }
+                self.emit_void(
+                    IrInstKind::Store {
+                        ptr: field_ptr,
+                        val,
+                        ty: *stored_ir,
+                    },
+                    arg.span.clone(),
+                );
+            }
+        }
+
+        // สังเคราะห์ thunk `__vex_spawn_thunk_N(ctx: ptr) -> void`
+        let thunk_id = self.module.alloc_thunk_func("__vex_spawn_thunk", span);
+        {
+            let mut tl = FnLowerer {
+                module: self.module,
+                next_val: 1,
+                slots: Vec::new(),
+                blocks: Vec::new(),
+                cur_bb: BlockId(0),
+                scopes: Vec::new(),
+                cleanup_scopes: Vec::new(),
+                scope_handles: Vec::new(),
+                arena_handles: Vec::new(),
+                arena_zero_flags: Vec::new(),
+                next_region_id: 0,
+                loop_stack: Vec::new(),
+                temps: Vec::new(),
+                ret_sema: Type::Void,
+                ret_ir: IrType::Void,
+                ensures: Vec::new(),
+            };
+            let entry = tl.new_block();
+            tl.cur_bb = entry;
+            let ctx_val = ValueId(0);
+            let mut call_args = Vec::with_capacity(arg_layouts.len());
+            for (off, stored_ir, p_sema, mode, sz) in &arg_layouts {
+                let field_ptr = if *off == 0 {
+                    ctx_val
+                } else {
+                    tl.emit_val(
+                        IrType::Ptr,
+                        IrInstKind::PtrOffset {
+                            base: ctx_val,
+                            offset: *off,
+                        },
+                        span.clone(),
+                    )
+                };
+                let loaded = if *sz == 0 {
+                    continue;
+                } else if *mode != ParamMode::Inout
+                    && matches!(
+                        stored_ir,
+                        IrType::Struct(_) | IrType::Result(_) | IrType::Enum(_)
+                    )
+                {
+                    field_ptr
+                } else {
+                    tl.emit_val(
+                        *stored_ir,
+                        IrInstKind::Load {
+                            ptr: field_ptr,
+                            ty: *stored_ir,
+                        },
+                        span.clone(),
+                    )
+                };
+                if *mode == ParamMode::Move && tl.owns_container(p_sema) {
+                    tl.emit_live_transfer_value(loaded, p_sema, true, span);
+                }
+                call_args.push(loaded);
+            }
+            if ret_ir == IrType::Void {
+                tl.emit_void(
+                    IrInstKind::Call {
+                        func_id: callee_id,
+                        args: call_args,
+                    },
+                    span.clone(),
+                );
+            } else {
+                let res = tl.emit_val(
+                    ret_ir,
+                    IrInstKind::Call {
+                        func_id: callee_id,
+                        args: call_args,
+                    },
+                    span.clone(),
+                );
+                if tl.owns_container(&sig.ret) {
+                    tl.emit_live_transfer_value(res, &sig.ret, false, span);
+                }
+                if res_sz > 0 {
+                    let res_ptr = if result_offset == 0 {
+                        ctx_val
+                    } else {
+                        tl.emit_val(
+                            IrType::Ptr,
+                            IrInstKind::PtrOffset {
+                                base: ctx_val,
+                                offset: result_offset,
+                            },
+                            span.clone(),
+                        )
+                    };
+                    tl.emit_void(
+                        IrInstKind::Store {
+                            ptr: res_ptr,
+                            val: res,
+                            ty: ret_ir,
+                        },
+                        span.clone(),
+                    );
+                }
+            }
+            tl.terminate(IrTerminator::Ret {
+                value: None,
+                span: span.clone(),
+            });
+            let f = &mut tl.module.functions[thunk_id.0 as usize];
+            f.slots = tl.slots;
+            f.blocks = tl.blocks;
+        }
+
+        // ถ้าผลลัพธ์เป็น owned container ให้สร้าง `drop_thunk` สำหรับกรณีจบ `@scope` โดยไม่ได้เรียก `.join()`
+        let drop_thunk_func = if self.owns_container(&sig.ret) && res_sz > 0 {
+            let drop_id = self.module.alloc_thunk_func("__vex_drop_thunk", span);
+            let mut dl = FnLowerer {
+                module: self.module,
+                next_val: 1,
+                slots: Vec::new(),
+                blocks: Vec::new(),
+                cur_bb: BlockId(0),
+                scopes: Vec::new(),
+                cleanup_scopes: Vec::new(),
+                scope_handles: Vec::new(),
+                arena_handles: Vec::new(),
+                arena_zero_flags: Vec::new(),
+                next_region_id: 0,
+                loop_stack: Vec::new(),
+                temps: Vec::new(),
+                ret_sema: Type::Void,
+                ret_ir: IrType::Void,
+                ensures: Vec::new(),
+            };
+            let entry = dl.new_block();
+            dl.cur_bb = entry;
+            let ctx_val = ValueId(0);
+            let res_ptr = if result_offset == 0 {
+                ctx_val
+            } else {
+                dl.emit_val(
+                    IrType::Ptr,
+                    IrInstKind::PtrOffset {
+                        base: ctx_val,
+                        offset: result_offset,
+                    },
+                    span.clone(),
+                )
+            };
+            let res_val = if matches!(
+                ret_ir,
+                IrType::Struct(_) | IrType::Result(_) | IrType::Enum(_)
+            ) {
+                res_ptr
+            } else {
+                dl.emit_val(
+                    ret_ir,
+                    IrInstKind::Load {
+                        ptr: res_ptr,
+                        ty: ret_ir,
+                    },
+                    span.clone(),
+                )
+            };
+            dl.emit_live_transfer_value(res_val, &sig.ret, true, span);
+            dl.emit_drop_value(res_val, &sig.ret, span);
+            dl.terminate(IrTerminator::Ret {
+                value: None,
+                span: span.clone(),
+            });
+            let f = &mut dl.module.functions[drop_id.0 as usize];
+            f.slots = dl.slots;
+            f.blocks = dl.blocks;
+            Some(drop_id)
+        } else {
+            None
+        };
+
+        let task_val = self.emit_val(
+            IrType::Ptr,
+            IrInstKind::TaskSpawn {
+                scope: scope_handle,
+                thunk_func: thunk_id,
+                drop_thunk_func,
+                payload_ptr,
+                payload_len,
+                result_offset,
+                result_size: res_sz,
+            },
+            span.clone(),
+        );
+        Some((task_val, Type::Task(Box::new(sig.ret)), IrType::Ptr))
+    }
+
     /// lower method call ของ `testing.T`, `SlotMap[T]`, `Vec[T]` และ `Map[K, V]`
     fn lower_slotmap_method(
         &mut self,
@@ -3484,6 +4017,57 @@ impl<'m> FnLowerer<'m> {
     ) -> Option<(ValueId, Type, IrType)> {
         let (map_val, map_sema, _) = self.lower_expr(base, None)?;
         self.hold_temp(base, map_val, &map_sema);
+        if let Type::Task(ref inner_sema) = map_sema
+            && method == "join"
+        {
+            let inner_sema = (**inner_sema).clone();
+            let inner_ir = self.module.sema_to_ir(&inner_sema, span)?;
+            let (res_sz, res_al) = inner_ir.size_and_align_with(
+                &self.module.structs,
+                &self.module.results,
+                &self.module.enums,
+            );
+            let out_buf = if res_sz > 0 {
+                Some(self.emit_val(
+                    IrType::Ptr,
+                    IrInstKind::StackAlloc {
+                        size: res_sz,
+                        align: res_al.max(1),
+                    },
+                    span.clone(),
+                ))
+            } else {
+                None
+            };
+            self.emit_void(
+                IrInstKind::TaskJoin {
+                    task: map_val,
+                    result_ptr: out_buf,
+                    result_size: res_sz,
+                },
+                span.clone(),
+            );
+            if res_sz == 0 || inner_ir == IrType::Void {
+                return None;
+            }
+            let ptr = out_buf?;
+            let val = if matches!(
+                inner_ir,
+                IrType::Struct(_) | IrType::Result(_) | IrType::Enum(_)
+            ) {
+                ptr
+            } else {
+                self.emit_val(
+                    inner_ir,
+                    IrInstKind::Load { ptr, ty: inner_ir },
+                    span.clone(),
+                )
+            };
+            if self.owns_container(&inner_sema) {
+                self.emit_live_transfer_value(val, &inner_sema, true, span);
+            }
+            return Some((val, inner_sema, inner_ir));
+        }
         if map_sema == Type::TestingT {
             match method {
                 "Fail" => {
@@ -3804,6 +4388,7 @@ fn format_expr_label(expr: &Expr) -> String {
             format!("{}({arg_text})", format_expr_label(callee))
         }
         ExprKind::Dbg { expr: inner } => format!("dbg({})", format_expr_label(inner)),
+        ExprKind::Spawn { expr: inner } => format!("spawn {}", format_expr_label(inner)),
         ExprKind::Field { base, name } => format!("{}.{name}", format_expr_label(base)),
         ExprKind::Try { expr: inner } => format!("{}?", format_expr_label(inner)),
         ExprKind::Slice { base, start, end } => {

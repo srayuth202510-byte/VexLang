@@ -60,6 +60,12 @@ fn is_small_leaf(func: &IrFunction) -> bool {
                 IrInstKind::Call { .. }
                     | IrInstKind::ArenaEnter { .. }
                     | IrInstKind::TraceEvent { .. }
+                    | IrInstKind::ScopeEnter
+                    | IrInstKind::ScopeExit { .. }
+                    | IrInstKind::TaskSpawn { .. }
+                    | IrInstKind::TaskJoin { .. }
+                    | IrInstKind::LiveTransfer { .. }
+                    | IrInstKind::StackAlloc { .. }
             )
         })
 }

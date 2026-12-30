@@ -142,6 +142,7 @@ fn is_unary_prev(kind: &TokenKind) -> bool {
                 | TokenKind::KwDefer
                 | TokenKind::KwUnsafe
                 | TokenKind::KwElse
+                | TokenKind::KwSpawn
         )
 }
 
@@ -180,6 +181,7 @@ fn is_word_like(kind: &TokenKind) -> bool {
             | TokenKind::KwUse
             | TokenKind::KwEnum
             | TokenKind::KwMatch
+            | TokenKind::KwSpawn
             | TokenKind::Ident(_)
             | TokenKind::IntLit(_)
             | TokenKind::UnitLit { .. }
@@ -787,5 +789,27 @@ pub func คำนวณ(x i64) i64 {
 
         let bad_utf8 = [0xffu8, 0xfe, 0xfd];
         assert!(format_source("bad.vex", &bad_utf8).is_err());
+    }
+
+    #[test]
+    fn formats_scope_and_spawn_idempotently() {
+        let input = r#"package main
+func main() i32 {
+@scope{
+t:=spawn work(x)
+}
+@scope(tok){
+t:=spawn work2(tok,x)
+}
+return 0
+}
+"#;
+        let once = fmt(input);
+        let twice = fmt(&once);
+        assert_eq!(once, twice);
+        assert!(once.contains("    @scope {\n"));
+        assert!(once.contains("        t := spawn work(x)\n"));
+        assert!(once.contains("    @scope(tok) {\n"));
+        assert!(once.contains("        t := spawn work2(tok, x)\n"));
     }
 }

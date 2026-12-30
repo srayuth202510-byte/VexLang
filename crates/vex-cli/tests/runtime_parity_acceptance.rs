@@ -88,6 +88,23 @@ func show(r Result[str, str]) {
         Err(e) { io.println("err <", e, ">") }
     }
 }
+
+func spawn_sum_vec(move v Vec[i64]) i64 {
+    var acc i64 = 0
+    var i usize = 0
+    for i < v.len() {
+        match v.get(i) {
+            Ok(x) { acc += x }
+            Err(_) { return -1 }
+        }
+        i += 1
+    }
+    return acc
+}
+
+func spawn_div(a i64, b i64) i64 {
+    return a / b
+}
 "#;
 
 fn must<T, E: std::fmt::Display>(res: Result<T, E>, what: &str) -> T {
@@ -766,7 +783,32 @@ fn system_calls_match() {
     check("system", SYSTEM);
 }
 
-const GROUPS: &[&[Case]] = &[TEXT, PRINT, COLLECTIONS, ARENA, PANIC, SYSTEM];
+const CONCURRENCY: &[Case] = &[
+    case(
+        "scope_move_vec",
+        &[
+            "scope_enter",
+            "scope_exit",
+            "task_spawn",
+            "task_join",
+            "live_detach",
+            "live_attach",
+        ],
+        "var v Vec[i64] = vec_new(4)\nv.push(19)\nv.push(23)\n@scope {\nt := spawn spawn_sum_vec(move v)\nio.println(t.join())\n}",
+    ),
+    case(
+        "scope_child_panic",
+        &["scope_enter", "scope_exit", "task_spawn", "task_join"],
+        "@scope {\nt := spawn spawn_div(10, 0)\nio.println(t.join())\n}",
+    ),
+];
+
+#[test]
+fn concurrency_matches() {
+    check("concurrency", CONCURRENCY);
+}
+
+const GROUPS: &[&[Case]] = &[TEXT, PRINT, COLLECTIONS, ARENA, PANIC, SYSTEM, CONCURRENCY];
 
 /// โปรแกรมใน `tests/spec` เมื่อใช้ข้อความไทย รวม Error Return Trace
 ///

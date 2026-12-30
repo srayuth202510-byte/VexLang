@@ -83,7 +83,7 @@ func read_file(path str, inout buf []u8) Result[usize, str] {
 }
 
 // คืน exit code ของโปรแกรมลูก; ถูก signal ปิดถือเป็น 128 + signal เหมือน shell
-func spawn(argv []*const u8) i32 {
+func exec_cmd(argv []*const u8) i32 {
     var status i32 = 0
     unsafe {
         pid := fork()
@@ -125,7 +125,7 @@ func run_vex(opts Options, sub str, target str, output str) i32 {
         if opts.locked {
             argv[n] = arena_str("--locked").ptr
         }
-        return spawn(argv)
+        return exec_cmd(argv)
     }
 }
 

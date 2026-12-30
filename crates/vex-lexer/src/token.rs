@@ -66,6 +66,8 @@ pub enum TokenKind {
     KwImport,
     KwEnum,
     KwMatch,
+    // คำสงวนที่เปิดใช้งานใน Phase 4 Structured Concurrency (`D-041`)
+    KwSpawn,
 
     // ชื่อตัวแปร/ฟังก์ชัน (identifier) และค่าคงที่ (literal)
     Ident(String),
@@ -174,6 +176,7 @@ pub fn lookup_keyword(ident: &str) -> KeywordLookup {
         "import" => KeywordLookup::Active(TokenKind::KwImport),
         "enum" => KeywordLookup::Active(TokenKind::KwEnum),
         "match" => KeywordLookup::Active(TokenKind::KwMatch),
+        "spawn" => KeywordLookup::Active(TokenKind::KwSpawn),
 
         // คำสงวนที่จองไว้สำหรับ Phase 3 ถัดไป (5 คำ)
         "interface" => KeywordLookup::Reserved("interface"),

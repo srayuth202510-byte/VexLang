@@ -202,6 +202,10 @@ impl<'a> Merger<'a> {
             TypeKind::Handle(elem) => {
                 TypeKind::Handle(Box::new(self.rewrite_type(unit, elem, generic_params)))
             }
+            TypeKind::Task(elem) => {
+                TypeKind::Task(Box::new(self.rewrite_type(unit, elem, generic_params)))
+            }
+            TypeKind::CancelToken => TypeKind::CancelToken,
         };
         TypeExpr {
             kind,
@@ -675,6 +679,20 @@ impl<'a> Merger<'a> {
                 body: self.rewrite_block(unit, body, generic_params, locals),
                 span: span.clone(),
             },
+            Stmt::Scope { token, body, span } => {
+                let mut scope_set = BTreeSet::new();
+                if let Some(tok_name) = token {
+                    scope_set.insert(tok_name.clone());
+                }
+                locals.push(scope_set);
+                let new_body = self.rewrite_block(unit, body, generic_params, locals);
+                let _ = locals.pop();
+                Stmt::Scope {
+                    token: token.clone(),
+                    body: new_body,
+                    span: span.clone(),
+                }
+            }
             Stmt::Defer { body, span } => {
                 let new_body = match body {
                     DeferBody::Block(block) => {
@@ -771,6 +789,9 @@ impl<'a> Merger<'a> {
                 }
             }
             ExprKind::Dbg { expr: inner } => ExprKind::Dbg {
+                expr: Box::new(self.rewrite_expr(unit, inner, generic_params, locals)),
+            },
+            ExprKind::Spawn { expr: inner } => ExprKind::Spawn {
                 expr: Box::new(self.rewrite_expr(unit, inner, generic_params, locals)),
             },
             ExprKind::Field { base, name } => {
@@ -1146,7 +1167,9 @@ fn type_kind_eq(a: &TypeKind, b: &TypeKind) -> bool {
         | (TypeKind::MutPtr(x), TypeKind::MutPtr(y))
         | (TypeKind::Slice(x), TypeKind::Slice(y))
         | (TypeKind::SlotMap(x), TypeKind::SlotMap(y))
-        | (TypeKind::Handle(x), TypeKind::Handle(y)) => type_kind_eq(&x.kind, &y.kind),
+        | (TypeKind::Handle(x), TypeKind::Handle(y))
+        | (TypeKind::Task(x), TypeKind::Task(y)) => type_kind_eq(&x.kind, &y.kind),
+        (TypeKind::CancelToken, TypeKind::CancelToken) => true,
         (TypeKind::Result { ok: ok1, err: err1 }, TypeKind::Result { ok: ok2, err: err2 }) => {
             type_kind_eq(&ok1.kind, &ok2.kind) && type_kind_eq(&err1.kind, &err2.kind)
         }

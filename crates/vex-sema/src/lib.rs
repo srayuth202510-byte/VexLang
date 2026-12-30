@@ -216,6 +216,7 @@ struct Checker {
     defer_depth: usize,
     unsafe_depth: usize,
     arena_depth: usize,
+    scope_depth: usize,
     current_ret: Type,
     current_fn_name: String,
     imported_std: BTreeSet<String>,
@@ -243,6 +244,7 @@ impl Checker {
             defer_depth: 0,
             unsafe_depth: 0,
             arena_depth: 0,
+            scope_depth: 0,
             current_ret: Type::Void,
             current_fn_name: String::new(),
             imported_std: BTreeSet::new(),
@@ -459,7 +461,9 @@ impl Checker {
             | TypeKind::MutPtr(inner)
             | TypeKind::Slice(inner)
             | TypeKind::SlotMap(inner)
-            | TypeKind::Handle(inner) => self.validate_generic_type_expr(inner, params),
+            | TypeKind::Handle(inner)
+            | TypeKind::Task(inner) => self.validate_generic_type_expr(inner, params),
+            TypeKind::CancelToken => {}
             TypeKind::Result { ok, err } => {
                 self.validate_generic_type_expr(ok, params);
                 self.validate_generic_type_expr(err, params);
@@ -988,6 +992,10 @@ impl Checker {
             TypeKind::Handle(elem) => self
                 .resolve_type_expr(elem)
                 .map(|t| Type::Handle(Box::new(t))),
+            TypeKind::Task(elem) => self
+                .resolve_type_expr(elem)
+                .map(|t| Type::Task(Box::new(t))),
+            TypeKind::CancelToken => Some(Type::CancelToken),
             TypeKind::UserGeneric { name, args } => {
                 if name == "Vec"
                     && !self.generic_structs.contains_key(name)
@@ -1095,6 +1103,10 @@ impl Checker {
             Type::Handle(elem) => {
                 TypeKind::Handle(Box::new(Self::type_to_type_expr(elem, span.clone())))
             }
+            Type::Task(elem) => {
+                TypeKind::Task(Box::new(Self::type_to_type_expr(elem, span.clone())))
+            }
+            Type::CancelToken => TypeKind::CancelToken,
             Type::Vec(elem) => TypeKind::UserGeneric {
                 name: "Vec".to_string(),
                 args: vec![Self::type_to_type_expr(elem, span.clone())],
@@ -1702,6 +1714,27 @@ impl Checker {
                 self.arena_depth += 1;
                 let returns = self.check_block(body, true);
                 self.arena_depth -= 1;
+                returns
+            }
+            Stmt::Scope { token, body, span } => {
+                let mut scope_map = BTreeMap::new();
+                if let Some(tok_name) = token {
+                    scope_map.insert(
+                        tok_name.clone(),
+                        VarBinding {
+                            ty: Type::CancelToken,
+                            mutable: false,
+                            short_decl_span: Some(span.clone()),
+                            is_param: false,
+                            param_span: None,
+                        },
+                    );
+                }
+                self.scopes.push(scope_map);
+                self.scope_depth += 1;
+                let returns = self.check_block(body, false);
+                self.scope_depth -= 1;
+                let _ = self.scopes.pop();
                 returns
             }
             Stmt::Defer { body, .. } => {
@@ -2331,6 +2364,7 @@ impl Checker {
             ExprKind::Call { callee, args } => {
                 self.check_call(callee, args, expected, &expr.span)?
             }
+            ExprKind::Spawn { expr: inner } => self.check_spawn(inner, &expr.span)?,
             ExprKind::Dbg { expr: inner } => {
                 if self.options.profile == BuildProfile::Release {
                     self.emit(
@@ -2992,6 +3026,110 @@ impl Checker {
         }
     }
 
+    /// ตรวจ `spawn f(args...)` ตาม `docs/spec/05-concurrency.md` §2–§3 (`D-041`)
+    fn check_spawn(&mut self, inner: &Expr, span: &Span) -> Option<Type> {
+        if self.defer_depth > 0 {
+            self.emit(
+                "E0213",
+                "invalid_control_flow_in_defer",
+                span.clone(),
+                "`spawn` is forbidden inside `defer`",
+                "ห้ามใช้ `spawn` ภายในบล็อก `defer`",
+            );
+            return None;
+        }
+        if self.scope_depth == 0 {
+            self.emit(
+                "E0250",
+                "spawn_outside_scope",
+                span.clone(),
+                "`spawn` must be used inside a `@scope { ... }` block",
+                "ต้องใช้ `spawn` ภายในบล็อก `@scope { ... }` เท่านั้น",
+            );
+            return None;
+        }
+        let ExprKind::Call { callee, args } = &inner.kind else {
+            self.emit(
+                "E0252",
+                "invalid_spawn_target",
+                inner.span.clone(),
+                "`spawn` requires a direct function call (`spawn f(args...)`)",
+                "`spawn` รับเฉพาะการเรียกฟังก์ชันโดยตรง (`spawn f(args...)`)",
+            );
+            let _ = self.check_expr(inner, None);
+            return None;
+        };
+        let is_user_fn = matches!(
+            &callee.kind,
+            ExprKind::Ident(name)
+                if (self.functions.contains_key(name)
+                    && !self.functions.get(name).is_some_and(|s| s.is_extern))
+                    || self.generic_funcs.contains_key(name)
+        );
+        if !is_user_fn {
+            self.emit(
+                "E0252",
+                "invalid_spawn_target",
+                callee.span.clone(),
+                "`spawn` only accepts a direct call to a user-defined function",
+                "`spawn` รองรับเฉพาะการเรียกฟังก์ชันที่ผู้ใช้ประกาศโดยตรงเท่านั้น",
+            );
+            let _ = self.check_call(callee, args, None, &inner.span);
+            return None;
+        }
+        let ret_ty = self.check_call(callee, args, None, &inner.span)?;
+        if self.unsafe_depth == 0 {
+            let resolved_fn_name = self
+                .rewrites
+                .calls
+                .iter()
+                .rev()
+                .find(|(s, _)| s == &inner.span)
+                .map(|(_, m)| m.clone())
+                .or_else(|| match &callee.kind {
+                    ExprKind::Ident(n) => Some(n.clone()),
+                    _ => None,
+                });
+            if let Some(params) =
+                resolved_fn_name.and_then(|n| self.functions.get(&n).map(|s| s.params.clone()))
+            {
+                for (arg, param) in args.iter().zip(params.iter()) {
+                    if param.contains_raw_pointer(&self.structs, &self.enums) {
+                        self.emit(
+                            "E0251",
+                            "raw_pointer_crosses_spawn",
+                            arg.span.clone(),
+                            format!(
+                                "cannot pass raw pointer value of type `{}` across `spawn` outside `unsafe`",
+                                param.display_name()
+                            ),
+                            format!(
+                                "ห้ามส่งค่าชนิด `{}` ที่มี raw pointer ข้าม `spawn` นอกบล็อก `unsafe`",
+                                param.display_name()
+                            ),
+                        );
+                    }
+                }
+            }
+            if ret_ty.contains_raw_pointer(&self.structs, &self.enums) {
+                self.emit(
+                    "E0251",
+                    "raw_pointer_crosses_spawn",
+                    span.clone(),
+                    format!(
+                        "spawned function cannot return raw pointer value of type `{}` outside `unsafe`",
+                        ret_ty.display_name()
+                    ),
+                    format!(
+                        "ฟังก์ชันที่แตกด้วย `spawn` ห้ามคืนค่าชนิด `{}` ที่มี raw pointer นอกบล็อก `unsafe`",
+                        ret_ty.display_name()
+                    ),
+                );
+            }
+        }
+        Some(Type::Task(Box::new(ret_ty)))
+    }
+
     /// ตรวจการเรียก built-in (`arena_*`, `slotmap_new`, `Ok`/`Err`), cast, `std/*`, method และฟังก์ชันทั่วไป
     fn check_call(
         &mut self,
@@ -3618,9 +3756,11 @@ impl Checker {
             TypeKind::ConstPtr(inner) | TypeKind::MutPtr(inner) => {
                 Self::type_expr_fully_concrete(inner, params)
             }
-            TypeKind::Slice(inner) | TypeKind::SlotMap(inner) | TypeKind::Handle(inner) => {
-                Self::type_expr_fully_concrete(inner, params)
-            }
+            TypeKind::Slice(inner)
+            | TypeKind::SlotMap(inner)
+            | TypeKind::Handle(inner)
+            | TypeKind::Task(inner) => Self::type_expr_fully_concrete(inner, params),
+            TypeKind::CancelToken => true,
             TypeKind::Result { ok, err } => {
                 Self::type_expr_fully_concrete(ok, params)
                     && Self::type_expr_fully_concrete(err, params)
@@ -3656,6 +3796,8 @@ impl Checker {
             (TypeKind::Slice(x), TypeKind::Slice(y)) => Self::type_expr_equivalent(x, y),
             (TypeKind::SlotMap(x), TypeKind::SlotMap(y)) => Self::type_expr_equivalent(x, y),
             (TypeKind::Handle(x), TypeKind::Handle(y)) => Self::type_expr_equivalent(x, y),
+            (TypeKind::Task(x), TypeKind::Task(y)) => Self::type_expr_equivalent(x, y),
+            (TypeKind::CancelToken, TypeKind::CancelToken) => true,
             (TypeKind::Result { ok: ao, err: ae }, TypeKind::Result { ok: bo, err: be }) => {
                 Self::type_expr_equivalent(ao, bo) && Self::type_expr_equivalent(ae, be)
             }
@@ -3688,6 +3830,8 @@ impl Checker {
             ),
             TypeKind::SlotMap(i) => format!("SlotMap[{}]", Self::format_type_expr_brief(i)),
             TypeKind::Handle(i) => format!("Handle[{}]", Self::format_type_expr_brief(i)),
+            TypeKind::Task(i) => format!("Task[{}]", Self::format_type_expr_brief(i)),
+            TypeKind::CancelToken => "CancelToken".to_string(),
             TypeKind::UserGeneric { name, args } => format!(
                 "{}[{}]",
                 name,
@@ -3793,6 +3937,21 @@ impl Checker {
                 _ => Err(format!(
                     "expected `{}`, found `{}`",
                     Self::format_type_expr_brief(template),
+                    actual.display_name()
+                )),
+            },
+            TypeKind::Task(elem) => match actual {
+                Type::Task(a) => Self::unify_generic_type(generic_args, elem, a, params, subst),
+                _ => Err(format!(
+                    "expected `{}`, found `{}`",
+                    Self::format_type_expr_brief(template),
+                    actual.display_name()
+                )),
+            },
+            TypeKind::CancelToken => match actual {
+                Type::CancelToken => Ok(()),
+                _ => Err(format!(
+                    "expected `CancelToken`, found `{}`",
                     actual.display_name()
                 )),
             },
@@ -4232,6 +4391,33 @@ impl Checker {
         } else {
             self.check_expr(base, None)?
         };
+        if let Type::Task(inner) = base_ty {
+            return match method {
+                "join" => {
+                    if !args.is_empty() {
+                        self.emit(
+                            "E0203",
+                            "wrong_arity",
+                            span.clone(),
+                            format!("`Task.join` expects 0 arguments, found {}", args.len()),
+                            format!("`Task.join` ไม่รับอาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    Some((*inner).clone())
+                }
+                _ => {
+                    self.emit(
+                        "E0201",
+                        "unknown_method",
+                        span.clone(),
+                        format!("`Task` has no method `{method}` (expected `join`)"),
+                        format!("`Task` ไม่มีเมธอด `{method}` (รองรับเฉพาะ `join`)"),
+                    );
+                    None
+                }
+            };
+        }
         if base_ty == Type::TestingT {
             return match method {
                 "Fail" => {
@@ -4357,6 +4543,15 @@ impl Checker {
                         return None;
                     }
                     let _ = self.check_expr(&args[0].expr, Some(&elem));
+                    if elem.contains_task(&self.structs, &self.enums) {
+                        self.emit(
+                            "E0204",
+                            "task_in_container_forbidden",
+                            args[0].span.clone(),
+                            "cannot store `Task[T]` inside `Vec`",
+                            "ห้ามเก็บ `Task[T]` ไว้ใน `Vec`",
+                        );
+                    }
                     Some(Type::Void)
                 }
                 "len" => {
@@ -4416,6 +4611,17 @@ impl Checker {
                     }
                     let _ = self.check_expr(&args[0].expr, Some(&key));
                     let _ = self.check_expr(&args[1].expr, Some(&val));
+                    if key.contains_task(&self.structs, &self.enums)
+                        || val.contains_task(&self.structs, &self.enums)
+                    {
+                        self.emit(
+                            "E0204",
+                            "task_in_container_forbidden",
+                            args[1].span.clone(),
+                            "cannot store `Task[T]` inside `Map`",
+                            "ห้ามเก็บ `Task[T]` ไว้ใน `Map`",
+                        );
+                    }
                     Some(Type::Void)
                 }
                 "get" => {
@@ -4487,6 +4693,15 @@ impl Checker {
                     return None;
                 }
                 let _ = self.check_expr(&args[0].expr, Some(&elem));
+                if elem.contains_task(&self.structs, &self.enums) {
+                    self.emit(
+                        "E0204",
+                        "task_in_container_forbidden",
+                        args[0].span.clone(),
+                        "cannot store `Task[T]` inside `SlotMap`",
+                        "ห้ามเก็บ `Task[T]` ไว้ใน `SlotMap`",
+                    );
+                }
                 Some(Type::Handle(elem))
             }
             "Remove" => {
@@ -5878,5 +6093,136 @@ func g(p Point) i64 {
 }
 "#;
         assert!(check_src(copy_move, CheckOptions::dev()).is_ok());
+    }
+
+    #[test]
+    fn concurrency_m1_rules_exclusivity_errors_and_taint() {
+        // 1) Safe: shared `let` reads + disjoint struct fields `inout a.x` / `inout a.y` + parent read/write of disjoint field
+        let safe_src = r#"package main
+type Pair struct {
+    x i64
+    y i64
+    z i64
+}
+func read_val(v i64) i64 { return v + 1 }
+func bump(inout v i64) void { v += 1 }
+func main() i32 {
+    x := 10
+    var p Pair = Pair { x: 1, y: 2, z: 3 }
+    @scope {
+        t1 := spawn read_val(x)
+        t2 := spawn read_val(x)
+        t3 := spawn bump(inout p.x)
+        t4 := spawn bump(inout p.y)
+        p.z = p.z + 1
+        _ = t1.join()
+        _ = t2.join()
+        t3.join()
+        t4.join()
+    }
+    return 0
+}
+"#;
+        assert!(check_src(safe_src, CheckOptions::dev()).is_ok());
+
+        // 2) Data-race rejections (`E0204`)
+        for (label, src) in [
+            (
+                "inout+let",
+                "package main\nfunc r(v i64) i64 { return v }\nfunc w(inout v i64) { v += 1 }\nfunc main() { var x i64 = 0\n @scope { t1 := spawn w(inout x)\n t2 := spawn r(x)\n _ = t1.join()\n _ = t2.join() } }\n",
+            ),
+            (
+                "inout+inout",
+                "package main\nfunc w(inout v i64) { v += 1 }\nfunc main() { var x i64 = 0\n @scope { t1 := spawn w(inout x)\n t2 := spawn w(inout x)\n t1.join()\n t2.join() } }\n",
+            ),
+            (
+                "parent_assign_after_let",
+                "package main\nfunc r(v i64) i64 { return v }\nfunc main() { var x i64 = 0\n @scope { t1 := spawn r(x)\n x = 5\n _ = t1.join() } }\n",
+            ),
+            (
+                "parent_read_after_inout",
+                "package main\nfunc w(inout v i64) { v += 1 }\nfunc main() { var x i64 = 0\n @scope { t1 := spawn w(inout x)\n _ = x\n t1.join() } }\n",
+            ),
+            (
+                "slice_root_overlap",
+                "package main\nfunc w(inout s []i64) { s[0] = 1 }\nfunc main() { @arena(1KB) { var data []i64 = arena_alloc(10)\n @scope { t1 := spawn w(inout data[0:5])\n t2 := spawn w(inout data[5:10])\n t1.join()\n t2.join() } } }\n",
+            ),
+            (
+                "inout_in_loop",
+                "package main\nfunc w(inout v i64) { v += 1 }\nfunc main() { var x i64 = 0\n @scope { for var i i64 = 0; i < 2; i += 1 { t := spawn w(inout x)\n t.join() } } }\n",
+            ),
+        ] {
+            let errs = check_src(src, CheckOptions::dev()).unwrap_err();
+            assert!(
+                errs.iter().any(|d| d.code == "E0204"),
+                "expected E0204 for {label}, got {errs:?}"
+            );
+        }
+
+        // 3) Use-after-move / double join / join after Task move (`E0208`)
+        for (label, src) in [
+            (
+                "double_join",
+                "package main\nfunc f() i64 { return 1 }\nfunc main() { @scope { t := spawn f()\n _ = t.join()\n _ = t.join() } }\n",
+            ),
+            (
+                "join_after_move",
+                "package main\nfunc f() i64 { return 1 }\nfunc main() { @scope { t1 := spawn f()\n t2 := t1\n _ = t1.join()\n _ = t2.join() } }\n",
+            ),
+            (
+                "use_after_spawn_move",
+                "package main\nuse std/collections\nfunc take(move v Vec[i64]) usize { return v.len() }\nfunc main() { var v Vec[i64] = vec_new(4)\n @scope { t := spawn take(move v)\n _ = v.len()\n _ = t.join() } }\n",
+            ),
+        ] {
+            let errs = check_src(src, CheckOptions::dev()).unwrap_err();
+            assert!(
+                errs.iter().any(|d| d.code == "E0208"),
+                "expected E0208 for {label}, got {errs:?}"
+            );
+        }
+
+        // 4) E0250, E0251, E0252, E0213
+        let e0250 = check_src(
+            "package main\nfunc f() i64 { return 1 }\nfunc main() { t := spawn f()\n _ = t.join() }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        assert!(e0250.iter().any(|d| d.code == "E0250"), "{e0250:?}");
+
+        let e0251 = check_src(
+            "package main\nfunc f(p *const i64) i64 { return 1 }\nfunc main() { var x i64 = 1\n p := &x\n @scope { t := spawn f(p)\n _ = t.join() } }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        assert!(e0251.iter().any(|d| d.code == "E0251"), "{e0251:?}");
+
+        let e0252_val = check_src(
+            "package main\nfunc main() { x := 1\n @scope { t := spawn x\n _ = t.join() } }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        assert!(e0252_val.iter().any(|d| d.code == "E0252"), "{e0252_val:?}");
+
+        let e0252_ext = check_src(
+            "package main\nextern \"C\" { func puts(s *const u8) i32 }\nfunc main() { unsafe { @scope { t := spawn puts(\"hi\".ptr)\n _ = t.join() } } }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        assert!(e0252_ext.iter().any(|d| d.code == "E0252"), "{e0252_ext:?}");
+
+        let e0213 = check_src(
+            "package main\nfunc f() i64 { return 1 }\nfunc main() { @scope { defer { t := spawn f()\n _ = t.join() } } }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        assert!(e0213.iter().any(|d| d.code == "E0213"), "{e0213:?}");
+
+        // 5) INH-002 taint propagates through spawn + Task.join (`E0221`)
+        let e0221 = check_src(
+            "package main\nfunc echo(s str) str { return s }\nfunc main() { @arena(1KB, zero_on_free) { sec := arena_str(\"secret\")\n @scope { t := spawn echo(sec)\n _ = dbg(t.join()) } } }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        assert!(e0221.iter().any(|d| d.code == "E0221"), "{e0221:?}");
     }
 }

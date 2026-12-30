@@ -348,6 +348,12 @@ struct RuntimeIds {
     map_get: ClFuncId,
     map_len: ClFuncId,
     map_free: ClFuncId,
+    scope_enter: ClFuncId,
+    scope_exit: ClFuncId,
+    task_spawn: ClFuncId,
+    task_join: ClFuncId,
+    live_detach: ClFuncId,
+    live_attach: ClFuncId,
 }
 
 /// คอมไพล์ทุกฟังก์ชันใน `IrModule<Verified>` ลง `module` (ใช้ร่วมกันทั้ง JIT และ Object)
@@ -882,6 +888,28 @@ fn declare_runtime_helpers<M: Module>(
     let mut ptr_void_sig = module.make_signature();
     ptr_void_sig.params.push(AbiParam::new(ptr_ty));
 
+    let mut scope_enter_sig = module.make_signature();
+    scope_enter_sig.returns.push(AbiParam::new(ptr_ty));
+
+    let mut ptr_u8_void_sig = module.make_signature();
+    ptr_u8_void_sig.params.push(AbiParam::new(ptr_ty));
+    ptr_u8_void_sig.params.push(AbiParam::new(types::I8));
+
+    let mut task_spawn_sig = module.make_signature();
+    task_spawn_sig.params.push(AbiParam::new(ptr_ty));
+    task_spawn_sig.params.push(AbiParam::new(ptr_ty));
+    task_spawn_sig.params.push(AbiParam::new(ptr_ty));
+    task_spawn_sig.params.push(AbiParam::new(ptr_ty));
+    task_spawn_sig.params.push(AbiParam::new(types::I64));
+    task_spawn_sig.params.push(AbiParam::new(types::I64));
+    task_spawn_sig.params.push(AbiParam::new(types::I64));
+    task_spawn_sig.returns.push(AbiParam::new(ptr_ty));
+
+    let mut task_join_sig = module.make_signature();
+    task_join_sig.params.push(AbiParam::new(ptr_ty));
+    task_join_sig.params.push(AbiParam::new(ptr_ty));
+    task_join_sig.params.push(AbiParam::new(types::I64));
+
     let mut map_new_sig = module.make_signature();
     map_new_sig.params.push(AbiParam::new(types::I64));
     map_new_sig.params.push(byte_param());
@@ -983,6 +1011,12 @@ fn declare_runtime_helpers<M: Module>(
         map_get: decl(module, "__vex_map_get", &map_get_sig)?,
         map_len: decl(module, "__vex_map_len", &ptr_to_u64_sig)?,
         map_free: decl(module, "__vex_map_free", &ptr_void_sig)?,
+        scope_enter: decl(module, "__vex_scope_enter", &scope_enter_sig)?,
+        scope_exit: decl(module, "__vex_scope_exit", &ptr_u8_void_sig)?,
+        task_spawn: decl(module, "__vex_task_spawn", &task_spawn_sig)?,
+        task_join: decl(module, "__vex_task_join", &task_join_sig)?,
+        live_detach: decl(module, "__vex_live_detach", &ptr_u8_void_sig)?,
+        live_attach: decl(module, "__vex_live_attach", &ptr_u8_void_sig)?,
     })
 }
 
@@ -2500,6 +2534,173 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 self.builder
                     .ins()
                     .call(f, &[h, rid, zof, file_p, file_l, line, col]);
+                LoweredVal::Void
+            }
+            IrInstKind::StackAlloc { size, align } => {
+                let align_shift = (*align).max(1).ilog2() as u8;
+                let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    (*size).max(1),
+                    align_shift,
+                ));
+                let addr = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+                LoweredVal::Scalar(addr)
+            }
+            IrInstKind::PtrOffset { base, offset } => {
+                let b = self.scalar(*base, &inst.span)?;
+                let addr = self.builder.ins().iadd_imm(b, i64::from(*offset));
+                LoweredVal::Scalar(addr)
+            }
+            IrInstKind::ScopeEnter => {
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.scope_enter, self.builder.func);
+                let call = self.builder.ins().call(f, &[]);
+                let p = self.builder.inst_results(call)[0];
+                let zero = self.builder.ins().iconst(self.ptr_ty, 0);
+                let is_null = self.builder.ins().icmp(IntCC::Equal, p, zero);
+                self.emit_check_or_continue(
+                    is_null,
+                    "out of memory",
+                    "หน่วยความจำไม่พอ",
+                    &inst.span,
+                )?;
+                LoweredVal::Scalar(p)
+            }
+            IrInstKind::ScopeExit { scope, early } => {
+                let s = self.scalar(*scope, &inst.span)?;
+                let e = self.builder.ins().iconst(types::I8, i64::from(*early));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.scope_exit, self.builder.func);
+                self.builder.ins().call(f, &[s, e]);
+                if self.is_jit {
+                    let pf = self
+                        .module
+                        .declare_func_in_func(self.rt.panicked, self.builder.func);
+                    let pc = self.builder.ins().call(pf, &[]);
+                    let pflag = self.builder.inst_results(pc)[0];
+                    let abort_bb = self.builder.create_block();
+                    let cont_bb = self.builder.create_block();
+                    self.builder.ins().brif(pflag, abort_bb, &[], cont_bb, &[]);
+                    self.builder.switch_to_block(abort_bb);
+                    self.builder.seal_block(abort_bb);
+                    self.emit_zero_return();
+                    self.builder.switch_to_block(cont_bb);
+                    self.builder.seal_block(cont_bb);
+                }
+                LoweredVal::Void
+            }
+            IrInstKind::TaskSpawn {
+                scope,
+                thunk_func,
+                drop_thunk_func,
+                payload_ptr,
+                payload_len,
+                result_offset,
+                result_size,
+            } => {
+                let s = self.scalar(*scope, &inst.span)?;
+                let Some(&thunk_cl) = self.func_ids.get(thunk_func) else {
+                    return Err(backend_err(
+                        &inst.span,
+                        format!("missing thunk function id {}", thunk_func.0),
+                        format!("ไม่พบ thunk function id {}", thunk_func.0),
+                    ));
+                };
+                let thunk_ref = self
+                    .module
+                    .declare_func_in_func(thunk_cl, self.builder.func);
+                let thunk_addr = self.builder.ins().func_addr(self.ptr_ty, thunk_ref);
+                let drop_addr = if let Some(drop_fid) = drop_thunk_func {
+                    let Some(&drop_cl) = self.func_ids.get(drop_fid) else {
+                        return Err(backend_err(
+                            &inst.span,
+                            format!("missing drop thunk function id {}", drop_fid.0),
+                            format!("ไม่พบ drop thunk function id {}", drop_fid.0),
+                        ));
+                    };
+                    let drop_ref = self.module.declare_func_in_func(drop_cl, self.builder.func);
+                    self.builder.ins().func_addr(self.ptr_ty, drop_ref)
+                } else {
+                    self.builder.ins().iconst(self.ptr_ty, 0)
+                };
+                let p = self.scalar(*payload_ptr, &inst.span)?;
+                let plen = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, i64::from(*payload_len));
+                let roff = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, i64::from(*result_offset));
+                let rsz = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, i64::from(*result_size));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.task_spawn, self.builder.func);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(f, &[s, thunk_addr, drop_addr, p, plen, roff, rsz]);
+                let task = self.builder.inst_results(call)[0];
+                let zero = self.builder.ins().iconst(self.ptr_ty, 0);
+                let is_null = self.builder.ins().icmp(IntCC::Equal, task, zero);
+                self.emit_check_or_continue(
+                    is_null,
+                    "failed to spawn task",
+                    "แตก task ขนานไม่สำเร็จ",
+                    &inst.span,
+                )?;
+                LoweredVal::Scalar(task)
+            }
+            IrInstKind::TaskJoin {
+                task,
+                result_ptr,
+                result_size,
+            } => {
+                let t = self.scalar(*task, &inst.span)?;
+                let rptr = match result_ptr {
+                    Some(rp) => self.scalar(*rp, &inst.span)?,
+                    None => self.builder.ins().iconst(self.ptr_ty, 0),
+                };
+                let rsz = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, i64::from(*result_size));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.task_join, self.builder.func);
+                self.builder.ins().call(f, &[t, rptr, rsz]);
+                if self.is_jit {
+                    let pf = self
+                        .module
+                        .declare_func_in_func(self.rt.panicked, self.builder.func);
+                    let pc = self.builder.ins().call(pf, &[]);
+                    let pflag = self.builder.inst_results(pc)[0];
+                    let abort_bb = self.builder.create_block();
+                    let cont_bb = self.builder.create_block();
+                    self.builder.ins().brif(pflag, abort_bb, &[], cont_bb, &[]);
+                    self.builder.switch_to_block(abort_bb);
+                    self.builder.seal_block(abort_bb);
+                    self.emit_zero_return();
+                    self.builder.switch_to_block(cont_bb);
+                    self.builder.seal_block(cont_bb);
+                }
+                LoweredVal::Void
+            }
+            IrInstKind::LiveTransfer { ptr, kind, attach } => {
+                let p = self.scalar(*ptr, &inst.span)?;
+                let k = self.builder.ins().iconst(types::I8, i64::from(*kind as u8));
+                let target = if *attach {
+                    self.rt.live_attach
+                } else {
+                    self.rt.live_detach
+                };
+                let f = self.module.declare_func_in_func(target, self.builder.func);
+                self.builder.ins().call(f, &[p, k]);
                 LoweredVal::Void
             }
             IrInstKind::SlotMapNew {

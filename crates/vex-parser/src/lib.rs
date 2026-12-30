@@ -831,6 +831,15 @@ impl<'a> Parser<'a> {
                         span: merge_span(&name_span, &close.span),
                     });
                 }
+                "Task" => {
+                    let _ = self.bump();
+                    let elem = self.parse_type_expr()?;
+                    let close = self.expect(&TokenKind::RBracket, "`]` in `Task[T]`")?;
+                    return Ok(TypeExpr {
+                        kind: TypeKind::Task(Box::new(elem)),
+                        span: merge_span(&name_span, &close.span),
+                    });
+                }
                 _ => {
                     let _ = self.bump();
                     let mut args = Vec::new();
@@ -858,6 +867,12 @@ impl<'a> Parser<'a> {
                     });
                 }
             }
+        }
+        if name == "CancelToken" {
+            return Ok(TypeExpr {
+                kind: TypeKind::CancelToken,
+                span: name_span,
+            });
         }
         Ok(TypeExpr {
             kind: TypeKind::Named(name),
@@ -1021,17 +1036,31 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// อ่านบล็อก `@arena(size[, zero_on_free]) { ... }` (`docs/spec/02-safety.md` §2.2)
+    /// อ่านบล็อก `@arena(size[, zero_on_free]) { ... }` หรือ `@scope[(tok)] { ... }`
     fn parse_arena_stmt(&mut self) -> Result<Stmt, Box<Diagnostic>> {
         let at_tok = self.expect(&TokenKind::At, "`@`")?;
         let (attr, attr_span) = self.expect_ident("attribute name after `@`")?;
+        if attr == "scope" {
+            let token = if self.check(&TokenKind::LParen) {
+                let _ = self.bump();
+                let (tok_name, _) = self.expect_ident("cancel token name inside `@scope(...)`")?;
+                let _ = self.expect(&TokenKind::RParen, "`)` after `@scope(token)`")?;
+                Some(tok_name)
+            } else {
+                None
+            };
+            let body = self.parse_block()?;
+            self.expect_term()?;
+            let span = merge_span(&at_tok.span, &body.span);
+            return Ok(Stmt::Scope { token, body, span });
+        }
         if attr != "arena" {
             return Err(parse_error(
                 "E0151",
                 "unknown_attribute",
                 attr_span,
-                format!("unknown attribute `@{attr}` (expected `@arena`)"),
-                format!("ไม่รู้จัก attribute `@{attr}` (รองรับเฉพาะ `@arena`)"),
+                format!("unknown attribute `@{attr}` (expected `@arena` or `@scope`)"),
+                format!("ไม่รู้จัก attribute `@{attr}` (รองรับเฉพาะ `@arena` หรือ `@scope`)"),
             ));
         }
         let _ = self.expect(&TokenKind::LParen, "`(` after `@arena`")?;
@@ -1378,6 +1407,18 @@ impl<'a> Parser<'a> {
 
     /// อ่าน prefix unary หรือ primary + postfix
     fn parse_prefix_expr(&mut self, allow_struct_lit: bool) -> Result<Expr, Box<Diagnostic>> {
+        if self.check(&TokenKind::KwSpawn) {
+            let kw = self.bump();
+            let primary = self.parse_primary_expr(allow_struct_lit)?;
+            let inner = self.parse_postfix_chain(primary)?;
+            let span = merge_span(&kw.span, &inner.span);
+            return Ok(Expr {
+                kind: ExprKind::Spawn {
+                    expr: Box::new(inner),
+                },
+                span,
+            });
+        }
         let unary_op = match self.current().kind {
             TokenKind::Minus => Some(UnaryOp::Neg),
             TokenKind::Bang => Some(UnaryOp::Not),
@@ -2459,5 +2500,30 @@ func main() Result[i64, str] {
                 assert_eq!(parse_src(&fixed).unwrap().imports().len(), 1, "{fixed}");
             }
         }
+    }
+
+    #[test]
+    fn parses_scope_spawn_task_and_cancel_token() {
+        let src = r#"package main
+func work(tok CancelToken, a i64, inout b i64) i64 { return a + b }
+func main() i32 {
+    var out i64 = 0
+    @scope {
+        t := spawn work(out, inout out)
+        var t2 Task[i64] = t
+        _ = t2.join()
+    }
+    @scope(tok) {
+        t := spawn work(tok, 1, inout out)
+        _ = t.join()
+    }
+    return 0
+}
+"#;
+        let ast = parse_src(src).unwrap();
+        assert_eq!(ast.decls().len(), 2);
+
+        let bad_tok = parse_src("package main\nfunc main() { @scope(123) {} }\n").unwrap_err();
+        assert_eq!(bad_tok.code, "E0151");
     }
 }

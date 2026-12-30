@@ -1010,6 +1010,110 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, IrType::Void, span, "ArenaExit.result");
             }
+            IrInstKind::StackAlloc { size, align } => {
+                if *size == 0 || *align == 0 || !align.is_power_of_two() {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_stack_alloc",
+                        span,
+                        "invalid StackAlloc size/align (must be non-zero and power-of-two align)",
+                        "ขนาดหรือ alignment ของ StackAlloc ไม่ถูกต้อง",
+                    );
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Ptr, span, "StackAlloc.result");
+            }
+            IrInstKind::PtrOffset { base, .. } => {
+                if let Some(bt) = self.check_value_use(ctx, *base, b_idx, use_pos, span) {
+                    self.verify_type_eq(bt, IrType::Ptr, span, "PtrOffset.base");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Ptr, span, "PtrOffset.result");
+            }
+            IrInstKind::ScopeEnter => {
+                self.verify_type_eq(inst.result_ty, IrType::Ptr, span, "ScopeEnter.result");
+            }
+            IrInstKind::ScopeExit { scope, .. } => {
+                if let Some(st) = self.check_value_use(ctx, *scope, b_idx, use_pos, span) {
+                    self.verify_type_eq(st, IrType::Ptr, span, "ScopeExit.scope");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "ScopeExit.result");
+            }
+            IrInstKind::TaskSpawn {
+                scope,
+                thunk_func,
+                drop_thunk_func,
+                payload_ptr,
+                payload_len,
+                result_offset,
+                result_size,
+            } => {
+                if let Some(st) = self.check_value_use(ctx, *scope, b_idx, use_pos, span) {
+                    self.verify_type_eq(st, IrType::Ptr, span, "TaskSpawn.scope");
+                }
+                if let Some(pt) = self.check_value_use(ctx, *payload_ptr, b_idx, use_pos, span) {
+                    self.verify_type_eq(pt, IrType::Ptr, span, "TaskSpawn.payload_ptr");
+                }
+                if result_offset.saturating_add(*result_size) > *payload_len {
+                    self.emit(
+                        "E0301",
+                        "ir_task_spawn_bounds",
+                        span,
+                        "TaskSpawn result range exceeds payload_len",
+                        "ช่วง result ของ TaskSpawn เกินขนาด payload_len",
+                    );
+                }
+                for (label, fid) in std::iter::once(("thunk_func", Some(*thunk_func)))
+                    .chain(std::iter::once(("drop_thunk_func", *drop_thunk_func)))
+                {
+                    if let Some(id) = fid {
+                        let ok = self.raw.functions.get(id.0 as usize).is_some_and(|f| {
+                            f.ret == IrType::Void
+                                && f.params.len() == 1
+                                && f.params[0].ty == IrType::Ptr
+                        });
+                        if !ok {
+                            self.emit(
+                                "E0301",
+                                "ir_task_spawn_thunk",
+                                span,
+                                format!(
+                                    "TaskSpawn.{label} must reference a (ptr) -> void function"
+                                ),
+                                format!("TaskSpawn.{label} ต้องอ้างอิงฟังก์ชัน (ptr) -> void"),
+                            );
+                        }
+                    }
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Ptr, span, "TaskSpawn.result");
+            }
+            IrInstKind::TaskJoin {
+                task,
+                result_ptr,
+                result_size,
+            } => {
+                if let Some(tt) = self.check_value_use(ctx, *task, b_idx, use_pos, span) {
+                    self.verify_type_eq(tt, IrType::Ptr, span, "TaskJoin.task");
+                }
+                if let Some(rp) = result_ptr {
+                    if let Some(rt) = self.check_value_use(ctx, *rp, b_idx, use_pos, span) {
+                        self.verify_type_eq(rt, IrType::Ptr, span, "TaskJoin.result_ptr");
+                    }
+                } else if *result_size > 0 {
+                    self.emit(
+                        "E0301",
+                        "ir_task_join_missing_buf",
+                        span,
+                        "TaskJoin requires result_ptr when result_size > 0",
+                        "TaskJoin ต้องมี result_ptr เมื่อ result_size > 0",
+                    );
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "TaskJoin.result");
+            }
+            IrInstKind::LiveTransfer { ptr, .. } => {
+                if let Some(pt) = self.check_value_use(ctx, *ptr, b_idx, use_pos, span) {
+                    self.verify_type_eq(pt, IrType::Ptr, span, "LiveTransfer.ptr");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "LiveTransfer.result");
+            }
             IrInstKind::SlotMapNew { cap, .. } => {
                 if let Some(ct) = self.check_value_use(ctx, *cap, b_idx, use_pos, span) {
                     self.verify_type_eq(ct, IrType::Usize, span, "SlotMapNew.cap");

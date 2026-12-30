@@ -12,10 +12,10 @@ mod rotate;
 mod verify;
 
 pub use ir::{
-    BinOpKind, BlockId, CmpOp, EnumId, ExternId, FuncId, IrBlock, IrEnum, IrEnumVariant,
-    IrExternFn, IrField, IrFunction, IrInst, IrInstKind, IrLocalSlot, IrParam, IrResult, IrStruct,
-    IrTerminator, IrType, OverflowMode, ResultId, SlotId, StdOp, StringId, StructId, TextKind,
-    TraceEventKind, ValueId, register_slots,
+    BinOpKind, BlockId, CmpOp, ContainerKind, EnumId, ExternId, FuncId, IrBlock, IrEnum,
+    IrEnumVariant, IrExternFn, IrField, IrFunction, IrInst, IrInstKind, IrLocalSlot, IrParam,
+    IrResult, IrStruct, IrTerminator, IrType, OverflowMode, ResultId, SlotId, StdOp, StringId,
+    StructId, TextKind, TraceEventKind, ValueId, register_slots,
 };
 
 use std::marker::PhantomData;

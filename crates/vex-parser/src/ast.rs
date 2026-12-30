@@ -179,6 +179,10 @@ pub enum TypeKind {
     SlotMap(Box<TypeExpr>),
     /// ชนิด handle คู่กับ `SlotMap[T]` (`Handle[T]`)
     Handle(Box<TypeExpr>),
+    /// ชนิด owned task handle คู่กับ `@scope` / `spawn` (`Task[T]`, `D-041`)
+    Task(Box<TypeExpr>),
+    /// ชนิด Copy token สำหรับ cooperative cancellation (`CancelToken`, `D-041`)
+    CancelToken,
     /// generic ที่ผู้ใช้ประกาศ (`Box[T]`) — Phase 3 (`D-018`)
     UserGeneric { name: String, args: Vec<TypeExpr> },
 }
@@ -234,6 +238,12 @@ pub enum Stmt {
     Arena {
         size: Expr,
         zero_on_free: bool,
+        body: Block,
+        span: Span,
+    },
+    /// บล็อกทำงานขนานแบบ lexical scoped OS threads (`@scope[(tok)] { ... }`, `D-041`)
+    Scope {
+        token: Option<String>,
         body: Block,
         span: Span,
     },
@@ -350,6 +360,10 @@ pub enum ExprKind {
     },
     /// built-in `dbg(expr)` สำหรับ dev build (บล็อกใน `--release`)
     Dbg {
+        expr: Box<Expr>,
+    },
+    /// แตก task ขนานภายใน `@scope` (`spawn f(args...)`, `D-041`)
+    Spawn {
         expr: Box<Expr>,
     },
     /// การเข้าถึงฟิลด์ (`u.คะแนน`)

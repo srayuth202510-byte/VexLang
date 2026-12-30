@@ -173,7 +173,11 @@ impl IrType {
             Type::Slice(_) => Some(Self::Slice),
             // `SlotMap[T]`/`Handle[T]` และ `Result[T, E]` resolve ผ่าน ModuleLowerer
             Type::Handle(_) => Some(Self::U64),
-            Type::SlotMap(_) | Type::Vec(_) | Type::Map { .. } => Some(Self::Ptr),
+            Type::SlotMap(_)
+            | Type::Vec(_)
+            | Type::Map { .. }
+            | Type::Task(_)
+            | Type::CancelToken => Some(Self::Ptr),
             Type::TestingT => Some(Self::U64),
             Type::Result { .. } => None,
             Type::Struct(name) => struct_ids.get(name).copied().map(Self::Struct),
@@ -429,6 +433,14 @@ impl TextKind {
     }
 }
 
+/// ชนิด container สำหรับ `LiveTransfer` ข้าม thread (`D-041`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerKind {
+    Vec = 0,
+    Map = 1,
+    SlotMap = 2,
+}
+
 /// รายละเอียดคำสั่ง SSA แต่ละชนิด
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrInstKind {
@@ -644,6 +656,45 @@ pub enum IrInstKind {
         handle: ValueId,
         region_id: u32,
         zero_on_free: bool,
+    },
+    /// จอง buffer บน stack ด้วยขนาดและ alignment คงที่ (`IrType::Ptr`)
+    StackAlloc {
+        size: u32,
+        align: u32,
+    },
+    /// เลื่อน pointer ไปข้างหน้า `offset` ไบต์ (`IrType::Ptr`)
+    PtrOffset {
+        base: ValueId,
+        offset: u32,
+    },
+    /// เปิดขอบเขต `@scope` และคืน scope handle (`IrType::Ptr`, `D-041`)
+    ScopeEnter,
+    /// ปิดขอบเขต `@scope` พร้อม join ทุก task ที่ยังไม่จบ (`D-041`)
+    ScopeExit {
+        scope: ValueId,
+        early: bool,
+    },
+    /// แตก task ขนานลง OS thread โดยส่ง packed payload และ thunk (`IrType::Ptr`, `D-041`)
+    TaskSpawn {
+        scope: ValueId,
+        thunk_func: FuncId,
+        drop_thunk_func: Option<FuncId>,
+        payload_ptr: ValueId,
+        payload_len: u32,
+        result_offset: u32,
+        result_size: u32,
+    },
+    /// รอ `Task[T]` จบและคัดลอกผลลัพธ์ลง `result_ptr` (ถ้า `result_size > 0`)
+    TaskJoin {
+        task: ValueId,
+        result_ptr: Option<ValueId>,
+        result_size: u32,
+    },
+    /// แยก/แนบ `Live` node ของ container ข้าม `threadlocal var live` (`D-041`)
+    LiveTransfer {
+        ptr: ValueId,
+        kind: ContainerKind,
+        attach: bool,
     },
     /// สร้าง `SlotMap[T]` ใหม่ (pointer handle)
     SlotMapNew {
@@ -983,6 +1034,42 @@ impl IrInstKind {
                 zero_on_free: _,
             } => {
                 f(handle);
+            }
+            Self::StackAlloc { .. } | Self::ScopeEnter => {}
+            Self::PtrOffset { base, offset: _ } => {
+                f(base);
+            }
+            Self::ScopeExit { scope, early: _ } => {
+                f(scope);
+            }
+            Self::TaskSpawn {
+                scope,
+                payload_ptr,
+                thunk_func: _,
+                drop_thunk_func: _,
+                payload_len: _,
+                result_offset: _,
+                result_size: _,
+            } => {
+                f(scope);
+                f(payload_ptr);
+            }
+            Self::TaskJoin {
+                task,
+                result_ptr,
+                result_size: _,
+            } => {
+                f(task);
+                if let Some(rp) = result_ptr {
+                    f(rp);
+                }
+            }
+            Self::LiveTransfer {
+                ptr,
+                kind: _,
+                attach: _,
+            } => {
+                f(ptr);
             }
             Self::SlotMapNew {
                 cap,

@@ -277,6 +277,7 @@ fn walk_stmt(stmt: &Stmt, meta: &mut AstMetadata) {
             }
             walk_block(body, meta);
         }
+        Stmt::Scope { body, .. } => walk_block(body, meta),
         Stmt::Defer { body, .. } => match body {
             DeferBody::Block(b) => walk_block(b, meta),
             DeferBody::Expr(e) => walk_expr(e, meta),
@@ -307,7 +308,9 @@ fn walk_expr(expr: &Expr, meta: &mut AstMetadata) {
                 walk_expr(&a.expr, meta);
             }
         }
-        ExprKind::Dbg { expr: inner } | ExprKind::Try { expr: inner } => walk_expr(inner, meta),
+        ExprKind::Dbg { expr: inner }
+        | ExprKind::Try { expr: inner }
+        | ExprKind::Spawn { expr: inner } => walk_expr(inner, meta),
         ExprKind::Field { base, .. } => walk_expr(base, meta),
         ExprKind::Slice { base, start, end } => {
             walk_expr(base, meta);

@@ -212,7 +212,7 @@ func consumer(ch Channel[i64]) i64 {
 
 ## 6. สัญญาระดับ Runtime (`rt/vexrt.zig`, `D-039`)
 
-เขียนเพียงชุดเดียวใน [vexrt.zig](../../crates/vex-backend-cranelift/rt/vexrt.zig) ด้วย `std.Thread`, `std.Thread.Mutex`, `std.Thread.Condition`, และ `std.atomic.Value(bool)`:
+เขียนเพียงชุดเดียวใน [vexrt.zig](../../crates/vex-backend-cranelift/rt/vexrt.zig) ด้วย POSIX threads (`pthread_create`, `pthread_join`, `pthread_exit`) และ `std.atomic.Value` (M2 เพิ่ม `std.Thread.Mutex` / `std.Thread.Condition` สำหรับ `Channel[T]`):
 
 1. **Invariant การโอน `Live` list ข้าม thread (สำคัญมาก):**
    - เมื่อ `move` owned container (`Vec`/`Map`/`SlotMap` รวมถึงที่ซ้อนอยู่ใน `struct`/`enum`/`Result`) ข้าม `spawn` หรือ `Channel.send`:
@@ -257,11 +257,11 @@ func consumer(ch Channel[i64]) i64 {
 ## 8. เกณฑ์การยอมรับ (Acceptance Checklist)
 
 ### M1
-- [ ] Lexer/Parser รองรับ `@scope`, `@scope(tok)`, `spawn`, `Task[T]` พร้อม `E0250`–`E0252` และ `E0213`
-- [ ] `compile_fail` tests จับ data race (`inout`+`let`, `inout`+`inout`, slice root overlap, use-after-move, raw pointer นอก `unsafe`) พร้อม `suggested_edits`
-- [ ] แถวใหม่ของ `Task[T]`, `t.join()` ใน `lifetime_matrix.rs` พร้อมคู่ปลอดภัยผ่านครบ
-- [ ] ทดสอบ `Live` list transfer เมื่อ `move` `Vec`/`Map`/`SlotMap` ข้าม `spawn` และคืนหน่วยความจำครั้งเดียวไม่เกิด race/double-free
-- [ ] ทดสอบ child panic และ `@arena(..., zero_on_free)` wipe ครบก่อน parent ออก ทั้ง `vex run` (JIT), `vex test`, และ `vex build` (AOT)
+- [x] Lexer/Parser รองรับ `@scope`, `@scope(tok)`, `spawn`, `Task[T]` พร้อม `E0250`–`E0252` และ `E0213`
+- [x] `compile_fail` tests จับ data race (`inout`+`let`, `inout`+`inout`, slice root overlap, use-after-move, raw pointer นอก `unsafe`) พร้อม `suggested_edits`
+- [x] แถวใหม่ของ `Task[T]`, `t.join()` ใน `lifetime_matrix.rs` พร้อมคู่ปลอดภัยผ่านครบ
+- [x] ทดสอบ `Live` list transfer เมื่อ `move` `Vec`/`Map`/`SlotMap` ข้าม `spawn` และคืนหน่วยความจำครั้งเดียวไม่เกิด race/double-free
+- [x] ทดสอบ child panic และ `@arena(..., zero_on_free)` wipe ครบก่อน parent ออก ทั้ง `vex run` (JIT), `vex test`, และ `vex build` (AOT)
 
 ### M2
 - [ ] `CancelToken` (`tok.is_cancelled()`, `tok.cancel()`) และแถว `CancelToken` ใน `lifetime_matrix.rs` ผ่านครบ

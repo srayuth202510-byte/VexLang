@@ -75,6 +75,10 @@ pub enum Type {
     },
     SlotMap(Box<Type>),
     Handle(Box<Type>),
+    /// ชนิด owned task handle คู่กับ `@scope` / `spawn` (`Task[T]`, `D-041`)
+    Task(Box<Type>),
+    /// ชนิด Copy handle สำหรับ cooperative cancellation (`CancelToken`, `D-041`)
+    CancelToken,
     /// ชนิด dynamic array built-in (`Vec[T]`, `D-022`)
     Vec(Box<Type>),
     /// ชนิด map built-in (`Map[K, V]`, `D-022`)
@@ -198,7 +202,9 @@ impl Type {
             | Self::MutPtr(_)
             | Self::SlotMap(_)
             | Self::Vec(_)
-            | Self::Map { .. } => true,
+            | Self::Map { .. }
+            | Self::Task(_)
+            | Self::CancelToken => true,
             Self::Result { ok, err } => {
                 ok.can_hold_region_ref(structs) || err.can_hold_region_ref(structs)
             }
@@ -265,11 +271,13 @@ impl Type {
             | Self::Void
             | Self::ConstPtr(_)
             | Self::MutPtr(_)
-            | Self::Handle(_) => true,
+            | Self::Handle(_)
+            | Self::CancelToken => true,
             Self::Slice(_)
             | Self::SlotMap(_)
             | Self::Vec(_)
             | Self::Map { .. }
+            | Self::Task(_)
             | Self::TestingT
             | Self::Enum(_) => false,
             Self::Result { ok, err } => ok.is_copy(structs) && err.is_copy(structs),
@@ -277,6 +285,108 @@ impl Type {
                 // ป้องกัน recursion กรณี struct ผิดพลาดก่อนผ่านการตรวจวงจร
                 info.fields.iter().all(|f| f.ty.is_copy(structs))
             }),
+        }
+    }
+
+    /// ตรวจว่าชนิดนี้มี raw pointer (`*const T` หรือ `*mut T`) โดยตรงหรือซ้อนอยู่ภายใน (`E0251`, `05-concurrency.md`)
+    #[must_use]
+    pub fn contains_raw_pointer(
+        &self,
+        structs: &BTreeMap<String, StructInfo>,
+        enums: &BTreeMap<String, EnumInfo>,
+    ) -> bool {
+        self.contains_raw_pointer_inner(structs, enums, &mut BTreeSet::new())
+    }
+
+    /// ตัวช่วย recursive ของ `contains_raw_pointer` พร้อมตัวกันวงจร
+    fn contains_raw_pointer_inner(
+        &self,
+        structs: &BTreeMap<String, StructInfo>,
+        enums: &BTreeMap<String, EnumInfo>,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        match self {
+            Self::ConstPtr(_) | Self::MutPtr(_) => true,
+            Self::Slice(elem) | Self::Vec(elem) | Self::SlotMap(elem) | Self::Task(elem) => {
+                elem.contains_raw_pointer_inner(structs, enums, visited)
+            }
+            Self::Map { key, val } => {
+                key.contains_raw_pointer_inner(structs, enums, visited)
+                    || val.contains_raw_pointer_inner(structs, enums, visited)
+            }
+            Self::Result { ok, err } => {
+                ok.contains_raw_pointer_inner(structs, enums, visited)
+                    || err.contains_raw_pointer_inner(structs, enums, visited)
+            }
+            Self::Struct(name) => {
+                visited.insert(name.clone())
+                    && structs.get(name).is_some_and(|info| {
+                        info.fields
+                            .iter()
+                            .any(|f| f.ty.contains_raw_pointer_inner(structs, enums, visited))
+                    })
+            }
+            Self::Enum(name) => {
+                visited.insert(name.clone())
+                    && enums.get(name).is_some_and(|info| {
+                        info.variants
+                            .iter()
+                            .flat_map(|v| v.fields.iter())
+                            .any(|t| t.contains_raw_pointer_inner(structs, enums, visited))
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// ตรวจว่าชนิดนี้มี `Task[T]` โดยตรงหรือซ้อนอยู่ภายใน (ห้ามเก็บใน container/slice ตาม `KL-006`)
+    #[must_use]
+    pub fn contains_task(
+        &self,
+        structs: &BTreeMap<String, StructInfo>,
+        enums: &BTreeMap<String, EnumInfo>,
+    ) -> bool {
+        self.contains_task_inner(structs, enums, &mut BTreeSet::new())
+    }
+
+    /// ตัวช่วย recursive ของ `contains_task` พร้อมตัวกันวงจร
+    fn contains_task_inner(
+        &self,
+        structs: &BTreeMap<String, StructInfo>,
+        enums: &BTreeMap<String, EnumInfo>,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        match self {
+            Self::Task(_) => true,
+            Self::Slice(elem) | Self::Vec(elem) | Self::SlotMap(elem) => {
+                elem.contains_task_inner(structs, enums, visited)
+            }
+            Self::Map { key, val } => {
+                key.contains_task_inner(structs, enums, visited)
+                    || val.contains_task_inner(structs, enums, visited)
+            }
+            Self::Result { ok, err } => {
+                ok.contains_task_inner(structs, enums, visited)
+                    || err.contains_task_inner(structs, enums, visited)
+            }
+            Self::Struct(name) => {
+                visited.insert(name.clone())
+                    && structs.get(name).is_some_and(|info| {
+                        info.fields
+                            .iter()
+                            .any(|f| f.ty.contains_task_inner(structs, enums, visited))
+                    })
+            }
+            Self::Enum(name) => {
+                visited.insert(name.clone())
+                    && enums.get(name).is_some_and(|info| {
+                        info.variants
+                            .iter()
+                            .flat_map(|v| v.fields.iter())
+                            .any(|t| t.contains_task_inner(structs, enums, visited))
+                    })
+            }
+            _ => false,
         }
     }
 
@@ -353,6 +463,8 @@ impl Type {
             }
             Self::SlotMap(elem) => format!("SlotMap[{}]", elem.display_name()),
             Self::Handle(elem) => format!("Handle[{}]", elem.display_name()),
+            Self::Task(elem) => format!("Task[{}]", elem.display_name()),
+            Self::CancelToken => "CancelToken".to_string(),
             Self::Vec(elem) => format!("Vec[{}]", elem.display_name()),
             Self::Map { key, val } => {
                 format!("Map[{}, {}]", key.display_name(), val.display_name())
