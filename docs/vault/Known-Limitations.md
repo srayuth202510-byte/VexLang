@@ -17,7 +17,7 @@
 
 ## KL-002 — `slotmap_new(cap)` flag `zero_on_free`
 - **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-sema/src/lib.rs](../../crates/vex-sema/src/lib.rs), [crates/vex-ir/src/lower.rs](../../crates/vex-ir/src/lower.rs)
-- **สถานะ:** ปฏิเสธ (`D-024`): `slotmap_new(cap, zero_on_free)` รองรับ flag `zero_on_free` เป็น identifier เท่านั้น อื่น `E0202`
+- **สถานะ:** ปิดแล้ว (`D-024`): `slotmap_new(cap, zero_on_free)` รองรับ flag `zero_on_free` เป็น identifier เท่านั้น อื่น `E0202`
 
 ## KL-003 — ไม่มีตัวแปร Global (`var` ระดับบนสุด) ใน Phase 1–2
 - **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-parser/src/lib.rs](../../crates/vex-parser/src/lib.rs)
@@ -31,4 +31,4 @@
 
 ## KL-005 — Explicit Pointer Cast Syntax (`*mut T → *const T`)
 - **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-sema/src/types.rs](../../crates/vex-sema/src/types.rs)
-- **สถานะ:** ปฏิเสธ (`D-024`): syntax `(*const T)(p)` / `(*mut T)(p)` รองรับ pointer↔pointer แบบครอบชนิด pointer และต้องอยู่ใน `unsafe { ... }`
+- **สถานะ:** ปิดแล้ว (`D-024`): syntax `(*const T)(p)` / `(*mut T)(p)` รองรับ pointer↔pointer แบบครอบชนิด pointer และต้องอยู่ใน `unsafe { ... }`
