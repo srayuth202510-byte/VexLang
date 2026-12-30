@@ -12,6 +12,7 @@ use vex_parser::{
     FuncDecl, IfStmt, MatchStmt, ParamMode, Stmt, TopDecl, TypeExpr, TypeKind, UnaryOp,
 };
 
+use crate::provenance::{OS_ARGS, Sources};
 use crate::types::{FuncSig, StructInfo, Type, is_place_expr};
 use crate::{BuildProfile, TypeCheckedAst, TypedAst};
 
@@ -77,6 +78,17 @@ struct OwnVar {
     zero_on_free_tainted: bool,
     /// อายุที่ยืนที่สุดของหน่วยความจำที่เขียนถึงได้ผ่านตัวแปรนี้ (`BUG-028`)
     reach: Reach,
+    /// ที่มาของค่าและของสิ่งที่อ่านได้ผ่านค่านี้ (`D-033`)
+    sources: Sources,
+}
+
+/// พารามิเตอร์ของฟังก์ชันที่กำลังตรวจ
+#[derive(Debug, Clone)]
+struct ParamInfo {
+    mode: ParamMode,
+    /// raw pointer เขียนได้เฉพาะใน `unsafe` ผู้เขียนจึงรับผิดชอบอายุเอง
+    is_pointer: bool,
+    span: Span,
 }
 
 /// อายุของหน่วยความจำ: `0` = ของผู้เรียกหรืออยู่ตลอดโปรแกรม, `d + 1` = หมดอายุเมื่อ scope ลำดับ `d` จบ
@@ -156,6 +168,7 @@ pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<
         next_region_id: 0,
         region_stack: Vec::new(),
         match_sources: Vec::new(),
+        params: BTreeMap::new(),
         is_dev: checked.program.profile() == BuildProfile::Dev,
         ensures: Vec::new(),
         diagnostics: Vec::new(),
@@ -192,6 +205,7 @@ struct OwnershipVerifier {
     next_region_id: u32,
     region_stack: Vec<RegionTag>,
     match_sources: Vec<MatchSource>,
+    params: BTreeMap<String, ParamInfo>,
     is_dev: bool,
     /// เงื่อนไข `ensures` ของฟังก์ชันปัจจุบัน ซึ่ง `?` ต้องตรวจด้วย (ว่างเสมอใน `--release`)
     ensures: Vec<Expr>,
@@ -265,6 +279,7 @@ impl OwnershipVerifier {
                     escape_region,
                     zero_on_free_tainted,
                     reach,
+                    sources: Sources::default(),
                 },
             );
         }
@@ -296,6 +311,7 @@ impl OwnershipVerifier {
         self.loop_frames.clear();
         self.region_stack.clear();
         self.match_sources.clear();
+        self.params.clear();
         self.ensures.clear();
         if self.is_dev {
             let ensures = func
@@ -309,7 +325,17 @@ impl OwnershipVerifier {
         let sig = self.functions.get(&func.name).cloned();
         for (i, p) in func.params.iter().enumerate() {
             let param_ty = sig.as_ref().and_then(|s| s.params.get(i).cloned());
+            let sources = Sources::root(&p.name, self.shares_ref_memory(param_ty.as_ref()));
+            self.params.insert(
+                p.name.clone(),
+                ParamInfo {
+                    mode: p.mode,
+                    is_pointer: matches!(param_ty, Some(Type::ConstPtr(_) | Type::MutPtr(_))),
+                    span: p.span.clone(),
+                },
+            );
             self.bind_var(p.name.clone(), param_ty, Some(p.mode), None, None, false);
+            self.set_sources(&p.name, sources);
         }
 
         let terminated = self.check_block(&func.body, false);
@@ -354,8 +380,10 @@ impl OwnershipVerifier {
                 let tainted = self.expr_zero_on_free_tainted(value);
                 self.consume_into_binding(name, value);
                 let reach = self.expr_reach(value);
+                let sources = self.expr_sources(value);
                 self.bind_var(name.clone(), ty, None, origin, region, tainted);
                 self.limit_reach(name, reach);
+                self.set_sources(name, sources);
                 false
             }
             Stmt::VarDecl {
@@ -382,8 +410,12 @@ impl OwnershipVerifier {
                     self.consume_into_binding(name, val);
                 }
                 let reach = value.as_ref().map_or(REACH_NONE, |v| self.expr_reach(v));
+                let sources = value
+                    .as_ref()
+                    .map_or_else(Sources::default, |v| self.expr_sources(v));
                 self.bind_var(name.clone(), var_ty, None, origin, region, tainted);
                 self.limit_reach(name, reach);
+                self.set_sources(name, sources);
                 false
             }
             Stmt::Assign {
@@ -430,6 +462,7 @@ impl OwnershipVerifier {
                     }
                     let own_reach = target_depth.map_or(REACH_NONE, |d| d + 1);
                     let value_reach = self.expr_reach(value);
+                    let value_sources = self.expr_sources(value);
                     self.check_local_ref_escape_to_var(name, own_reach, origin, span);
                     // `x = x` เป็น no-op ใน `vex-ir` จึงไม่ถือว่าโอนความเป็นเจ้าของ
                     if !matches!(&value.kind, ExprKind::Ident(src) if src == name) {
@@ -443,6 +476,7 @@ impl OwnershipVerifier {
                         var.reach = own_reach;
                     }
                     self.limit_reach(name, value_reach);
+                    self.set_sources(name, value_sources);
                     return false;
                 }
                 // การกำหนดค่าให้ฟิลด์หรือผ่าน pointer ต้องมี place ต้นทางที่ยัง Live
@@ -462,6 +496,14 @@ impl OwnershipVerifier {
                 // ตัดสินจากหน่วยความจำที่เขียนถึงจริง ไม่ใช่จากตัวแปรที่ใช้เขียน (`BUG-028`)
                 let target_reach = self.write_reach(target);
                 let value_reach = self.expr_reach(value);
+                let value_sources = self.expr_sources(value);
+                let memory = self
+                    .target_memory(target)
+                    .map(|base| self.raw_sources(base).memory(false));
+                if let Some(memory) = &memory {
+                    self.check_param_store(memory, &value_sources, span);
+                }
+                self.store_sources(root.as_deref(), memory.as_ref(), &value_sources);
                 self.check_local_ref_escape_to_var(&label, target_reach, value_origin, span);
                 let escapes = value_region.is_some_and(|reg| target_reach <= reg.scope_depth);
                 if escapes {
@@ -1004,6 +1046,7 @@ impl OwnershipVerifier {
         let region = self.expr_escape_region(value);
         let tainted = self.expr_zero_on_free_tainted(value);
         let reach = self.expr_reach(value);
+        let sources = self.expr_sources(value);
         let owns = ty.as_ref().is_none_or(|t| self.type_owns_container(t));
         // ค่าชั่วคราวถูกคืนเมื่อจบ `match` จึงโอนตัวแปรที่ห่ออยู่ไปด้วย (คู่กับ `lower_match`)
         self.consume_temporary(value);
@@ -1042,6 +1085,10 @@ impl OwnershipVerifier {
                     region.filter(|_| holds_ref),
                     tainted,
                 );
+                if holds_ref {
+                    let payload = sources.clone().field(&format!("{}.{i}", arm.variant));
+                    self.set_sources(name, payload);
+                }
                 if let Some(var) = self.scopes.last_mut().and_then(|s| s.get_mut(name)) {
                     var.is_match_payload = true;
                 }
@@ -1223,6 +1270,7 @@ impl OwnershipVerifier {
                 let region = Self::deeper_region(var.escape_region, new.escape_region);
                 let origin =
                     Self::combine_local_ref_origin(var.local_ref_origin, new.local_ref_origin);
+                changed |= var.sources.absorb(&new.sources);
                 if new.reach < var.reach
                     || depth(region) != depth(var.escape_region)
                     || origin != var.local_ref_origin
@@ -1293,6 +1341,7 @@ impl OwnershipVerifier {
                             Self::deeper_region(out_var.escape_region, in_var.escape_region);
                         out_var.zero_on_free_tainted |= in_var.zero_on_free_tainted;
                         out_var.reach = out_var.reach.min(in_var.reach);
+                        out_var.sources.absorb(&in_var.sources);
                     }
                 }
             }
@@ -1582,6 +1631,15 @@ impl OwnershipVerifier {
                 let args_reach = self.args_reach(args);
                 self.limit_reach(&root, args_reach);
                 self.limit_nested_reach(args_reach);
+
+                let values = self.args_sources(args);
+                let memory = self
+                    .target_memory(base)
+                    .map(|b| self.raw_sources(b).memory(false));
+                if let Some(memory) = &memory {
+                    self.check_param_store(memory, &values, &callee.span);
+                }
+                self.store_sources(Some(&root), memory.as_ref(), &values.nested(1));
             }
             return;
         }
@@ -1761,6 +1819,7 @@ impl OwnershipVerifier {
         }
 
         let args_reach = self.args_reach(args);
+        let args_sources = self.args_sources(args);
 
         // 2.5) Local O(n) Type-Directed (`D-016`): ป้องกัน region escape / ref escape และส่งต่อ taint ผ่านพารามิเตอร์ `inout`
         for (idx, arg) in args.iter().enumerate() {
@@ -1842,6 +1901,20 @@ impl OwnershipVerifier {
                 self.taint_stored_memory(&root);
             }
             self.limit_reach(&root, args_reach);
+            if sig
+                .params
+                .get(idx)
+                .is_some_and(|t| t.can_hold_region_ref(&self.structs))
+            {
+                // ฟังก์ชันอาจเก็บอาร์กิวเมนต์ใดก็ได้ลงในตัวแปรหรือในหน่วยความจำที่มันชี้
+                let plain = self.is_plain_memory(sig.params.get(idx));
+                let memory = self.expr_sources(&arg.expr).memory(!plain);
+                self.check_param_store(&memory, &args_sources, &arg.span);
+                let mut stored = args_sources.clone();
+                stored.absorb(&args_sources.clone().nested(1));
+                self.store_sources(Some(&root), Some(&memory), &args_sources);
+                self.store_sources(Some(&root), None, &stored);
+            }
         }
         if args
             .iter()
@@ -2691,6 +2764,232 @@ impl OwnershipVerifier {
             } => self.raw_reach(base),
             _ => self.raw_reach(target),
         }
+    }
+
+    /// ชี้หน่วยความจำที่เก็บค่ามีอายุได้เพียงชั้นเดียว เช่น `[]str` แต่ไม่ใช่ `[][]str` หรือ struct
+    fn is_plain_memory(&self, ty: Option<&Type>) -> bool {
+        match ty {
+            Some(Type::Str) => true,
+            Some(Type::Slice(elem) | Type::ConstPtr(elem) | Type::MutPtr(elem)) => {
+                matches!(**elem, Type::Str) || !elem.can_hold_region_ref(&self.structs)
+            }
+            _ => false,
+        }
+    }
+
+    /// ที่มาของค่า `expr` ว่างเมื่อค่านั้นไม่มีอายุ เช่น ตัวเลขหรือข้อความคงที่
+    fn expr_sources(&self, expr: &Expr) -> Sources {
+        let ty = self.infer_expr_type(expr);
+        if ty
+            .as_ref()
+            .is_some_and(|t| !t.can_hold_region_ref(&self.structs))
+        {
+            return Sources::default();
+        }
+        let sources = self.raw_sources(expr);
+        if self.shares_ref_memory(ty.as_ref()) {
+            sources
+        } else {
+            sources.not_memory()
+        }
+    }
+
+    fn args_sources(&self, args: &[CallArg]) -> Sources {
+        self.union_sources(args.iter().map(|a| &a.expr))
+    }
+
+    fn union_sources<'e>(&self, exprs: impl Iterator<Item = &'e Expr>) -> Sources {
+        let mut out = Sources::default();
+        for expr in exprs {
+            out.absorb(&self.expr_sources(expr));
+        }
+        out
+    }
+
+    fn raw_sources(&self, expr: &Expr) -> Sources {
+        match &expr.kind {
+            ExprKind::Ident(name) => self
+                .lookup_var(name)
+                .map_or_else(Sources::default, |v| v.sources.clone()),
+            ExprKind::Field { base, name } if self.is_pointer_expr(base) => {
+                self.raw_sources(base).element().field(name)
+            }
+            ExprKind::Field { base, name } => self.raw_sources(base).field(name),
+            ExprKind::Index { base, .. } => self.raw_sources(base).element(),
+            ExprKind::Slice { base, .. } => self.raw_sources(base),
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => self.raw_sources(operand).element(),
+            // `&b[0]` ชี้หน่วยความจำก้อนเดียวกับ `b` ส่วน `&x` ชี้ตัวแปร `x` เอง
+            ExprKind::Unary {
+                op: UnaryOp::AddrOf,
+                operand,
+            } => match self.target_memory(operand) {
+                Some(base) => self.raw_sources(base),
+                None => self.raw_sources(operand).nested(1),
+            },
+            ExprKind::Try { expr: inner }
+            | ExprKind::Dbg { expr: inner }
+            | ExprKind::PointerCast { expr: inner, .. } => self.raw_sources(inner),
+            ExprKind::Call { callee, args } => self.call_sources(expr, callee, args),
+            ExprKind::StructLit { fields, .. } | ExprKind::GenericStructLit { fields, .. } => {
+                self.union_sources(fields.iter().map(|f| &f.value))
+            }
+            ExprKind::EnumVariant { args, .. } => self.union_sources(args.iter()),
+            ExprKind::UnsafeBlock(block) => match block.stmts.last() {
+                Some(Stmt::Expr { expr: tail, .. }) => self.raw_sources(tail),
+                _ => Sources::default(),
+            },
+            _ => Sources::default(),
+        }
+    }
+
+    fn call_sources(&self, call: &Expr, callee: &Expr, args: &[CallArg]) -> Sources {
+        match &callee.kind {
+            ExprKind::Ident(name) if name == "arena_alloc" => {
+                Sources::root(&format!("#{}", call.span.byte_start), true)
+            }
+            // คัดลอกลง arena ของฟังก์ชันนี้ ซึ่งกฎ region คุมอยู่แล้ว
+            ExprKind::Ident(name) if name == "arena_str" => Sources::default(),
+            ExprKind::Ident(name) if matches!(name.as_str(), "Ok" | "Err") => {
+                self.args_sources(args)
+            }
+            ExprKind::Field { base, name } => match self.std_module_alias(base) {
+                Some("os") if name == "args" => Sources::root(OS_ARGS, true),
+                Some("text") if name == "from_utf8" => Sources::default(),
+                Some(_) => self.returned_sources(args),
+                None if name == "must" => self.args_sources(args),
+                None => self.raw_sources(base).element(),
+            },
+            _ => self.returned_sources(args),
+        }
+    }
+
+    fn returned_sources(&self, args: &[CallArg]) -> Sources {
+        let mut out = Sources::default();
+        for arg in args {
+            let plain = self.is_plain_memory(self.infer_expr_type(&arg.expr).as_ref());
+            out.absorb(&self.expr_sources(&arg.expr).returned(plain));
+        }
+        out
+    }
+
+    fn is_pointer_expr(&self, expr: &Expr) -> bool {
+        matches!(
+            self.infer_expr_type(expr),
+            Some(Type::ConstPtr(_) | Type::MutPtr(_))
+        )
+    }
+
+    /// นิพจน์ที่ชี้หน่วยความจำซึ่ง `target` อยู่ (`b` ของ `b[0].s`); `None` เมื่ออยู่ในตัวแปรเอง
+    fn target_memory<'e>(&self, target: &'e Expr) -> Option<&'e Expr> {
+        match &target.kind {
+            ExprKind::Field { base, .. } if !self.is_pointer_expr(base) => self.target_memory(base),
+            ExprKind::Field { base, .. }
+            | ExprKind::Index { base, .. }
+            | ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand: base,
+            } => Some(base),
+            _ => None,
+        }
+    }
+
+    fn set_sources(&mut self, name: &str, sources: Sources) {
+        let shares = self
+            .lookup_var(name)
+            .is_some_and(|v| self.shares_ref_memory(v.ty.as_ref()));
+        if let Some(var) = self.lookup_var_mut(name) {
+            var.sources = if shares {
+                sources
+            } else {
+                sources.not_memory()
+            };
+        }
+    }
+
+    /// บันทึกว่า `values` ถูกเก็บแล้ว ทุกตัวแปรที่มองเห็น `memory` เดียวกันอ่านเจอได้
+    fn store_sources(&mut self, root: Option<&str>, memory: Option<&Sources>, values: &Sources) {
+        if let Some(memory) = memory {
+            for var in self.scopes.iter_mut().flat_map(BTreeMap::values_mut) {
+                let seen = var.sources.after_store(memory, values);
+                var.sources.absorb(&seen);
+            }
+        } else if let Some(var) = root.and_then(|r| self.lookup_var_mut(r)) {
+            var.sources.absorb(values);
+        }
+    }
+
+    /// `D-033`: เก็บค่าจากพารามิเตอร์อื่นลงในหน่วยความจำของพารามิเตอร์ที่ไม่ใช่ `inout` ไม่ได้
+    /// เพราะหัวฟังก์ชันไม่ได้บอกผู้เรียกว่าอายุของสองค่านี้เกี่ยวข้องกัน
+    fn check_param_store(&mut self, memory: &Sources, values: &Sources, span: &Span) {
+        let conflict = memory.iter().find_map(|m| {
+            let param = self.params.get(&m.root);
+            let closed = match param {
+                Some(p) => p.mode != ParamMode::Inout && !p.is_pointer,
+                None => m.root == OS_ARGS,
+            };
+            let value = values
+                .iter()
+                .find(|v| self.params.contains_key(&v.root) && !m.already_holds(v))?;
+            closed.then(|| (m.root.clone(), value.root.clone(), param.cloned()))
+        });
+        let Some((target, value, param)) = conflict else {
+            return;
+        };
+        let Some(param) = param else {
+            self.emit_with_edit(
+                "E0209",
+                "param_store_escape",
+                span.clone(),
+                format!("cannot store a value from parameter `{value}` in `{target}`, which lives for the whole program"),
+                format!("ห้ามเก็บค่าจากพารามิเตอร์ `{value}` ลงใน `{target}` ซึ่งอยู่ตลอดโปรแกรม"),
+                SuggestedEdit {
+                    span: span.clone(),
+                    replacement: "/* store in your own slice */".to_string(),
+                    description: "เก็บลงใน slice ที่จองเองแทน".to_string(),
+                },
+            );
+            return;
+        };
+        let (from_en, from_th) = if value == target {
+            (
+                format!("another part of `{value}`"),
+                format!("ส่วนอื่นของ `{value}`"),
+            )
+        } else {
+            (
+                format!("parameter `{value}`"),
+                format!("พารามิเตอร์ `{value}`"),
+            )
+        };
+        // จุดแทรก `inout` อยู่หน้าชื่อพารามิเตอร์ในหัวฟังก์ชัน
+        let mut insert_at = param.span;
+        insert_at.byte_end = insert_at.byte_start;
+        let replacement = if param.mode == ParamMode::Move {
+            "/* inout */ "
+        } else {
+            "inout "
+        };
+        self.emit_with_edit(
+            "E0209",
+            "param_store_escape",
+            span.clone(),
+            format!(
+                "storing a value from {from_en} in the memory of `{target}` requires `inout {target}`, so callers can check that it lives long enough"
+            ),
+            format!(
+                "การเก็บค่าจาก{from_th} ลงในหน่วยความจำของ `{target}` ต้องประกาศ `inout {target}` เพื่อให้ผู้เรียกตรวจได้ว่าค่าอยู่นานพอ"
+            ),
+            SuggestedEdit {
+                span: insert_at,
+                replacement: replacement.to_string(),
+                description: format!(
+                    "ประกาศ `inout {target}` ในหัวฟังก์ชัน และส่ง `inout` ที่จุดเรียก"
+                ),
+            },
+        );
     }
 
     /// ค่าที่ชี้ `reach` ถูกเก็บลงใน `name` แล้ว

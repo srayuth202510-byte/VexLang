@@ -86,7 +86,7 @@ func id(b []str) []str {{ return b }}
 func wrap(b []str) Result[[]str, str] {{ return Ok(b) }}
 func put(inout b []str, s str) {{ b[0] = s }}
 func set(inout a []str, b []str) {{ a = b }}
-func keep(n [][]str, b []str) {{ n[0] = b }}
+func keep(inout n [][]str, b []str) {{ n[0] = b }}
 
 pub func main() i32 {{
     @arena(4096) {{
@@ -130,7 +130,7 @@ fn rejects_storing_inner_arena_values_through_any_alias() {
         format!("{fresh}\n set(inout c, o)\n c[0] = NEW"),
         "var n [][]str = arena_alloc(1)\n n[0] = o\n n[0][0] = NEW".to_string(),
         "var n [][]str = arena_alloc(1)\n m := n\n n[0] = o\n m[0][0] = NEW".to_string(),
-        "var n [][]str = arena_alloc(1)\n keep(n, o)\n n[0][0] = NEW".to_string(),
+        "var n [][]str = arena_alloc(1)\n keep(inout n, o)\n n[0][0] = NEW".to_string(),
         "a := os.args()\n a[0] = NEW".to_string(),
         // รอบที่สองของลูปเห็นสิ่งที่รอบแรกตั้งไว้
         format!("{fresh}\n for var i i64 = 0; i < 2; i = i + 1 {{\n c[0] = NEW\n c = o\n }}"),
