@@ -1032,8 +1032,28 @@ impl<'a> Verifier<'a> {
                 args,
                 result_id,
             } => {
-                for a in args {
-                    let _ = self.check_value_use(ctx, *a, b_idx, use_pos, span);
+                let params = op.param_types();
+                if args.len() != params.len() {
+                    self.emit(
+                        "E0301",
+                        "ir_std_call_arity",
+                        span,
+                        format!(
+                            "StdCall {op:?} expects {} argument(s), found {}",
+                            params.len(),
+                            args.len()
+                        ),
+                        format!(
+                            "StdCall {op:?} ต้องการ {} อาร์กิวเมนต์ แต่พบ {}",
+                            params.len(),
+                            args.len()
+                        ),
+                    );
+                }
+                for (a, want) in args.iter().zip(params) {
+                    if let Some(at) = self.check_value_use(ctx, *a, b_idx, use_pos, span) {
+                        self.verify_type_eq(at, *want, span, "StdCall.arg");
+                    }
                 }
                 let expected_ret = match op {
                     crate::StdOp::TextUtf8ByteLen

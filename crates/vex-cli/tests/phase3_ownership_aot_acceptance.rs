@@ -1,4 +1,4 @@
-//! Regression acceptance tests สำหรับ `BUG-015` .. `BUG-021` (ownership ของ container, ความตรงกันของ JIT/AOT, runtime shim)
+//! Regression acceptance tests สำหรับ `BUG-015` .. `BUG-021`, `BUG-023` (ownership ของ container, ความตรงกันของ JIT/AOT, runtime shim)
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -568,5 +568,45 @@ fn bug021_dependency_symlink_loops_and_escapes_are_rejected() {
         // `E0003` (IO error) ใช้ EXIT_SOFTWARE ตามสัญญา exit code เดิมของ CLI
         assert_eq!(out.status.code(), Some(70), "{name}: {}", stderr(&out));
         assert!(stderr(&out).contains(expected), "{name}: {}", stderr(&out));
+    }
+}
+
+/// `BUG-023`: literal ที่ส่งให้ฟังก์ชัน std ต้องได้ชนิดของพารามิเตอร์ ทั้ง JIT และ AOT
+#[test]
+fn bug023_std_call_literals_take_the_parameter_type() {
+    let dir = TempDir::new("bug023");
+    let cases = [
+        ("literal", "os.exit(3)", 3),
+        ("negative", "os.exit(-1)", 255),
+        ("expr", "os.exit(1 + 2 * 3)", 7),
+        ("typed", "os.exit(i32(4))", 4),
+        ("variable", "c := i32(5)\n    os.exit(c)", 5),
+        ("mixed", "c := i32(5)\n    os.exit(1 + c)", 6),
+        (
+            "grapheme",
+            "n := text.grapheme_next(\"ab\", 1)\n    os.exit(i32(n))",
+            2,
+        ),
+    ];
+    for (name, body, code) in cases {
+        let file = format!("{name}.vex");
+        let src = format!(
+            "package main\nimport \"std/os\"\nimport \"std/text\"\npub func main() i32 {{\n    {body}\n    return 99\n}}\n"
+        );
+        let bin = dir.build(&file, &src);
+        let aot = must(Command::new(&bin).output(), "run built binary");
+        assert_eq!(
+            aot.status.code(),
+            Some(code),
+            "AOT {name}: {}",
+            stderr(&aot)
+        );
+        let jit = vex(&["run", path_str(&dir.0.join(&file))]);
+        assert_eq!(
+            jit.status.code(),
+            Some(code),
+            "JIT {name}: {}",
+            stderr(&jit)
+        );
     }
 }

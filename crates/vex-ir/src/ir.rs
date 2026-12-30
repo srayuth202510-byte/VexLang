@@ -350,6 +350,27 @@ pub enum StdOp {
     NetTcpConnect,
 }
 
+impl StdOp {
+    /// ชนิดอาร์กิวเมนต์ที่ runtime รับ · ใช้ทั้งตอน lowering และ verifier (`BUG-023`)
+    pub fn param_types(self) -> &'static [IrType] {
+        match self {
+            Self::TextGraphemeNext => &[IrType::Str, IrType::Usize],
+            Self::OsExit => &[IrType::I32],
+            Self::IoReadLine | Self::OsArgs | Self::ClockNowMs => &[],
+            Self::TextUtf8ByteLen
+            | Self::TextUtf8CodepointCount
+            | Self::TextUtf8GraphemeCount
+            | Self::TextNfc
+            | Self::TextIsValidUtf8
+            | Self::IoPrint
+            | Self::IoPrintln
+            | Self::IoEprint
+            | Self::OsGetenv
+            | Self::NetTcpConnect => &[IrType::Str],
+        }
+    }
+}
+
 /// รายละเอียดคำสั่ง SSA แต่ละชนิด
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrInstKind {

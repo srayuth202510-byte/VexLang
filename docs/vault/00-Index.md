@@ -5,7 +5,7 @@
 | ไฟล์ | ใช้เมื่อ |
 |---|---|
 | [Decisions.md](Decisions.md) | ก่อนเสนอเปลี่ยนสถาปัตยกรรม, syntax, backend หรือขอบเขต (`D-001`–`D-026`) |
-| [Bug-Playbook.md](Bug-Playbook.md) | ก่อนแก้โค้ด และเมื่อเจอบั๊กที่เกิดซ้ำได้ (`INH-001`–`INH-003`, `BUG-001`–`BUG-022`) |
+| [Bug-Playbook.md](Bug-Playbook.md) | ก่อนแก้โค้ด และเมื่อเจอบั๊กที่เกิดซ้ำได้ (`INH-001`–`INH-003`, `BUG-001`–`BUG-023`) |
 | [Known-Limitations.md](Known-Limitations.md) | ข้อจำกัดที่รับรู้แล้ว (`KL-001`–`KL-007`) |
 | [project_plan.md](../../project_plan.md) | ภาพรวม Vision, Pillars, Taste of Vex และ Roadmap Phase 1–4 |
 | [01-mvp.md](../spec/01-mvp.md) | สเปก Phase 1 MVP (Lexer, EBNF, Type/Numeric rules, Diagnostics JSON, Minimal IR) |

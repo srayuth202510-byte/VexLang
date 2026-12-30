@@ -3007,8 +3007,15 @@ impl<'m> FnLowerer<'m> {
             _ => return None,
         };
         let mut arg_vals = Vec::with_capacity(args.len());
-        for a in args {
-            let (v, _, _) = self.lower_expr(&a.expr, None)?;
+        for (i, a) in args.iter().enumerate() {
+            // literal ไม่มีชนิดในตัว ต้องบอกชนิดของพารามิเตอร์ ไม่งั้นจะกลายเป็น `i64`
+            let want = op.param_types().get(i).and_then(|ty| match ty {
+                IrType::Str => Some(Type::Str),
+                IrType::Usize => Some(Type::Usize),
+                IrType::I32 => Some(Type::I32),
+                _ => None,
+            });
+            let (v, _, _) = self.lower_expr(&a.expr, want.as_ref())?;
             arg_vals.push(v);
         }
         let result_id = res_pair.map(|(ok_ir, err_ir)| self.module.intern_result(ok_ir, err_ir));

@@ -653,4 +653,40 @@ func main() i32 {
         assert!(saw_branch);
         assert!(saw_exit);
     }
+
+    /// ตัวตรวจ IR ต้องจับอาร์กิวเมนต์ของ `StdCall` ที่ผิดชนิดหรือขาด ก่อนถึง backend (`BUG-023`)
+    #[test]
+    fn verifier_rejects_std_call_with_wrong_argument_types_or_count() {
+        let src = r#"package main
+import "std/text"
+func main() i32 {
+    _ = text.grapheme_next("ab", 0)
+    return 0
+}
+"#;
+        type Mutate = fn(&mut Vec<ValueId>);
+        let cases: [(&str, Mutate); 3] = [
+            ("ok", |_| {}),
+            ("ir_type_mismatch", |args| args[1] = args[0]),
+            ("ir_std_call_arity", |args| args.truncate(1)),
+        ];
+        for (want, mutate) in cases {
+            let mut ir = lower_src(src, CheckOptions::dev()).unwrap();
+            let args = ir
+                .functions
+                .iter_mut()
+                .flat_map(|f| &mut f.blocks)
+                .flat_map(|b| &mut b.insts)
+                .find_map(|i| match &mut i.kind {
+                    IrInstKind::StdCall { args, .. } => Some(args),
+                    _ => None,
+                })
+                .unwrap();
+            mutate(args);
+            match instrument_trace(ir) {
+                Ok(_) => assert_eq!(want, "ok"),
+                Err(diags) => assert!(diags.iter().any(|d| d.kind == want), "{want}: {diags:?}"),
+            }
+        }
+    }
 }
