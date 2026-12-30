@@ -1,4 +1,4 @@
-# VexLang — Architecture Decisions (`D-001`–`D-040`)
+# VexLang — Architecture Decisions (`D-001`–`D-041`)
 
 > ห้ามรื้อการตัดสินใจที่บันทึกไว้แล้ว หากเห็นว่าควรเปลี่ยน ให้เสนอเป็น decision ใหม่ต่อท้ายรายการ
 
@@ -352,3 +352,14 @@
   5. **Baseline Runtime Benchmark:** เพิ่ม `scripts/bench-runtime.sh` (มี `--self-test` ตาม `P5`, ตรวจ checksum ทุก workload) และบันทึกผลจริงเทียบ Cranelift dev vs LLVM `-O3` vs `clang -O3` ใน [phase4.md](../benchmarks/phase4.md)
 - **ทางที่ไม่เลือก:** ใช้ `inkwell`/`llvm-sys` (ผูกเวอร์ชัน LLVM เฉพาะเครื่องและเพิ่ม `unsafe` + dependency หนัก); ใช้ `zig cc -x ir` (Zig cc ไม่รองรับ `-x ir`)
 - **ผลเสียที่ยอมรับ:** ต้องมี `clang` ในเครื่องสำหรับ `--release` และต้องมี Zig `0.17.1` สำหรับ `--target` (cross-compile รอบแรกสร้าง sysroot cache); บน CI Linux ตรวจ cross-build `aarch64-linux-musl` จาก header ELF64 ได้ แต่ยังไม่ได้รันไบนารี AArch64 จริง (ใช้ `x86_64-linux-musl` รันจริงแทน)
+
+## D-041 — Structured Concurrency: Lexical Scoped OS Threads (`@scope`, `spawn`, `Task[T]`, Bounded `Channel[T]`)
+- **สถานะ:** Accepted (สเปก Phase 4 — [05-concurrency.md](../spec/05-concurrency.md))
+- **ตัดสินใจ:**
+  1. **โมเดลหลักเป็น Lexical Scoped OS Threads:** ใช้ `@scope { ... }` / `@scope(tok) { ... }` (directive แบบเดียวกับ `@arena` เพื่อไม่ยึด `scope` เป็น keyword) และเพิ่ม keyword เดียวคือ `spawn` รับเฉพาะการเรียกฟังก์ชันตรงๆ คืน `Task[T]` ซึ่งต้อง join จบครบก่อนออกจาก `@scope` (ห้าม detached/orphan thread และห้าม kill thread กลางคัน)
+  2. **Data-Race Safety แบบ $O(n)$ ต่อยอด `D-004`:** ถือว่าทุก `spawn` และโค้ดตัวแม่หลังจุด `spawn` ทำงานพร้อมกันจนจบ `@scope`; `let` อ่านร่วมได้, `inout` ซ้อนทับเป็น `E0204` (รวม slice root เดียวกันแบบ conservative), `move` ทำให้เป็น `Moved` (`E0208`), raw pointer นอก `unsafe` เป็น `E0251`, และ `Channel[T]` เป็น built-in เดียวที่แชร์แบบ interior-synchronized `let` ข้าม `spawn` ได้ใน v1
+  3. **`@arena`, Lifetimes & `INH-002`:** อ่าน `let` จาก `@arena` ชั้นนอกได้ฟรี แต่ห้ามจองจาก `@arena` ชั้นนอกใน child task (bump pointer เป็น `threadlocal`); `Task[T]` และ `CancelToken` ผูกอายุกับ `@scope` (`E0209`); `t.join()` สืบทอดอายุตาม [04-lifetimes.md](../spec/04-lifetimes.md) §3; taint `zero_on_free` ส่งต่อข้าม `spawn`/`join`/`Channel` (`E0221`); ต้องเพิ่มแถวใหม่ใน `lifetime_matrix.rs` ก่อน merge โค้ด M1/M2
+  4. **Cleanup, Cancellation & Runtime (`D-039`):** ออกก่อนกำหนดหรือ child panic ตั้ง atomic cancel flag, รอทุก child จบและรัน `defer` → `@arena` (`zero_on_free`) ของตัวเองครบ แล้วค่อยส่งต่อ panic แรกกลับ parent (ตรงกันทั้ง JIT/AOT/`vex test`); การ `move` container ข้าม thread ต้อง detach/reattach node ของ `threadlocal var live` ใน `rt/vexrt.zig`; `Channel[T]` เป็น bounded เท่านั้น (`chan_new(cap)`, `cap > 0`, Zero Hidden Allocation)
+  5. **แบ่งเป็น 2 Milestone:** **M1** (`@scope`, `spawn`, `Task[T]`, exclusivity, `Live` transfer, child-panic parity) และ **M2** (`CancelToken`, bounded `Channel[T]`)
+- **ทางที่ไม่เลือก:** M:N green-thread scheduler + epoll/kqueue (ต้องสร้าง runtime/non-blocking I/O ขนาดใหญ่ใน `vexrt.zig` และจัดการ allocation ของ stack/frame); `async`/`await` (แบ่งสีฟังก์ชัน); detached thread (ขัดกับความปลอดภัยของ `@arena` และ `defer`); unbounded channel (ขัด Zero Hidden Allocation)
+- **ผลเสียที่ยอมรับ:** เหมาะกับ CPU-bound parallelism และ I/O หลักสิบ–หลักร้อย OS threads ไม่ใช่ระดับแสน connections แบบ goroutine; slice ช่วงไม่ซ้อนทับของตัวแปรเดียวกันยังส่ง `inout` ข้าม `spawn` พร้อมกันไม่ได้ใน v1 (`E0204`)
