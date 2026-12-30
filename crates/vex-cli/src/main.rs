@@ -12,12 +12,14 @@ mod modules;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
-use vex_backend_cranelift::{build_executable, run_jit_test_fn, run_jit_with_options};
+use vex_backend_cranelift::{
+    ExecutionTrace, build_executable, run_jit_test_fn_with_trace, run_jit_with_trace,
+};
 use vex_diag::{
     Diagnostic, DiagnosticsReport, Lang, Severity, escape_json_str, explain_code,
     known_guide_topics, lookup_guide_topic, render_guide_index_json, render_guide_index_text,
 };
-use vex_ir::{IrModule, IrType, Verified, lower};
+use vex_ir::{IrModule, IrType, Verified, instrument_trace, lower};
 use vex_sema::{CheckOptions, check_with_options};
 
 const EXIT_COMPILE_ERROR: u8 = 1;
@@ -74,6 +76,7 @@ struct CliArgs {
     check_only: bool,
     write: bool,
     unsafe_only: bool,
+    trace: bool,
     trace_arena: bool,
     format: OutputFormat,
     lang: Lang,
@@ -106,6 +109,7 @@ fn usage_text() -> &'static str {
        --unsafe             Focus on unsafe/extern/zero_on_free entries (`vex inspect`)\n\
        --release            Enable release rules (forbids `dbg(...)`)\n\
        --locked             Require `vex.lock` to exist and match exactly (E0241)\n\
+       --trace              Record IR-level function/branch ring buffer (256 events, no secrets)\n\
        --trace-arena        Emit @arena metadata JSON lines to stderr (never logs payloads)\n\
        --format=text|json   Output format (default: text)\n\
        --json               Shorthand for --format=json\n\
@@ -143,6 +147,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             check_only: false,
             write: false,
             unsafe_only: false,
+            trace: false,
             trace_arena: false,
             format: OutputFormat::Text,
             lang: Lang::En,
@@ -158,6 +163,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
     let mut check_only = false;
     let mut write = false;
     let mut unsafe_only = false;
+    let mut trace = false;
     let mut trace_arena = false;
     let mut format = OutputFormat::Text;
     let mut lang = Lang::En;
@@ -175,6 +181,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             "--check" => check_only = true,
             "-w" | "--write" => write = true,
             "--unsafe" => unsafe_only = true,
+            "--trace" => trace = true,
             "--trace-arena" => trace_arena = true,
             "--format=json" | "--json" => format = OutputFormat::Json,
             "--format=text" => format = OutputFormat::Text,
@@ -316,6 +323,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
         check_only,
         write,
         unsafe_only,
+        trace,
         trace_arena,
         format,
         lang,
@@ -487,7 +495,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             };
-            let ir = match compile_to_ir(path, parsed.release, parsed.locked) {
+            let mut ir = match compile_to_ir(path, parsed.release, parsed.locked) {
                 Ok(ir) => ir,
                 Err((code, diags)) => {
                     let to_stdout = parsed.format == OutputFormat::Json;
@@ -498,8 +506,26 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     );
                 }
             };
-            match run_jit_with_options(&ir, parsed.trace_arena) {
-                Ok(code) => ((code & 0xff) as u8, String::new(), true),
+            if parsed.trace {
+                ir = match instrument_trace(ir) {
+                    Ok(tr) => tr,
+                    Err(diags) => {
+                        let to_stdout = parsed.format == OutputFormat::Json;
+                        return (
+                            EXIT_COMPILE_ERROR,
+                            render_diagnostics(diags, parsed.format, parsed.lang),
+                            to_stdout,
+                        );
+                    }
+                };
+            }
+            match run_jit_with_trace(&ir, parsed.trace_arena, parsed.trace) {
+                Ok((code, trace_opt)) => {
+                    if let Some(ref tr) = trace_opt {
+                        eprintln!("{{\"trace\":{}}}", format_exec_trace_json(tr));
+                    }
+                    ((code & 0xff) as u8, String::new(), true)
+                }
                 Err(diag) => {
                     let to_stdout = parsed.format == OutputFormat::Json;
                     (
@@ -907,6 +933,30 @@ struct TestCaseReport {
     error_code: Option<String>,
     message: Option<String>,
     error_trace: Vec<String>,
+    trace: Option<ExecutionTrace>,
+}
+
+fn format_exec_trace_json(trace: &ExecutionTrace) -> String {
+    let events_json: Vec<String> = trace
+        .events
+        .iter()
+        .map(|ev| {
+            format!(
+                "{{\"kind\":\"{}\",\"function\":\"{}\",\"block\":{},\"file\":\"{}\",\"line\":{},\"col\":{}}}",
+                escape_json_str(ev.kind),
+                escape_json_str(&ev.function),
+                ev.block,
+                escape_json_str(&ev.file),
+                ev.line,
+                ev.col,
+            )
+        })
+        .collect();
+    format!(
+        "{{\"events\":[{}],\"dropped\":{}}}",
+        events_json.join(","),
+        trace.dropped
+    )
 }
 
 struct TestSuiteSummary<'a> {
@@ -938,8 +988,12 @@ fn render_test_json(summary: &TestSuiteSummary<'_>, lang: Lang) -> String {
             .map(|t| format!("\"{}\"", escape_json_str(t)))
             .collect::<Vec<_>>()
             .join(",");
+        let trace_field = match &c.trace {
+            Some(tr) => format!(",\"trace\":{}", format_exec_trace_json(tr)),
+            None => String::new(),
+        };
         cases_json.push(format!(
-            "{{\"file\":\"{}\",\"name\":\"{}\",\"status\":\"{status}\",\"duration_ms\":{},\"error_code\":{err_code},\"message\":{msg},\"error_trace\":[{trace_items}]}}",
+            "{{\"file\":\"{}\",\"name\":\"{}\",\"status\":\"{status}\",\"duration_ms\":{},\"error_code\":{err_code},\"message\":{msg},\"error_trace\":[{trace_items}]{trace_field}}}",
             escape_json_str(&c.file),
             escape_json_str(&c.name),
             c.duration_ms,
@@ -1004,7 +1058,7 @@ fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
         let Some(p_str) = file_path.to_str() else {
             continue;
         };
-        let ir = match compile_to_ir(p_str, parsed.release, parsed.locked) {
+        let mut ir = match compile_to_ir(p_str, parsed.release, parsed.locked) {
             Ok(ir) => ir,
             Err((code, diags)) => {
                 let to_stdout = parsed.format == OutputFormat::Json;
@@ -1015,6 +1069,19 @@ fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
                 );
             }
         };
+        if parsed.trace {
+            ir = match instrument_trace(ir) {
+                Ok(tr) => tr,
+                Err(diags) => {
+                    let to_stdout = parsed.format == OutputFormat::Json;
+                    return (
+                        EXIT_COMPILE_ERROR,
+                        render_diagnostics(diags, parsed.format, parsed.lang),
+                        to_stdout,
+                    );
+                }
+            };
+        }
 
         let mut test_names = Vec::new();
         for func in ir.functions() {
@@ -1071,7 +1138,7 @@ fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
             }
             tests_ran += 1;
             let start = Instant::now();
-            match run_jit_test_fn(&ir, &fn_name, parsed.trace_arena) {
+            match run_jit_test_fn_with_trace(&ir, &fn_name, parsed.trace_arena, parsed.trace) {
                 Ok(outcome) => {
                     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
                     if outcome.passed {
@@ -1087,6 +1154,7 @@ fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
                         error_code: outcome.error_code,
                         message: outcome.message,
                         error_trace: outcome.error_trace,
+                        trace: outcome.trace,
                     });
                 }
                 Err(diag) => {
@@ -1099,6 +1167,7 @@ fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
                         error_code: Some(diag.code.to_string()),
                         message: Some(diag.message_en),
                         error_trace: Vec::new(),
+                        trace: None,
                     });
                 }
             }
@@ -1157,6 +1226,13 @@ fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
                 }
                 for frame in &c.error_trace {
                     lines.push(format!("  at {frame}"));
+                }
+                if let Some(ref tr) = c.trace {
+                    lines.push(format!(
+                        "  trace: {} events (dropped={})",
+                        tr.events.len(),
+                        tr.dropped
+                    ));
                 }
             }
             let summary = match parsed.lang {

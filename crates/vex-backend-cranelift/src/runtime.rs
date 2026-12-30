@@ -12,6 +12,72 @@ use vex_diag::{Diagnostic, Severity, Span, escape_json_str};
 const MAX_ERR_TRACE_FRAMES: usize = 16;
 const MAX_PROP_FRAMES: usize = MAX_ERR_TRACE_FRAMES - 1;
 
+/// ขนาดคงที่ของ IR Execution Trace ring buffer (`D-021`, `INH-002`)
+pub const TRACE_RING_CAPACITY: usize = 256;
+
+/// หนึ่ง event ของ IR-level execution trace (metadata เท่านั้น ห้ามมี payload ตาม `INH-002`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceEventRecord {
+    pub kind: &'static str,
+    pub function: String,
+    pub block: u32,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// ผลลัพธ์ของ IR-level execution trace หลังจบการรัน
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionTrace {
+    pub events: Vec<TraceEventRecord>,
+    pub dropped: u64,
+}
+
+#[derive(Clone, Copy)]
+struct TraceSlot {
+    kind: u8,
+    func_ptr: usize,
+    func_len: u64,
+    block_id: u32,
+    file_ptr: usize,
+    file_len: u64,
+    line: u32,
+    col: u32,
+}
+
+impl TraceSlot {
+    const fn empty() -> Self {
+        Self {
+            kind: 0,
+            func_ptr: 0,
+            func_len: 0,
+            block_id: 0,
+            file_ptr: 0,
+            file_len: 0,
+            line: 0,
+            col: 0,
+        }
+    }
+}
+
+struct TraceRingBuffer {
+    slots: [TraceSlot; TRACE_RING_CAPACITY],
+    head: usize,
+    len: usize,
+    dropped: u64,
+}
+
+impl TraceRingBuffer {
+    const fn new() -> Self {
+        Self {
+            slots: [TraceSlot::empty(); TRACE_RING_CAPACITY],
+            head: 0,
+            len: 0,
+            dropped: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ErrTraceFrame {
     file_ptr: usize,
@@ -60,6 +126,7 @@ thread_local! {
     static LAST_PANIC: RefCell<Option<Diagnostic>> = const { RefCell::new(None) };
     static LAST_TEST_FAILURE: RefCell<Option<TestFailure>> = const { RefCell::new(None) };
     static ERR_TRACE: RefCell<ErrTraceBuffer> = const { RefCell::new(ErrTraceBuffer::new()) };
+    static EXEC_TRACE: RefCell<TraceRingBuffer> = const { RefCell::new(TraceRingBuffer::new()) };
     static TRACE_ARENA: Cell<bool> = const { Cell::new(false) };
     static ACTIVE_ARENAS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     static ACTIVE_SLOTMAPS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
@@ -144,6 +211,86 @@ pub(crate) fn clear_err_trace() {
         buf.prop_len = 0;
         buf.dropped = 0;
     });
+}
+
+/// ล้าง IR Execution Trace ring buffer ก่อนรันรอบใหม่ (`D-021`)
+pub(crate) fn clear_exec_trace() {
+    EXEC_TRACE.with(|slot| {
+        let mut buf = slot.borrow_mut();
+        buf.head = 0;
+        buf.len = 0;
+        buf.dropped = 0;
+    });
+}
+
+/// callback ฝั่ง JIT สำหรับบันทึก IR `TraceEvent` ลง fixed 256-slot ring buffer (zero alloc ต่อ event)
+#[allow(clippy::too_many_arguments)]
+pub(crate) extern "C" fn vex_trace_event_jit(
+    kind: u8,
+    func_ptr: *const u8,
+    func_len: u64,
+    block_id: u32,
+    file_ptr: *const u8,
+    file_len: u64,
+    line: u32,
+    col: u32,
+) {
+    let entry = TraceSlot {
+        kind,
+        func_ptr: func_ptr as usize,
+        func_len,
+        block_id,
+        file_ptr: file_ptr as usize,
+        file_len,
+        line,
+        col,
+    };
+    EXEC_TRACE.with(|slot| {
+        let mut buf = slot.borrow_mut();
+        if buf.len < TRACE_RING_CAPACITY {
+            let idx = (buf.head + buf.len) % TRACE_RING_CAPACITY;
+            buf.slots[idx] = entry;
+            buf.len += 1;
+        } else {
+            let idx = buf.head;
+            buf.slots[idx] = entry;
+            buf.head = (buf.head + 1) % TRACE_RING_CAPACITY;
+            buf.dropped = buf.dropped.saturating_add(1);
+        }
+    });
+}
+
+/// ดึง snapshot ของ IR Execution Trace (ต้องเรียกก่อน drop `JITModule` เพื่อให้ rodata pointers ยังมีชีวิต)
+pub(crate) fn snapshot_exec_trace() -> ExecutionTrace {
+    EXEC_TRACE.with(|slot| {
+        let buf = slot.borrow();
+        let mut events = Vec::with_capacity(buf.len);
+        for i in 0..buf.len {
+            let ev = buf.slots[(buf.head + i) % TRACE_RING_CAPACITY];
+            let kind = match ev.kind {
+                0 => "func_enter",
+                1 => "func_exit",
+                2 => "branch",
+                _ => "unknown",
+            };
+            // SAFETY: func_ptr/file_ptr ชี้ไปยัง static rodata ของ JITModule ซึ่งยังมีชีวิตตอนเรียกฟังก์ชันนี้
+            let function = unsafe { slice_str(ev.func_ptr as *const u8, ev.func_len) }.to_string();
+            // SAFETY: เช่นเดียวกับด้านบน
+            let file = unsafe { slice_str(ev.file_ptr as *const u8, ev.file_len) }.to_string();
+            events.push(TraceEventRecord {
+                kind,
+                function,
+                block: ev.block_id,
+                file,
+                line: ev.line,
+                col: ev.col,
+            });
+        }
+        ExecutionTrace {
+            events,
+            dropped: buf.dropped,
+        }
+    })
 }
 
 /// callback สำหรับโค้ด JIT เมื่อเริ่มสร้าง `Err(...)`

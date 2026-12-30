@@ -113,8 +113,8 @@ dependency = "<name> <tree_sha256> <file_count>"
 - [x] `vex.toml`/`vex.lock` deterministic + `--locked` fail-closed + capability checks `E0242`
 - [x] `vex fmt` idempotent, คง comment/string, `--check` ทำงาน
 - [x] `vex inspect --json`, `--unsafe --json`, `vex graph --json` schema ผ่าน JSON parse
-- [ ] `vex test -f ... --trace --format=json` มี trace metadata bounded และไม่มี payload `zero_on_free`
+- [x] `vex test -f ... --trace --format=json` มี trace metadata bounded และไม่มี payload `zero_on_free`
 - [ ] `std/text` Thai grapheme/NFC, `std/io`, `std/testing`, `std/collections`, `std/os`, `std/clock` ผ่าน tests
-- [ ] gdb/lldb pretty-printer scripts + self-test
+- [x] gdb/lldb pretty-printer scripts + self-test
 - [ ] tools/vexctl (Vex) + benchmark LOC/sec ที่วัดจริง
 - [ ] `make verify` + `make vac-check` PASS ทุก milestone

@@ -302,6 +302,34 @@ pub struct IrInst {
     pub span: Span,
 }
 
+/// ชนิด event สำหรับ IR-level structured execution trace (`D-021`, metadata เท่านั้นตาม `INH-002`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceEventKind {
+    FuncEnter,
+    FuncExit,
+    Branch,
+}
+
+impl TraceEventKind {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::FuncEnter => 0,
+            Self::FuncExit => 1,
+            Self::Branch => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FuncEnter => "func_enter",
+            Self::FuncExit => "func_exit",
+            Self::Branch => "branch",
+        }
+    }
+}
+
 /// รายละเอียดคำสั่ง SSA แต่ละชนิด
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrInstKind {
@@ -536,6 +564,12 @@ pub enum IrInstKind {
     TestAssert {
         cond: ValueId,
         msg: ValueId,
+    },
+    /// บันทึก metadata event ลง bounded ring buffer 256 รายการ (ห้ามมี payload ตาม `INH-002`)
+    TraceEvent {
+        kind: TraceEventKind,
+        func_id: FuncId,
+        block_id: BlockId,
     },
 }
 

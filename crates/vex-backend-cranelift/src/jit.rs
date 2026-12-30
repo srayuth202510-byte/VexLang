@@ -19,6 +19,7 @@ pub struct TestRunOutcome {
     pub error_code: Option<String>,
     pub message: Option<String>,
     pub error_trace: Vec<String>,
+    pub trace: Option<runtime::ExecutionTrace>,
 }
 
 fn register_jit_symbols(builder: &mut JITBuilder) {
@@ -82,6 +83,10 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
         runtime::vex_slotmap_free_jit as *const u8,
     );
     builder.symbol("__vex_test_fail", runtime::vex_test_fail_jit as *const u8);
+    builder.symbol(
+        "__vex_trace_event",
+        runtime::vex_trace_event_jit as *const u8,
+    );
 }
 
 fn new_jit_builder(ir: &IrModule<Verified>) -> Result<JITBuilder, Box<Diagnostic>> {
@@ -142,6 +147,16 @@ pub(crate) fn run_jit_test_fn(
     fn_name: &str,
     trace_arena: bool,
 ) -> Result<TestRunOutcome, Box<Diagnostic>> {
+    run_jit_test_fn_with_trace(ir, fn_name, trace_arena, false)
+}
+
+/// คอมไพล์และรันฟังก์ชันเทสต์พร้อมตัวเลือกเก็บ IR-level trace (`D-021`)
+pub(crate) fn run_jit_test_fn_with_trace(
+    ir: &IrModule<Verified>,
+    fn_name: &str,
+    trace_arena: bool,
+    collect_trace: bool,
+) -> Result<TestRunOutcome, Box<Diagnostic>> {
     let Some(test_fn) = ir.functions().iter().find(|f| f.name == fn_name) else {
         return Err(backend_err(
             ir.span(),
@@ -180,10 +195,17 @@ pub(crate) fn run_jit_test_fn(
     runtime::clear_panic();
     runtime::clear_test_failure();
     runtime::clear_err_trace();
+    runtime::clear_exec_trace();
     runtime::set_trace_arena(trace_arena);
     // SAFETY: `__vex_test_entry` มีลายเซ็น `() -> i32`, finalize สำเร็จแล้ว และ `module` ยังมีชีวิตอยู่
     let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
     let exit_code = entry();
+    // SAFETY invariant: ต้อง snapshot trace ก่อน `module` ถูก drop เพื่อให้ rodata pointers ยังมีชีวิต
+    let trace = if collect_trace {
+        Some(runtime::snapshot_exec_trace())
+    } else {
+        None
+    };
     runtime::cleanup_leaked_slotmaps();
     runtime::cleanup_leaked_arenas();
     runtime::set_trace_arena(false);
@@ -194,6 +216,7 @@ pub(crate) fn run_jit_test_fn(
             error_code: Some(panic_diag.code.to_string()),
             message: Some(panic_diag.message_en),
             error_trace: runtime::snapshot_err_trace(),
+            trace,
         });
     }
     if let Some(tf) = runtime::take_test_failure() {
@@ -205,6 +228,7 @@ pub(crate) fn run_jit_test_fn(
                 tf.file, tf.line, tf.col, tf.message
             )),
             error_trace: Vec::new(),
+            trace,
         });
     }
     if exit_code != 0 {
@@ -213,6 +237,7 @@ pub(crate) fn run_jit_test_fn(
             error_code: Some("E0910".to_string()),
             message: Some("test returned Err".to_string()),
             error_trace: runtime::snapshot_err_trace(),
+            trace,
         });
     }
     Ok(TestRunOutcome {
@@ -220,6 +245,7 @@ pub(crate) fn run_jit_test_fn(
         error_code: None,
         message: None,
         error_trace: Vec::new(),
+        trace,
     })
 }
 
@@ -268,21 +294,29 @@ pub(crate) fn compile_jit_verify(ir: &IrModule<Verified>) -> Result<(), Box<Diag
     Ok(())
 }
 
-/// คอมไพล์และเรียก `main` ด้วย `cranelift-jit` พร้อมตัวเลือก `--trace-arena`
-pub(crate) fn run_jit_with_options(
+/// คอมไพล์และเรียก `main` ด้วย `cranelift-jit` พร้อมตัวเลือก `--trace-arena` และ `--trace`
+pub(crate) fn run_jit_with_trace(
     ir: &IrModule<Verified>,
     trace_arena: bool,
-) -> Result<i32, Box<Diagnostic>> {
+    collect_trace: bool,
+) -> Result<(i32, Option<runtime::ExecutionTrace>), Box<Diagnostic>> {
     let (module, entry_cl_id) = build_jit_module(ir)?;
     let code_ptr = module.get_finalized_function(entry_cl_id);
 
     runtime::clear_panic();
     runtime::clear_err_trace();
+    runtime::clear_exec_trace();
     runtime::set_trace_arena(trace_arena);
     // SAFETY: `entry_cl_id` สร้างจาก `define_entry_wrapper` ที่มีลายเซ็น `() -> i32`
     // และ `module.finalize_definitions()` ผ่านสำเร็จแล้ว รวมถึง `module` ยังมีชีวิตตลอดการเรียก
     let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
     let exit_code = entry();
+    // SAFETY invariant: ต้อง snapshot trace ก่อน `module` ถูก drop เพื่อให้ rodata pointers ยังมีชีวิต
+    let trace = if collect_trace {
+        Some(runtime::snapshot_exec_trace())
+    } else {
+        None
+    };
     runtime::cleanup_leaked_slotmaps();
     runtime::cleanup_leaked_arenas();
     runtime::set_trace_arena(false);
@@ -290,7 +324,15 @@ pub(crate) fn run_jit_with_options(
     if let Some(panic_diag) = runtime::take_panic() {
         return Err(Box::new(panic_diag));
     }
-    Ok(exit_code)
+    Ok((exit_code, trace))
+}
+
+/// คอมไพล์และเรียก `main` ด้วย `cranelift-jit` พร้อมตัวเลือก `--trace-arena`
+pub(crate) fn run_jit_with_options(
+    ir: &IrModule<Verified>,
+    trace_arena: bool,
+) -> Result<i32, Box<Diagnostic>> {
+    run_jit_with_trace(ir, trace_arena, false).map(|(code, _)| code)
 }
 
 /// คอมไพล์และเรียก `main` ด้วย `cranelift-jit` (ปิด `--trace-arena` โดยค่าเริ่มต้น)

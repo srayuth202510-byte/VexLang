@@ -764,6 +764,45 @@ impl<'a> Verifier<'a> {
             IrInstKind::ErrTraceClear | IrInstKind::ErrTracePush { .. } => {
                 self.verify_type_eq(inst.result_ty, IrType::Void, span, "ErrTrace");
             }
+            IrInstKind::TraceEvent {
+                func_id, block_id, ..
+            } => {
+                if inst.result.is_some() {
+                    self.emit(
+                        "E0301",
+                        "ir_type_mismatch",
+                        span,
+                        "TraceEvent instruction must not produce a value",
+                        "คำสั่ง TraceEvent ต้องไม่คืนค่า SSA",
+                    );
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "TraceEvent");
+                if let Some(target_fn) = self.raw.functions.get(func_id.0 as usize) {
+                    if (block_id.0 as usize) >= target_fn.blocks.len() {
+                        self.emit(
+                            "E0301",
+                            "ir_invalid_block_id",
+                            span,
+                            format!(
+                                "TraceEvent references out-of-bounds block {} in function `{}`",
+                                block_id.0, target_fn.name
+                            ),
+                            format!(
+                                "TraceEvent อ้างถึง block {} ที่ไม่มีอยู่ในฟังก์ชัน `{}`",
+                                block_id.0, target_fn.name
+                            ),
+                        );
+                    }
+                } else {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_func_id",
+                        span,
+                        format!("TraceEvent references invalid func_id {}", func_id.0),
+                        format!("TraceEvent อ้างถึง func_id {} ที่ไม่ถูกต้อง", func_id.0),
+                    );
+                }
+            }
             IrInstKind::SlicePtr { val } => {
                 if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
                     self.verify_type_eq(vt, IrType::Slice, span, "SlicePtr.val");

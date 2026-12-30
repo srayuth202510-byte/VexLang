@@ -557,6 +557,23 @@ void __vex_test_fail(
     fflush(stderr);
     exit(1);
 }
+
+void __vex_trace_event(
+    uint8_t kind,
+    const uint8_t *func_ptr, uint64_t func_len,
+    uint32_t block_id,
+    const uint8_t *file_ptr, uint64_t file_len,
+    uint32_t line, uint32_t col
+) {
+    (void)kind;
+    (void)func_ptr;
+    (void)func_len;
+    (void)block_id;
+    (void)file_ptr;
+    (void)file_len;
+    (void)line;
+    (void)col;
+}
 "#;
 
 /// RAII guard สำหรับลบโฟลเดอร์ชั่วคราวหลัง link เสร็จ (หรือล้มเหลว)

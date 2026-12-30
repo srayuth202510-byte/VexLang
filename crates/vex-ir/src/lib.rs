@@ -11,7 +11,8 @@ mod verify;
 pub use ir::{
     BinOpKind, BlockId, CmpOp, EnumId, ExternId, FuncId, IrBlock, IrEnum, IrEnumVariant,
     IrExternFn, IrField, IrFunction, IrInst, IrInstKind, IrLocalSlot, IrParam, IrResult, IrStruct,
-    IrTerminator, IrType, OverflowMode, ResultId, SlotId, StringId, StructId, ValueId,
+    IrTerminator, IrType, OverflowMode, ResultId, SlotId, StringId, StructId, TraceEventKind,
+    ValueId,
 };
 
 use std::marker::PhantomData;
@@ -106,6 +107,95 @@ impl<State> IrModule<State> {
 pub fn lower(ast: TypedAst) -> Result<IrModule<Verified>, Vec<Diagnostic>> {
     let (raw, enums) = lower::lower_typed_ast(ast)?;
     // รัน verifier แบบ base ก่อน (จะใช้ enum table เป็นหน่วงในกรณีตรวจ enum) แล้วรันเพิ่ม enum table
+    let errors = verify::verify_raw_module(&raw);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let errors = verify::verify_raw_module_with_enums(&raw, &enums);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    Ok(IrModule {
+        package: raw.package,
+        span: raw.span,
+        profile: raw.profile,
+        structs: raw.structs,
+        enums,
+        results: raw.results,
+        externs: raw.externs,
+        functions: raw.functions,
+        strings: raw.strings,
+        _state: PhantomData,
+    })
+}
+
+/// แทรกคำสั่ง `TraceEvent` (`FuncEnter`, `Branch`, `FuncExit`) ระดับ IR พร้อม re-verify (`D-021`, `P8`)
+///
+/// เก็บเฉพาะ metadata (ไม่มีค่าตัวแปรหรือ payload จาก `@arena(..., zero_on_free)` ตาม `INH-002`)
+pub fn instrument_trace(module: IrModule<Verified>) -> Result<IrModule<Verified>, Vec<Diagnostic>> {
+    let mut functions = module.functions;
+    let enums = module.enums;
+
+    for func in &mut functions {
+        if let Some(entry_bb) = func.blocks.first_mut() {
+            entry_bb.insts.insert(
+                0,
+                IrInst {
+                    result: None,
+                    result_ty: IrType::Void,
+                    kind: IrInstKind::TraceEvent {
+                        kind: TraceEventKind::FuncEnter,
+                        func_id: func.id,
+                        block_id: entry_bb.id,
+                    },
+                    span: func.span.clone(),
+                },
+            );
+        }
+        for block in &mut func.blocks {
+            match &block.terminator {
+                Some(IrTerminator::CondBr { span, .. }) => {
+                    let event_span = span.clone();
+                    block.insts.push(IrInst {
+                        result: None,
+                        result_ty: IrType::Void,
+                        kind: IrInstKind::TraceEvent {
+                            kind: TraceEventKind::Branch,
+                            func_id: func.id,
+                            block_id: block.id,
+                        },
+                        span: event_span,
+                    });
+                }
+                Some(IrTerminator::Ret { span, .. }) => {
+                    let event_span = span.clone();
+                    block.insts.push(IrInst {
+                        result: None,
+                        result_ty: IrType::Void,
+                        kind: IrInstKind::TraceEvent {
+                            kind: TraceEventKind::FuncExit,
+                            func_id: func.id,
+                            block_id: block.id,
+                        },
+                        span: event_span,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let raw = ir::RawIrModule {
+        package: module.package,
+        span: module.span,
+        profile: module.profile,
+        structs: module.structs,
+        results: module.results,
+        externs: module.externs,
+        functions,
+        strings: module.strings,
+    };
     let errors = verify::verify_raw_module(&raw);
     if !errors.is_empty() {
         return Err(errors);
@@ -533,5 +623,39 @@ func main() i32 {
         assert_eq!(id.params.len(), 1);
         assert_eq!(id.params[0].ty, IrType::I64);
         assert_eq!(id.ret, IrType::I64);
+    }
+
+    #[test]
+    fn instrument_trace_inserts_enter_branch_exit_and_verifies() {
+        let src = r#"package main
+func pick(x i64) i64 {
+    if x > 0 { return 1 }
+    return 0
+}
+func main() i32 {
+    return i32(pick(3))
+}
+"#;
+        let ir = lower_src(src, CheckOptions::dev()).unwrap();
+        let traced = instrument_trace(ir).unwrap();
+        let mut saw_enter = false;
+        let mut saw_branch = false;
+        let mut saw_exit = false;
+        for f in traced.functions() {
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    if let IrInstKind::TraceEvent { kind, .. } = inst.kind {
+                        match kind {
+                            TraceEventKind::FuncEnter => saw_enter = true,
+                            TraceEventKind::Branch => saw_branch = true,
+                            TraceEventKind::FuncExit => saw_exit = true,
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_enter);
+        assert!(saw_branch);
+        assert!(saw_exit);
     }
 }

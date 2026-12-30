@@ -315,6 +315,7 @@ struct RuntimeIds {
     slotmap_len: ClFuncId,
     slotmap_free: ClFuncId,
     test_fail: ClFuncId,
+    trace_event: ClFuncId,
 }
 
 /// คอมไพล์ทุกฟังก์ชันใน `IrModule<Verified>` ลง `module` (ใช้ร่วมกันทั้ง JIT และ Object)
@@ -679,6 +680,16 @@ fn declare_runtime_helpers<M: Module>(
     test_fail_sig.params.push(AbiParam::new(types::I32)); // line
     test_fail_sig.params.push(AbiParam::new(types::I32)); // col
 
+    let mut trace_event_sig = module.make_signature();
+    trace_event_sig.params.push(AbiParam::new(types::I8)); // kind
+    trace_event_sig.params.push(AbiParam::new(ptr_ty)); // func_ptr
+    trace_event_sig.params.push(AbiParam::new(types::I64)); // func_len
+    trace_event_sig.params.push(AbiParam::new(types::I32)); // block_id
+    trace_event_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
+    trace_event_sig.params.push(AbiParam::new(types::I64)); // file_len
+    trace_event_sig.params.push(AbiParam::new(types::I32)); // line
+    trace_event_sig.params.push(AbiParam::new(types::I32)); // col
+
     Ok(RuntimeIds {
         panic: decl(module, "__vex_panic", &panic_sig)?,
         panicked: decl(module, "__vex_panicked", &panicked_sig)?,
@@ -727,6 +738,7 @@ fn declare_runtime_helpers<M: Module>(
         slotmap_len: decl(module, "__vex_slotmap_len", &sm_len_sig)?,
         slotmap_free: decl(module, "__vex_slotmap_free", &sm_free_sig)?,
         test_fail: decl(module, "__vex_test_fail", &test_fail_sig)?,
+        trace_event: decl(module, "__vex_trace_event", &trace_event_sig)?,
     })
 }
 
@@ -1484,6 +1496,44 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     .builder
                     .ins()
                     .call(f, &[file_p, file_l, line, col, kind]);
+                LoweredVal::Void
+            }
+            IrInstKind::TraceEvent {
+                kind,
+                func_id,
+                block_id,
+            } => {
+                let Some(target_fn) = self.ir.functions().get(func_id.0 as usize) else {
+                    return Err(backend_err(
+                        &inst.span,
+                        format!("invalid func_id {} in TraceEvent", func_id.0),
+                        format!("func_id {} ใน TraceEvent ไม่ถูกต้อง", func_id.0),
+                    ));
+                };
+                let (func_p, func_l) =
+                    self.rodata_ptr_and_len(target_fn.name.as_bytes(), &inst.span)?;
+                let (file_p, file_l) =
+                    self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                let k = self
+                    .builder
+                    .ins()
+                    .iconst(types::I8, i64::from(kind.as_u8()));
+                let blk = self.builder.ins().iconst(types::I32, i64::from(block_id.0));
+                let line = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.line));
+                let col = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.col));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.trace_event, self.builder.func);
+                let _ = self
+                    .builder
+                    .ins()
+                    .call(f, &[k, func_p, func_l, blk, file_p, file_l, line, col]);
                 LoweredVal::Void
             }
             IrInstKind::SlicePtr { val } => {

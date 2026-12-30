@@ -44,6 +44,16 @@ pub fn run_jit(ir: &IrModule<Verified>) -> Result<i32, Box<Diagnostic>> {
 }
 
 pub use jit::TestRunOutcome;
+pub use runtime::{ExecutionTrace, TRACE_RING_CAPACITY, TraceEventRecord};
+
+/// คอมไพล์ `IrModule<Verified>` ในหน่วยความจำด้วย `cranelift-jit` พร้อมตัวเลือก `--trace-arena` และ `--trace`
+pub fn run_jit_with_trace(
+    ir: &IrModule<Verified>,
+    trace_arena: bool,
+    collect_trace: bool,
+) -> Result<(i32, Option<ExecutionTrace>), Box<Diagnostic>> {
+    jit::run_jit_with_trace(ir, trace_arena, collect_trace)
+}
 
 /// คอมไพล์ `IrModule<Verified>` ในหน่วยความจำด้วย `cranelift-jit` พร้อมตัวเลือก `--trace-arena`
 ///
@@ -62,6 +72,16 @@ pub fn run_jit_test_fn(
     trace_arena: bool,
 ) -> Result<TestRunOutcome, Box<Diagnostic>> {
     jit::run_jit_test_fn(ir, fn_name, trace_arena)
+}
+
+/// คอมไพล์และรันฟังก์ชันเทสต์พร้อมตัวเลือกเก็บ IR-level execution trace (`D-021`)
+pub fn run_jit_test_fn_with_trace(
+    ir: &IrModule<Verified>,
+    fn_name: &str,
+    trace_arena: bool,
+    collect_trace: bool,
+) -> Result<TestRunOutcome, Box<Diagnostic>> {
+    jit::run_jit_test_fn_with_trace(ir, fn_name, trace_arena, collect_trace)
 }
 
 /// คอมไพล์ `IrModule<Verified>` เป็นไฟล์วัตถุ ELF (`.o`) พร้อม section `.debug_line` (DWARF v4)
@@ -305,5 +325,25 @@ func main() Result[i32, str] {
 "#;
         let ir = compile_src("res.vex", src, CheckOptions::dev()).unwrap();
         assert_eq!(run_jit(&ir).unwrap(), 42);
+    }
+
+    #[test]
+    fn jit_trace_ring_buffer_is_bounded_at_256_and_counts_dropped() {
+        let src = r#"package main
+func main() i32 {
+    var i i32 = 0
+    for i < 300 {
+        i = i + 1
+    }
+    return 0
+}
+"#;
+        let ir = compile_src("trace_loop.vex", src, CheckOptions::dev()).unwrap();
+        let traced = vex_ir::instrument_trace(ir).unwrap();
+        let (code, trace_opt) = run_jit_with_trace(&traced, false, true).unwrap();
+        assert_eq!(code, 0);
+        let trace = trace_opt.unwrap();
+        assert_eq!(trace.events.len(), TRACE_RING_CAPACITY);
+        assert!(trace.dropped > 0);
     }
 }
