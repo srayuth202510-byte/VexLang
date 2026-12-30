@@ -45,23 +45,17 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
     builder.symbol("__vex_dbg_str", runtime::__vex_dbg_str as *const u8);
     builder.symbol("__vex_dbg_ptr", runtime::__vex_dbg_ptr as *const u8);
     builder.symbol("__vex_dbg_struct", runtime::__vex_dbg_struct as *const u8);
-    builder.symbol(
-        "__vex_arena_enter",
-        runtime::vex_arena_enter_jit as *const u8,
-    );
-    builder.symbol(
-        "__vex_arena_alloc",
-        runtime::vex_arena_alloc_jit as *const u8,
-    );
+    builder.symbol("__vex_arena_enter", runtime::__vex_arena_enter as *const u8);
+    builder.symbol("__vex_arena_alloc", runtime::__vex_arena_alloc as *const u8);
     builder.symbol(
         "__vex_arena_concat",
         runtime::__vex_arena_concat as *const u8,
     );
     builder.symbol(
         "__vex_arena_copy_str",
-        runtime::vex_arena_copy_str_jit as *const u8,
+        runtime::__vex_arena_copy_str as *const u8,
     );
-    builder.symbol("__vex_arena_exit", runtime::vex_arena_exit_jit as *const u8);
+    builder.symbol("__vex_arena_exit", runtime::__vex_arena_exit as *const u8);
     builder.symbol("__vex_slotmap_new", runtime::__vex_slotmap_new as *const u8);
     builder.symbol(
         "__vex_slotmap_insert",
@@ -250,7 +244,8 @@ pub(crate) fn run_jit_test_fn_with_trace(
     runtime::clear_exec_trace();
     runtime::set_virtual_clock(true);
     runtime::set_test_runner_mode(true);
-    runtime::set_trace_arena(trace_arena);
+    // SAFETY: ตั้งค่าของเธรดนี้เท่านั้น
+    unsafe { runtime::__vex_rt_trace_arena(u8::from(trace_arena)) };
     // SAFETY: `__vex_test_entry` มีลายเซ็น `() -> i32`, finalize สำเร็จแล้ว และ `module` ยังมีชีวิตอยู่
     let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
     let exit_code = entry();
@@ -265,8 +260,8 @@ pub(crate) fn run_jit_test_fn_with_trace(
     runtime::cleanup_std_allocations();
     // SAFETY: ฟังก์ชันของ Vex คืนค่าแล้ว จึงไม่มีโค้ด JIT ใช้หน่วยความจำนี้อยู่
     unsafe { runtime::__vex_rt_cleanup() };
-    runtime::cleanup_leaked_arenas();
-    runtime::set_trace_arena(false);
+    // SAFETY: ตั้งค่าของเธรดนี้เท่านั้น
+    unsafe { runtime::__vex_rt_trace_arena(0) };
 
     if let Some(panic_diag) = runtime::take_panic() {
         return Ok(TestRunOutcome {
@@ -366,7 +361,8 @@ pub(crate) fn run_jit_with_trace(
     runtime::clear_exec_trace();
     runtime::set_virtual_clock(false);
     runtime::set_test_runner_mode(false);
-    runtime::set_trace_arena(trace_arena);
+    // SAFETY: ตั้งค่าของเธรดนี้เท่านั้น
+    unsafe { runtime::__vex_rt_trace_arena(u8::from(trace_arena)) };
     // SAFETY: `entry_cl_id` สร้างจาก `define_entry_wrapper` ที่มีลายเซ็น `() -> i32`
     // และ `module.finalize_definitions()` ผ่านสำเร็จแล้ว รวมถึง `module` ยังมีชีวิตตลอดการเรียก
     let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
@@ -380,8 +376,8 @@ pub(crate) fn run_jit_with_trace(
     runtime::cleanup_std_allocations();
     // SAFETY: ฟังก์ชันของ Vex คืนค่าแล้ว จึงไม่มีโค้ด JIT ใช้หน่วยความจำนี้อยู่
     unsafe { runtime::__vex_rt_cleanup() };
-    runtime::cleanup_leaked_arenas();
-    runtime::set_trace_arena(false);
+    // SAFETY: ตั้งค่าของเธรดนี้เท่านั้น
+    unsafe { runtime::__vex_rt_trace_arena(0) };
 
     if let Some(panic_diag) = runtime::take_panic() {
         return Err(Box::new(panic_diag));

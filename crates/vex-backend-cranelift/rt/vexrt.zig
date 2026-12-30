@@ -13,10 +13,6 @@ const errno = @extern(*const fn () callconv(.c) *c_int, .{
     .name = if (builtin.os.tag == .macos) "__error" else "__errno_location",
 });
 
-/// สองฟังก์ชันนี้ยังอยู่ใน `runtime.rs` และ C shim จนกว่าจะย้ายกลุ่ม arena
-extern fn __vex_arena_alloc(arena: ?*anyopaque, count: u64, size: u64, alignment: u64, file: ?[*]const u8, file_len: u64, line: u32, col: u32) ?[*]u8;
-extern fn __vex_arena_copy_str(arena: ?*anyopaque, p: ?[*]const u8, len: u64, file: ?[*]const u8, file_len: u64, line: u32, col: u32) ?[*]const u8;
-
 /// จุดที่สองทางต่างกัน: `vex run` จดไว้แล้วกลับมาให้ผู้เรียกหยุดเอง ส่วนโปรแกรมจาก `vex build` จบทันที
 extern fn __vex_panic(code: [*]const u8, code_len: u64, en: [*]const u8, en_len: u64, th: [*]const u8, th_len: u64, file: ?[*]const u8, file_len: u64, line: u32, col: u32, byte_start: u64, byte_end: u64) void;
 
@@ -37,6 +33,14 @@ fn alloc(comptime T: type, count: usize) ?[]T {
 fn view(ptr: ?[*]const u8, len: u64) []const u8 {
     const p = ptr orelse return "";
     return p[0..@intCast(len)];
+}
+
+/// ตำแหน่งในซอร์ส; ชื่อไฟล์ชี้ข้อมูลคงที่ของโปรแกรม
+const Origin = struct { file: []const u8 = "", line: u32 = 0, col: u32 = 0 };
+
+/// ล้างแบบที่คอมไพเลอร์ตัดทิ้งไม่ได้
+fn wipe(bytes: []u8) void {
+    @memset(@as([]volatile u8, bytes), 0);
 }
 
 /// หน่วยความจำที่มีอายุเท่าการรันหนึ่งครั้ง; `vex run`/`vex test` คืนด้วย `__vex_rt_cleanup`
@@ -76,6 +80,96 @@ export fn __vex_rt_cleanup() void {
         free(node.ptr);
         free(node);
     }
+}
+
+// --- `@arena` ---
+
+/// ที่เก็บก้อนเดียวที่คืนพร้อมกันเมื่อจบขอบเขต; ห้าม log สิ่งที่เก็บ (`INH-002`)
+const Arena = struct {
+    live: Live = .{ .destroy = destroy },
+    buf: []u8,
+    used: usize = 0,
+    region_id: u32,
+    zero_on_free: bool,
+
+    fn destroy(node: *Live) void {
+        const a: *Arena = @fieldParentPtr("live", node);
+        node.unlink();
+        if (a.zero_on_free) wipe(a.buf[0..a.used]);
+        free(a.buf.ptr);
+        free(a);
+    }
+    /// JSON หนึ่งบรรทัดต่อเหตุการณ์ออก stderr เมื่อเปิด `--trace-arena` หรือ `VEX_TRACE_ARENA=1`
+    fn trace(a: *const Arena, event: []const u8, at: Origin) void {
+        if (!trace_arena) return;
+        var out: Out = .{ .fd = 2 };
+        out.put("{\"event\":\"");
+        out.put(event);
+        out.field("\",\"region_id\":", a.region_id);
+        out.put(",\"file\":\"");
+        out.json(at.file);
+        out.field("\",\"line\":", at.line);
+        out.field(",\"col\":", at.col);
+        out.field(",\"capacity_bytes\":", a.buf.len);
+        out.field(",\"used_bytes\":", a.used);
+        // arena ไม่ถอยกลับ จุดสูงสุดจึงเท่ากับที่ใช้อยู่เสมอ
+        out.field(",\"peak_bytes\":", a.used);
+        out.put(",\"zero_on_free\":");
+        out.put(if (a.zero_on_free) "true}\n" else "false}\n");
+        out.flush();
+    }
+};
+threadlocal var trace_arena = false;
+
+/// `vex run` เปิดตามตัวเลือกของคำสั่ง ส่วนโปรแกรมจาก `vex build` เปิดตามตัวแปรแวดล้อม
+export fn __vex_rt_trace_arena(enabled: u8) void {
+    trace_arena = enabled != 0;
+}
+
+/// คืน null เมื่อจองไม่ได้
+export fn __vex_arena_enter(region_id: u32, cap: u64, zero_on_free: u8, file: ?[*]const u8, file_len: u64, line: u32, col: u32) ?*Arena {
+    const size = std.math.cast(usize, cap) orelse return null;
+    // โค้ดที่คอมไพล์ถือว่าพื้นที่ใหม่เป็นศูนย์
+    const buf = calloc(@max(size, 1), 1) orelse return null;
+    const a = &(alloc(Arena, 1) orelse {
+        free(buf);
+        return null;
+    })[0];
+    a.* = .{ .buf = @as([*]u8, @ptrCast(buf))[0..size], .region_id = region_id, .zero_on_free = zero_on_free != 0 };
+    a.live.link();
+    a.trace("arena_enter", .{ .file = view(file, file_len), .line = line, .col = col });
+    return a;
+}
+/// คืน null เมื่อเกินความจุ โดยของเดิมไม่เปลี่ยน
+export fn __vex_arena_alloc(arena: ?*Arena, count: u64, size: u64, alignment: u64, file: ?[*]const u8, file_len: u64, line: u32, col: u32) ?[*]u8 {
+    const a = arena orelse return null;
+    const total = std.math.mul(u64, count, size) catch return null;
+    const unit = @max(alignment, 1);
+    const start = std.math.add(u64, a.used, (unit - a.used % unit) % unit) catch return null;
+    const end = std.math.add(u64, start, total) catch return null;
+    if (end > a.buf.len) return null;
+    a.used = @intCast(end);
+    a.trace("arena_alloc", .{ .file = view(file, file_len), .line = line, .col = col });
+    return a.buf.ptr + @as(usize, @intCast(start));
+}
+/// คัดลอก `str` โดยมี NUL ปิดท้าย; คืน null เมื่อ arena เต็ม
+export fn __vex_arena_copy_str(arena: ?*Arena, p: ?[*]const u8, len: u64, file: ?[*]const u8, file_len: u64, line: u32, col: u32) ?[*]const u8 {
+    const needed = std.math.add(u64, len, 1) catch return null;
+    const dst = (__vex_arena_alloc(arena, needed, 1, 1, file, file_len, line, col) orelse return null)[0..@intCast(needed)];
+    const text = view(p, len);
+    @memcpy(dst[0..text.len], text);
+    dst[dst.len - 1] = 0;
+    return dst.ptr;
+}
+export fn __vex_arena_exit(arena: ?*Arena, _: u32, _: u8, file: ?[*]const u8, file_len: u64, line: u32, col: u32) void {
+    const a = arena orelse return;
+    const at: Origin = .{ .file = view(file, file_len), .line = line, .col = col };
+    if (a.zero_on_free) {
+        wipe(a.buf[0..a.used]);
+        a.trace("arena_zero_wipe", at);
+    }
+    a.trace("arena_free", at);
+    Arena.destroy(&a.live);
 }
 
 // --- std/text (`D-022`) ---
@@ -283,7 +377,7 @@ export fn __vex_text_nfc(p: ?[*]const u8, len: u64, out_p: *?[*]const u8, out_l:
 
 /// `text.from_utf8` (`D-029`): 0 = `Ok`, 1 = `Err`, 2 = arena เต็ม; ตรวจทุกอย่างก่อนจองพื้นที่
 export fn __vex_text_from_utf8(
-    arena: ?*anyopaque,
+    arena: ?*Arena,
     p: ?[*]const u8,
     len: u64,
     start: u64,
@@ -323,6 +417,28 @@ const Out = struct {
         if (bytes.len > out.buf.len) return writeAll(out.fd, bytes);
         @memcpy(out.buf[out.len..][0..bytes.len], bytes);
         out.len += bytes.len;
+    }
+    fn field(out: *Out, name: []const u8, value: u64) void {
+        const number = formatScalar(value, 0);
+        out.put(name);
+        out.put(number.text());
+    }
+    /// เนื้อในของสตริง JSON
+    fn json(out: *Out, text: []const u8) void {
+        for (text) |c| switch (c) {
+            '"' => out.put("\\\""),
+            '\\' => out.put("\\\\"),
+            0x08 => out.put("\\b"),
+            0x0C => out.put("\\f"),
+            '\n' => out.put("\\n"),
+            '\r' => out.put("\\r"),
+            '\t' => out.put("\\t"),
+            0...0x07, 0x0B, 0x0E...0x1F => {
+                const hex = "0123456789abcdef";
+                out.put(&.{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 15] });
+            },
+            else => out.put(&.{c}),
+        };
     }
     fn flush(out: *Out) void {
         writeAll(out.fd, out.buf[0..out.len]);
@@ -450,7 +566,7 @@ const TextPart = extern struct {
 
 /// ต่อหลายค่าเป็น `str` เดียวใน `@arena` ด้วยการจองครั้งเดียว มี NUL ปิดท้าย; คืน null เมื่อ arena เต็ม
 export fn __vex_arena_concat(
-    arena: ?*anyopaque,
+    arena: ?*Arena,
     parts_ptr: ?[*]const TextPart,
     count: u64,
     out_len: ?*u64,
@@ -687,9 +803,6 @@ export fn __vex_map_free(map: ?*Map) void {
     if (map) |m| Map.destroy(&m.live);
 }
 
-/// ตำแหน่งในซอร์ส; ชื่อไฟล์ชี้ข้อมูลคงที่ของโปรแกรม
-const Origin = struct { file: []const u8 = "", line: u32 = 0, col: u32 = 0 };
-
 /// ที่เก็บขนาดคงที่ซึ่ง handle เก่าใช้ไม่ได้หลังลบ (`E0911`); ห้ามพิมพ์ค่าที่เก็บ (`INH-002`)
 const SlotMap = struct {
     live: Live = .{ .destroy = destroy },
@@ -729,11 +842,6 @@ const SlotMap = struct {
     }
 };
 const Handle = packed struct(u64) { index: u32, generation: u32 };
-
-/// ล้างแบบที่คอมไพเลอร์ตัดทิ้งไม่ได้
-fn wipe(bytes: []u8) void {
-    @memset(@as([]volatile u8, bytes), 0);
-}
 
 export fn __vex_slotmap_new(cap: u64, size: u64, alignment: u64, zero_on_free: u8) ?*SlotMap {
     const count = std.math.cast(u32, @max(cap, 1)) orelse return null;

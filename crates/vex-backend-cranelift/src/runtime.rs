@@ -1,11 +1,9 @@
-//! ตัวช่วย runtime สำหรับ `cranelift-jit` (`__vex_panic`, `__vex_panicked`, `__vex_arena_*`)
+//! ตัวช่วย runtime สำหรับ `cranelift-jit` (`__vex_panic`, `__vex_panicked`)
 //!
 //! เก็บสถานะ panic ไว้ใน `thread_local!` เพื่อไม่ให้ unwind ข้ามเฟรม JIT (ปราศจาก UB และปลอดภัยเมื่อรันเทสต์ขนาน)
 
 use std::cell::{Cell, RefCell};
-use std::io::Write;
-use std::sync::atomic::{Ordering, compiler_fence};
-use vex_diag::{Diagnostic, Severity, Span, escape_json_str};
+use vex_diag::{Diagnostic, Severity, Span};
 
 /// ขนาดคงที่ของ Error Return Trace buffer (zero heap allocation, `D-013`, `BUG-005`)
 /// แบ่งเป็น 1 slot ปักหมุดจุดกำเนิด `Err(...)` + 15 slots ring buffer สำหรับจุดส่งต่อ `?`
@@ -127,8 +125,6 @@ thread_local! {
     static LAST_TEST_FAILURE: RefCell<Option<TestFailure>> = const { RefCell::new(None) };
     static ERR_TRACE: RefCell<ErrTraceBuffer> = const { RefCell::new(ErrTraceBuffer::new()) };
     static EXEC_TRACE: RefCell<TraceRingBuffer> = const { RefCell::new(TraceRingBuffer::new()) };
-    static TRACE_ARENA: Cell<bool> = const { Cell::new(false) };
-    static ACTIVE_ARENAS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     static ALLOCATED_STRS: RefCell<Vec<Box<[u8]>>> = const { RefCell::new(Vec::new()) };
     static ALLOCATED_SLICE_BUFS: RefCell<Vec<Box<[u64]>>> = const { RefCell::new(Vec::new()) };
     static VIRTUAL_CLOCK_MODE: Cell<bool> = const { Cell::new(false) };
@@ -481,272 +477,6 @@ pub(crate) extern "C" fn vex_panic_jit(
     });
 }
 
-/// โครงสร้างข้อมูลภายในของ `@arena` ฝั่ง JIT (ไม่เก็บ/ไม่ log payload ตาม `INH-002`)
-struct JitArena {
-    buf: Vec<u8>,
-    cap: u64,
-    used: u64,
-    peak: u64,
-    region_id: u32,
-    zero_on_free: bool,
-}
-
-struct ArenaTraceMeta<'a> {
-    event: &'static str,
-    region_id: u32,
-    file: &'a str,
-    line: u32,
-    col: u32,
-    cap: u64,
-    used: u64,
-    peak: u64,
-    zero_on_free: bool,
-}
-
-/// เปิด/ปิดการพิมพ์ metadata JSON ของ `@arena` ออก `stderr`
-pub(crate) fn set_trace_arena(enabled: bool) {
-    TRACE_ARENA.with(|flag| flag.set(enabled));
-}
-
-fn emit_arena_trace(meta: ArenaTraceMeta<'_>) {
-    if !TRACE_ARENA.with(Cell::get) {
-        return;
-    }
-    let mut stderr = std::io::stderr();
-    let _ = writeln!(
-        stderr,
-        "{{\"event\":\"{}\",\"region_id\":{},\"file\":\"{}\",\"line\":{},\"col\":{},\"capacity_bytes\":{},\"used_bytes\":{},\"peak_bytes\":{},\"zero_on_free\":{}}}",
-        meta.event,
-        meta.region_id,
-        escape_json_str(meta.file),
-        meta.line,
-        meta.col,
-        meta.cap,
-        meta.used,
-        meta.peak,
-        meta.zero_on_free,
-    );
-    let _ = stderr.flush();
-}
-
-fn volatile_zero_wipe(buf: &mut [u8], len: usize) {
-    let end = len.min(buf.len());
-    for byte in &mut buf[..end] {
-        // SAFETY: `byte` เป็น `&mut u8` ที่ถูกต้องและอยู่ในขอบเขตของ `buf`
-        unsafe {
-            std::ptr::write_volatile(byte, 0);
-        }
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
-fn align_up_u64(off: u64, align: u64) -> Option<u64> {
-    let a = align.max(1);
-    let rem = off % a;
-    if rem == 0 {
-        Some(off)
-    } else {
-        off.checked_add(a - rem)
-    }
-}
-
-/// ล้างและคืน `@arena` ที่ยังค้างอยู่กรณี runtime panic ข้ามคำสั่ง `ArenaExit`
-pub(crate) fn cleanup_leaked_arenas() {
-    let pending: Vec<usize> = ACTIVE_ARENAS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-    for raw in pending {
-        // SAFETY: pointer มาจาก `Box::into_raw(Box::new(JitArena { ... }))` และยังไม่ถูกคืน
-        let mut arena = unsafe { Box::from_raw(raw as *mut JitArena) };
-        if arena.zero_on_free {
-            let peak = usize::try_from(arena.peak).unwrap_or(arena.buf.len());
-            volatile_zero_wipe(&mut arena.buf, peak);
-        }
-    }
-}
-
-/// เปิดขอบเขต `@arena(cap[, zero_on_free])` ฝั่ง JIT
-pub(crate) extern "C" fn vex_arena_enter_jit(
-    region_id: u32,
-    cap: u64,
-    zero_on_free: u8,
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-) -> *mut u8 {
-    let alloc_cap = usize::try_from(cap.max(1)).unwrap_or(usize::MAX);
-    let mut buf = Vec::new();
-    if buf.try_reserve_exact(alloc_cap).is_err() {
-        return std::ptr::null_mut();
-    }
-    buf.resize(alloc_cap, 0);
-
-    let zof = zero_on_free != 0;
-    let arena = Box::new(JitArena {
-        buf,
-        cap,
-        used: 0,
-        peak: 0,
-        region_id,
-        zero_on_free: zof,
-    });
-    let raw = Box::into_raw(arena);
-    ACTIVE_ARENAS.with(|slot| slot.borrow_mut().push(raw as usize));
-
-    // SAFETY: `file_ptr`/`file_len` มาจาก static rodata ที่โมดูล JIT ยังมีชีวิตอยู่
-    let file = unsafe { slice_str(file_ptr, file_len) };
-    emit_arena_trace(ArenaTraceMeta {
-        event: "arena_enter",
-        region_id,
-        file,
-        line,
-        col,
-        cap,
-        used: 0,
-        peak: 0,
-        zero_on_free: zof,
-    });
-    raw.cast::<u8>()
-}
-
-/// จองหน่วยความจำ `count * elem_size` แบบจัดแนวภายใน `@arena` (คืน null เมื่อเกินความจุ)
-#[unsafe(export_name = "__vex_arena_alloc")]
-pub(crate) extern "C" fn vex_arena_alloc_jit(
-    handle: *mut u8,
-    count: u64,
-    elem_size: u64,
-    elem_align: u64,
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-) -> *mut u8 {
-    if handle.is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: `handle` มาจาก `vex_arena_enter_jit` ที่ยังไม่ถูกปิดใน scope เดียวกัน
-    let arena = unsafe { &mut *handle.cast::<JitArena>() };
-    let Some(total) = count.checked_mul(elem_size) else {
-        return std::ptr::null_mut();
-    };
-    let Some(start) = align_up_u64(arena.used, elem_align) else {
-        return std::ptr::null_mut();
-    };
-    let Some(end) = start.checked_add(total) else {
-        return std::ptr::null_mut();
-    };
-    if end > arena.cap {
-        return std::ptr::null_mut();
-    }
-    arena.used = end;
-    if end > arena.peak {
-        arena.peak = end;
-    }
-
-    // SAFETY: `file_ptr`/`file_len` มาจาก static rodata ที่โมดูล JIT ยังมีชีวิตอยู่
-    let file = unsafe { slice_str(file_ptr, file_len) };
-    emit_arena_trace(ArenaTraceMeta {
-        event: "arena_alloc",
-        region_id: arena.region_id,
-        file,
-        line,
-        col,
-        cap: arena.cap,
-        used: arena.used,
-        peak: arena.peak,
-        zero_on_free: arena.zero_on_free,
-    });
-
-    let start_idx = usize::try_from(start).unwrap_or(0);
-    // SAFETY: ตรวจ `end <= arena.cap` และ `arena.buf.len() == max(cap, 1)` แล้ว
-    unsafe { arena.buf.as_mut_ptr().add(start_idx) }
-}
-
-/// คัดลอก `str` ลง `@arena` (ไม่ log เนื้อหาสตริงตาม `INH-002`)
-#[unsafe(export_name = "__vex_arena_copy_str")]
-pub(crate) extern "C" fn vex_arena_copy_str_jit(
-    handle: *mut u8,
-    src_ptr: *const u8,
-    src_len: u64,
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-) -> *mut u8 {
-    let Some(needed) = src_len.checked_add(1) else {
-        return std::ptr::null_mut();
-    };
-    let dst = vex_arena_alloc_jit(handle, needed, 1, 1, file_ptr, file_len, line, col);
-    if dst.is_null() {
-        return std::ptr::null_mut();
-    }
-    let copy_len = usize::try_from(src_len).unwrap_or(0);
-    if !src_ptr.is_null() && copy_len > 0 {
-        // SAFETY: `dst` มีพื้นที่อย่างน้อย `copy_len + 1` ไบต์และไม่ซ้อนกับ `src_ptr`
-        unsafe {
-            std::ptr::copy_nonoverlapping(src_ptr, dst, copy_len);
-        }
-    }
-    // SAFETY: จอง `needed = src_len + 1` ไบต์ไว้แล้วจึงเขียน NUL terminator ได้ปลอดภัย
-    unsafe {
-        *dst.add(copy_len) = 0;
-    }
-    dst
-}
-
-/// ปิดขอบเขต `@arena` พร้อม volatile zero-wipe เมื่อ `zero_on_free != 0`
-pub(crate) extern "C" fn vex_arena_exit_jit(
-    handle: *mut u8,
-    region_id: u32,
-    zero_on_free: u8,
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-) {
-    if handle.is_null() {
-        return;
-    }
-    let raw = handle.cast::<JitArena>();
-    ACTIVE_ARENAS.with(|slot| {
-        let mut list = slot.borrow_mut();
-        if let Some(pos) = list.iter().position(|&p| p == raw as usize) {
-            let _ = list.swap_remove(pos);
-        }
-    });
-
-    // SAFETY: ลบออกจาก `ACTIVE_ARENAS` แล้วและ `handle` มาจาก `Box::into_raw` ใน `vex_arena_enter_jit`
-    let mut arena = unsafe { Box::from_raw(raw) };
-    // SAFETY: `file_ptr`/`file_len` มาจาก static rodata ที่โมดูล JIT ยังมีชีวิตอยู่
-    let file = unsafe { slice_str(file_ptr, file_len) };
-    let zof = zero_on_free != 0;
-    if zof {
-        let peak = usize::try_from(arena.peak).unwrap_or(arena.buf.len());
-        volatile_zero_wipe(&mut arena.buf, peak);
-        emit_arena_trace(ArenaTraceMeta {
-            event: "arena_zero_wipe",
-            region_id,
-            file,
-            line,
-            col,
-            cap: arena.cap,
-            used: arena.used,
-            peak: arena.peak,
-            zero_on_free: true,
-        });
-    }
-    emit_arena_trace(ArenaTraceMeta {
-        event: "arena_free",
-        region_id,
-        file,
-        line,
-        col,
-        cap: arena.cap,
-        used: arena.used,
-        peak: arena.peak,
-        zero_on_free: zof,
-    });
-}
-
 /// ตั้งโหมด virtual clock สำหรับ `std/clock` ใน test runner (`D-022`)
 pub(crate) fn set_virtual_clock(enabled: bool) {
     VIRTUAL_CLOCK_MODE.with(|c| c.set(enabled));
@@ -852,6 +582,45 @@ unsafe extern "C" {
     pub(crate) fn __vex_io_print(p: *const u8, len: u64);
     pub(crate) fn __vex_io_println(p: *const u8, len: u64);
     pub(crate) fn __vex_io_eprint(p: *const u8, len: u64);
+    /// เปิด/ปิด metadata JSON ของ `@arena` ในเธรดนี้
+    pub(crate) fn __vex_rt_trace_arena(enabled: u8);
+    pub(crate) fn __vex_arena_enter(
+        region_id: u32,
+        cap: u64,
+        zero_on_free: u8,
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+    ) -> *mut u8;
+    pub(crate) fn __vex_arena_alloc(
+        arena: *mut u8,
+        count: u64,
+        size: u64,
+        align: u64,
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+    ) -> *mut u8;
+    pub(crate) fn __vex_arena_copy_str(
+        arena: *mut u8,
+        p: *const u8,
+        len: u64,
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+    ) -> *const u8;
+    pub(crate) fn __vex_arena_exit(
+        arena: *mut u8,
+        region_id: u32,
+        zero_on_free: u8,
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+    );
     pub(crate) fn __vex_arena_concat(
         arena: *mut u8,
         parts: *const [u64; 3],
@@ -1078,7 +847,6 @@ pub(crate) extern "C" fn vex_os_exit_jit(code: i32) {
     cleanup_std_allocations();
     // SAFETY: โปรเซสกำลังจบ จึงไม่กลับไปรันโค้ด JIT ที่ใช้หน่วยความจำนี้อีก
     unsafe { __vex_rt_cleanup() };
-    cleanup_leaked_arenas();
     std::process::exit(code);
 }
 
@@ -1167,12 +935,12 @@ pub(crate) mod text {
         let (file, mut len) = (std::ptr::null(), 0u64);
         // SAFETY: คัดลอกผลลัพธ์ออกมาก่อนปิด arena ที่เป็นเจ้าของ
         unsafe {
-            let arena = vex_arena_enter_jit(0, 64, 0, file, 0, 0, 0);
+            let arena = __vex_arena_enter(0, 64, 0, file, 0, 0, 0);
             let part = [bits, 0, kind];
             let p = __vex_arena_concat(arena, &raw const part, 1, &raw mut len, file, 0, 0, 0);
             assert!(!p.is_null());
             let out = std::slice::from_raw_parts(p, len as usize).to_vec();
-            vex_arena_exit_jit(arena, 0, 0, file, 0, 0, 0);
+            __vex_arena_exit(arena, 0, 0, file, 0, 0, 0);
             String::from_utf8(out).unwrap()
         }
     }

@@ -639,7 +639,7 @@ fn declare_runtime_helpers<M: Module>(
     let mut arena_enter_sig = module.make_signature();
     arena_enter_sig.params.push(AbiParam::new(types::I32)); // region_id
     arena_enter_sig.params.push(AbiParam::new(types::I64)); // cap
-    arena_enter_sig.params.push(AbiParam::new(types::I8)); // zero_on_free
+    arena_enter_sig.params.push(byte_param()); // zero_on_free
     arena_enter_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
     arena_enter_sig.params.push(AbiParam::new(types::I64)); // file_len
     arena_enter_sig.params.push(AbiParam::new(types::I32)); // line
@@ -681,7 +681,7 @@ fn declare_runtime_helpers<M: Module>(
     let mut arena_exit_sig = module.make_signature();
     arena_exit_sig.params.push(AbiParam::new(ptr_ty)); // handle
     arena_exit_sig.params.push(AbiParam::new(types::I32)); // region_id
-    arena_exit_sig.params.push(AbiParam::new(types::I8)); // zero_on_free
+    arena_exit_sig.params.push(byte_param()); // zero_on_free
     arena_exit_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
     arena_exit_sig.params.push(AbiParam::new(types::I64)); // file_len
     arena_exit_sig.params.push(AbiParam::new(types::I32)); // line
@@ -2090,7 +2090,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                             "`arena_str(...)` มีค่ามากเกินไป",
                         )
                     })?;
-                // ช่องละ 24 ไบต์ ตรงกับ `TextPart` ใน `runtime.rs` และ `vex_text_part_t` ใน `object.rs`
+                // ช่องละ 24 ไบต์ ตรงกับ `TextPart` ใน `rt/vexrt.zig`
                 let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     count * 24,

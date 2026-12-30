@@ -596,6 +596,23 @@ const ARENA: &[Case] = &[
     )
     .trace_arena(),
     case(
+        "arena \"ชื่อ\" \\ \t\u{1}",
+        &["arena_enter", "arena_alloc", "arena_exit"],
+        r#"
+        @arena(0) {
+            var none []i64 = arena_alloc(0)
+            io.println(none.len)
+        }
+        @arena(32) {
+            var a []u8 = arena_alloc(3)
+            var b []i64 = arena_alloc(3)
+            io.println(a.len, b[2])
+            var c []u8 = arena_alloc(1)
+            io.println(c.len)
+        }"#,
+    )
+    .trace_arena(),
+    case(
         "arena_full",
         &["arena_alloc"],
         r#"
