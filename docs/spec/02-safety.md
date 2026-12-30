@@ -149,9 +149,10 @@ Ast<Unchecked> ──vex_sema::typecheck() (private)──► TypeCheckedAst (pr
 - **Lexical Arena Region (`RegionId`):**
   - ทุกบล็อก `@arena(...)` สร้าง `RegionId(k)` และค่าทุกตัวที่จองในบล็อกนั้น (`[]T`, arena-backed `str`, struct ที่บรรจุ slice/pointer จาก arena `k`) ถูกติดป้าย region `k`
   - **ห้าม** `return` ค่าที่ติดป้าย `RegionId(k)` ออกนอกขอบเขต `@arena` `k` → **`E0209`** (`arena_escape`)
+  - **ห้าม** ใช้ `?` เมื่อ `Err` อาจติดป้าย `RegionId(k)` เพราะ `?` คือการ `return` → **`E0209`** (`D-036`)
   - **ห้าม** assign ค่าที่ติดป้าย `RegionId(k)` ให้ตัวแปร `var` ที่ประกาศอยู่นอกบล็อก `@arena` `k` → **`E0209`**
   - **Local O(n) Type-Directed Call Rules (`D-016`):**
-    - การเรียกฟังก์ชันที่คืนชนิด `can_hold_region_ref` (`str`, `[]T`, raw pointer, `SlotMap[T]`, `Result`/`struct` ที่บรรจุชนิดเหล่านี้) จะสืบทอด `RegionId` ที่ลึกที่สุดจากอาร์กิวเมนต์; ฟังก์ชันที่คืน Copy scalar ล้วน (`i32`, `usize`, `bool`, `Handle[T]`) ไม่สืบทอด
+    - การเรียกฟังก์ชันที่คืนชนิด `can_hold_region_ref` (`str`, `[]T`, raw pointer, `SlotMap[T]`, `Result`/`struct` ที่บรรจุชนิดเหล่านี้) จะสืบทอด `RegionId` ที่ลึกที่สุดจากอาร์กิวเมนต์ที่มีชนิดถือหน่วยความจำร่วมกับผลลัพธ์ (`D-036`); ฟังก์ชันที่คืน Copy scalar ล้วน (`i32`, `usize`, `bool`, `Handle[T]`) ไม่สืบทอด
     - การส่งอาร์กิวเมนต์ที่ติด `RegionId(k)` คู่กับพารามิเตอร์ `inout` ซึ่งชนิด `can_hold_region_ref` (หรือ `m.Insert(...)` บน `SlotMap` ที่อยู่นอก region `k`) หากตัวแปรรากประกาศอยู่นอกขอบเขต `@arena` `k` → **`E0209`**
     - การเขียนผ่าน `s[i]`, `*p` หรือ `inout` เทียบกับอายุของหน่วยความจำที่ชี้จริง ไม่ใช่ scope ของตัวแปรที่ใช้เขียน (`BUG-028`)
     - ฟังก์ชันที่เก็บค่าที่มีอายุจากพารามิเตอร์หนึ่งลงในหน่วยความจำของอีกพารามิเตอร์ ต้องประกาศตัวหลังเป็น `inout` มิฉะนั้น **`E0209`** (`D-033`)

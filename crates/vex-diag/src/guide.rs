@@ -240,7 +240,7 @@ func main() i32 {
         rules_en: &[
             "`arena_alloc(len)` requires contextual `[]T` and `arena_str(a, b, ...)` joins `str`, numbers and `bool` into one `str` in the active `@arena`. `buf[a:b]` shares memory with `buf`.",
             "`text.from_utf8(buf, start, end)` copies checked bytes of a `[]u8` into the active `@arena` and returns `Result[str, str]`.",
-            "Values allocated in `@arena` cannot be returned or assigned to outer scopes (E0209); Copy scalars like `.len` or `buf[0]` may escape.",
+            "Values allocated in `@arena` cannot be returned, forwarded as an error with `?`, or assigned to outer scopes (E0209); Copy scalars like `.len` or `buf[0]` may escape.",
             "`zero_on_free` performs a volatile zero-wipe of the used slab on exit, return, `?`, and panic cleanup.",
             "`dbg(...)` on any value derived from `@arena(..., zero_on_free)` is rejected at compile time with E0221 (`INH-002`).",
             "Pass `--trace-arena` to `vex run`/`vex test` (or `VEX_TRACE_ARENA=1` for AOT binaries) for metadata-only JSON lines.",
@@ -248,7 +248,7 @@ func main() i32 {
         rules_th: &[
             "`arena_alloc(len)` ต้องมีชนิดบริบท `[]T` และ `arena_str(a, b, ...)` ต่อ `str`, ตัวเลข และ `bool` เป็น `str` เดียวใน `@arena` ที่ครอบอยู่ ส่วน `buf[a:b]` ใช้หน่วยความจำร่วมกับ `buf`",
             "`text.from_utf8(buf, start, end)` ตรวจ UTF-8 แล้วคัดลอกช่วงไบต์จาก `[]u8` ลง `@arena` ที่ครอบอยู่ คืน `Result[str, str]`",
-            "ค่าที่จองใน `@arena` ห้ามหลุดออกนอกบล็อก (`E0209`) แต่คืนค่า Copy scalar เช่น `.len` หรือ `buf[0]` ได้",
+            "ค่าที่จองใน `@arena` ห้ามหลุดออกนอกบล็อก รวมถึงส่ง error ออกด้วย `?` (`E0209`) แต่คืนค่า Copy scalar เช่น `.len` หรือ `buf[0]` ได้",
             "`zero_on_free` ล้างหน่วยความจำด้วย volatile zero-wipe เมื่อจบ scope, `return`, `?` และตอนเกิด panic",
             "ห้ามเรียก `dbg(...)` กับข้อมูลจาก `@arena(..., zero_on_free)` (`E0221`, `INH-002`)",
             "ใช้ `--trace-arena` บน `vex run`/`vex test` (หรือ `VEX_TRACE_ARENA=1` บนไบนารี AOT) เพื่อดู metadata JSON บน `stderr`",

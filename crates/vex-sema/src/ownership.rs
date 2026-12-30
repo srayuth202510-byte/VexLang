@@ -5,7 +5,7 @@
 //! เป็น [`TypedAst`] ได้ เพื่อให้แน่ใจว่าโค้ดที่ผ่านไป `vex-ir` ผ่านทั้ง type-check
 //! และ safety/exclusivity rules ครบถ้วน (`P8`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use vex_diag::{Diagnostic, Severity, Span, SuggestedEdit};
 use vex_parser::{
     BinaryOp, Block, CallArg, ContractKind, DeferBody, ElseBranch, Expr, ExprKind, ForStmt,
@@ -1024,6 +1024,9 @@ impl OwnershipVerifier {
         let region = self.expr_escape_region(value);
         let tainted = self.expr_zero_on_free_tainted(value);
         let sources = self.expr_sources(value);
+        // ข้อความใน `Err` ใช้กฎเดียวกับ `?` (`D-036`)
+        let (err_origin, err_region) = self.error_payload_refs(value);
+        let is_result = matches!(ty, Some(Type::Result { .. }));
         let owns = ty.as_ref().is_none_or(|t| self.type_owns_container(t));
         // ค่าชั่วคราวถูกคืนเมื่อจบ `match` จึงโอนตัวแปรที่ห่ออยู่ไปด้วย (คู่กับ `lower_match`)
         self.consume_temporary(value);
@@ -1049,6 +1052,11 @@ impl OwnershipVerifier {
         for arm in &m.arms {
             self.scopes.clone_from(&before);
             self.push_scope();
+            let (origin, region) = if is_result && arm.variant == "Err" {
+                (err_origin, err_region)
+            } else {
+                (origin, region)
+            };
             for (i, (name, _)) in arm.bindings.iter().enumerate() {
                 let field_ty = self.variant_field_type(ty.as_ref(), &arm.variant, i);
                 let holds_ref = field_ty
@@ -1421,6 +1429,7 @@ impl OwnershipVerifier {
                 for cond in self.ensures.clone() {
                     self.check_contract(&cond);
                 }
+                self.check_try_error_escape(inner);
                 // จุด `?` อาจ early-return จึงต้องตรวจตัวแปรใน `defer` ณ จุดนี้ด้วย
                 self.check_defer_reads_down_to(0);
             }
@@ -2985,6 +2994,131 @@ impl OwnershipVerifier {
         self.scopes = scopes;
     }
 
+    /// ชนิดทุกตัวที่ชี้หน่วยความจำได้และอ่านถึงได้จาก `ty`; คืน `false` เมื่อไม่รู้จักชนิด
+    fn collect_ref_types(&self, ty: &Type, seen: &mut BTreeSet<Type>) -> bool {
+        if !ty.can_hold_region_ref(&self.structs) || !seen.insert(ty.clone()) {
+            return true;
+        }
+        match ty {
+            Type::Slice(t)
+            | Type::ConstPtr(t)
+            | Type::MutPtr(t)
+            | Type::Vec(t)
+            | Type::SlotMap(t) => self.collect_ref_types(t, seen),
+            Type::Map { key: a, val: b } | Type::Result { ok: a, err: b } => {
+                self.collect_ref_types(a, seen) && self.collect_ref_types(b, seen)
+            }
+            Type::Struct(name) => self
+                .structs
+                .get(name)
+                .is_some_and(|s| s.fields.iter().all(|f| self.collect_ref_types(&f.ty, seen))),
+            Type::Enum(name) => self.enums.get(name).is_some_and(|e| {
+                e.variants
+                    .iter()
+                    .flat_map(|v| &v.fields)
+                    .all(|f| self.collect_ref_types(f, seen))
+            }),
+            _ => true,
+        }
+    }
+
+    /// ค่าชนิด `into` ที่ `sig` คืน อาจชี้หน่วยความจำของ `arg` หรือไม่ (`D-036`)
+    ///
+    /// Vex แปลง `[]u8` เป็น `str` โดยไม่คัดลอกไม่ได้ ผลลัพธ์จึงชี้ของอาร์กิวเมนต์ได้เฉพาะเมื่อมีชนิดร่วมกัน
+    /// ส่วน pointer, `extern` และชนิดที่ไม่รู้จักถือว่าชี้ได้เสมอ (`P1`)
+    fn arg_may_reach(&self, sig: &FuncSig, arg: &Expr, into: &Type) -> bool {
+        let Some(arg_ty) = self.infer_expr_type(arg) else {
+            return true;
+        };
+        if sig.is_extern {
+            return true;
+        }
+        let (mut from, mut to) = (BTreeSet::new(), BTreeSet::new());
+        if !self.collect_ref_types(&arg_ty, &mut from) || !self.collect_ref_types(into, &mut to) {
+            return true;
+        }
+        let is_pointer = |t: &Type| matches!(t, Type::ConstPtr(_) | Type::MutPtr(_));
+        from.iter().chain(&to).any(is_pointer) || !from.is_disjoint(&to)
+    }
+
+    /// สิ่งที่ `Err` ของ `result` อาจชี้ถึง ใช้ทั้งกับ `?` และแขนง `Err` ของ `match` (`BUG-030`, `D-036`)
+    fn error_payload_refs(&self, result: &Expr) -> (Option<LocalRefOrigin>, Option<RegionTag>) {
+        let err_ty = match self.infer_expr_type(result) {
+            Some(Type::Result { err, .. }) => Some(*err),
+            _ => None,
+        };
+        if err_ty
+            .as_ref()
+            .is_some_and(|t| !t.can_hold_region_ref(&self.structs))
+        {
+            return (None, None);
+        }
+        match &result.kind {
+            ExprKind::Dbg { expr: inner } => return self.error_payload_refs(inner),
+            ExprKind::Call { callee, args } => match &callee.kind {
+                // ข้อความผิดพลาดของ std และ `Get`/`get` เป็นข้อความคงที่ มีแต่ `Ok` ที่อาจอยู่ใน arena
+                ExprKind::Field { base, name }
+                    if self.std_module_alias(base).is_some()
+                        || matches!(name.as_str(), "Get" | "get") =>
+                {
+                    return (None, None);
+                }
+                ExprKind::Ident(name) => {
+                    if let (Some(sig), Some(err_ty)) = (self.functions.get(name), &err_ty) {
+                        let mut found = (None, None);
+                        for arg in args {
+                            if self.arg_may_reach(sig, &arg.expr, err_ty) {
+                                found = (
+                                    Self::combine_local_ref_origin(
+                                        found.0,
+                                        self.expr_local_ref_origin(&arg.expr),
+                                    ),
+                                    Self::deeper_region(
+                                        found.1,
+                                        self.expr_escape_region(&arg.expr),
+                                    ),
+                                );
+                            }
+                        }
+                        return found;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        (
+            self.expr_local_ref_origin(result),
+            self.expr_escape_region(result),
+        )
+    }
+
+    /// `?` คืน `Err` ออกจากฟังก์ชันทันที จึงต้องผ่านกฎเดียวกับ `return` (`BUG-030`)
+    fn check_try_error_escape(&mut self, result: &Expr) {
+        let (kind, en, th) = match self.error_payload_refs(result) {
+            (Some(_), _) => (
+                "ref_escape",
+                "`?` may return an error that refers to a local variable or an `inout` parameter; use `match` and return an error that does not",
+                "`?` อาจคืน error ที่อ้างถึงตัวแปรท้องถิ่นหรือพารามิเตอร์ `inout` ให้ใช้ `match` แล้วคืน error ที่ไม่อ้างถึงแทน",
+            ),
+            (None, Some(_)) => (
+                "arena_escape",
+                "`?` may return an error whose text lives in this `@arena`; use `match` and return a literal, or move the `@arena` to the caller",
+                "`?` อาจคืน error ที่ข้อความอยู่ใน `@arena` นี้ ให้ใช้ `match` แล้วคืนข้อความคงที่ หรือย้าย `@arena` ไปไว้ที่ผู้เรียก",
+            ),
+            (None, None) => return,
+        };
+        self.diagnostics.push(Diagnostic {
+            code: "E0209",
+            kind,
+            severity: Severity::Error,
+            span: Some(result.span.clone()),
+            message_en: en.to_string(),
+            message_th: th.to_string(),
+            suggested_edits: Vec::new(),
+        });
+    }
+
     /// ตรวจว่านิพจน์ผูกอยู่กับ `@arena` ใด (ใช้จับ Region Escape `E0209`, `D-016`)
     fn expr_escape_region(&self, expr: &Expr) -> Option<RegionTag> {
         match &expr.kind {
@@ -3040,8 +3174,12 @@ impl OwnershipVerifier {
                     {
                         let mut deepest = None;
                         for arg in args {
-                            deepest =
-                                Self::deeper_region(deepest, self.expr_escape_region(&arg.expr));
+                            if self.arg_may_reach(sig, &arg.expr, &sig.ret) {
+                                deepest = Self::deeper_region(
+                                    deepest,
+                                    self.expr_escape_region(&arg.expr),
+                                );
+                            }
                         }
                         return deepest;
                     }
@@ -3282,10 +3420,12 @@ impl OwnershipVerifier {
                     {
                         let mut found = None;
                         for arg in args {
-                            found = Self::combine_local_ref_origin(
-                                found,
-                                self.expr_local_ref_origin(&arg.expr),
-                            );
+                            if self.arg_may_reach(sig, &arg.expr, &sig.ret) {
+                                found = Self::combine_local_ref_origin(
+                                    found,
+                                    self.expr_local_ref_origin(&arg.expr),
+                                );
+                            }
                         }
                         return found;
                     }
