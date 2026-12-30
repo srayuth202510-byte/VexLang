@@ -1850,6 +1850,7 @@ impl OwnershipVerifier {
         };
         match (module, func) {
             ("text", "nfc") => Some(Type::Str),
+            ("text", "from_utf8") => Some(str_result(Type::Str)),
             ("text", "is_valid_utf8") => Some(Type::Bool),
             ("text", _) => Some(Type::Usize),
             ("io", "read_line") | ("os", "getenv") => Some(str_result(Type::Str)),
@@ -2422,7 +2423,7 @@ impl OwnershipVerifier {
                 if let ExprKind::Field { base, name } = &callee.kind {
                     if let Some(module) = self.std_module_alias(base) {
                         return match (module, name.as_str()) {
-                            ("collections", "vec_new" | "map_new") => {
+                            ("collections", "vec_new" | "map_new") | ("text", "from_utf8") => {
                                 self.region_stack.last().copied()
                             }
                             // `nfc` คืน `str` จึงสืบทอด region ของอาร์กิวเมนต์ตาม `D-016`
@@ -2562,6 +2563,12 @@ impl OwnershipVerifier {
                     {
                         return self.region_stack.last().is_some_and(|r| r.zero_on_free);
                     }
+                    if self.std_module_alias(base) == Some("text")
+                        && name == "from_utf8"
+                        && self.region_stack.last().is_some_and(|r| r.zero_on_free)
+                    {
+                        return true;
+                    }
                     return self.expr_zero_on_free_tainted(base)
                         || args.iter().any(|a| self.expr_zero_on_free_tainted(&a.expr));
                 }
@@ -2570,9 +2577,11 @@ impl OwnershipVerifier {
                         name.as_str(),
                         "arena_alloc" | "arena_str" | "slotmap_new" | "vec_new" | "map_new"
                     )
+                    && self.region_stack.last().is_some_and(|r| r.zero_on_free)
                 {
-                    return self.region_stack.last().is_some_and(|r| r.zero_on_free);
+                    return true;
                 }
+                // `arena_str(secret)` ลง arena ธรรมดายังเป็นข้อมูลลับชุดเดิม (`BUG-026`)
                 args.iter().any(|a| self.expr_zero_on_free_tainted(&a.expr))
             }
             ExprKind::Ident(name) => self

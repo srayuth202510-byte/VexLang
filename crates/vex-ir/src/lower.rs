@@ -3182,16 +3182,25 @@ impl<'m> FnLowerer<'m> {
                 _ => None,
             };
         }
+        if module == "io" && matches!(func, "print" | "println" | "eprint") {
+            self.lower_print(func, args, span)?;
+            return None;
+        }
         let (op, ret_sema, res_pair) = match (module, func) {
+            ("text", "from_utf8") => (
+                StdOp::TextFromUtf8,
+                Type::Result {
+                    ok: Box::new(Type::Str),
+                    err: Box::new(Type::Str),
+                },
+                Some((IrType::Str, IrType::Str)),
+            ),
             ("text", "utf8_byte_len") => (StdOp::TextUtf8ByteLen, Type::Usize, None),
             ("text", "utf8_codepoint_count") => (StdOp::TextUtf8CodepointCount, Type::Usize, None),
             ("text", "utf8_grapheme_count") => (StdOp::TextUtf8GraphemeCount, Type::Usize, None),
             ("text", "grapheme_next") => (StdOp::TextGraphemeNext, Type::Usize, None),
             ("text", "nfc") => (StdOp::TextNfc, Type::Str, None),
             ("text", "is_valid_utf8") => (StdOp::TextIsValidUtf8, Type::Bool, None),
-            ("io", "print") => (StdOp::IoPrint, Type::Void, None),
-            ("io", "println") => (StdOp::IoPrintln, Type::Void, None),
-            ("io", "eprint") => (StdOp::IoEprint, Type::Void, None),
             ("io", "read_line") => (
                 StdOp::IoReadLine,
                 Type::Result {
@@ -3221,15 +3230,21 @@ impl<'m> FnLowerer<'m> {
             ),
             _ => return None,
         };
-        let mut arg_vals = Vec::with_capacity(args.len());
-        for (i, a) in args.iter().enumerate() {
+        let mut arg_vals = Vec::with_capacity(args.len() + 1);
+        if op == StdOp::TextFromUtf8 {
+            arg_vals.push(*self.arena_handles.last()?);
+        }
+        for a in args {
             // literal ไม่มีชนิดในตัว ต้องบอกชนิดของพารามิเตอร์ ไม่งั้นจะกลายเป็น `i64`
-            let want = op.param_types().get(i).and_then(|ty| match ty {
-                IrType::Str => Some(Type::Str),
-                IrType::Usize => Some(Type::Usize),
-                IrType::I32 => Some(Type::I32),
-                _ => None,
-            });
+            let want = op
+                .param_types()
+                .get(arg_vals.len())
+                .and_then(|ty| match ty {
+                    IrType::Str => Some(Type::Str),
+                    IrType::Usize => Some(Type::Usize),
+                    IrType::I32 => Some(Type::I32),
+                    _ => None,
+                });
             let (v, _, _) = self.lower_expr(&a.expr, want.as_ref())?;
             arg_vals.push(v);
         }
@@ -3250,6 +3265,77 @@ impl<'m> FnLowerer<'m> {
             let v = self.emit_val(ret_ir, kind, span.clone());
             Some((v, ret_sema, ret_ir))
         }
+    }
+
+    /// `io.print`/`println`/`eprint`: คำนวณทุกค่าจากซ้ายไปขวาให้เสร็จก่อนพิมพ์ชิ้นแรก (`D-029`)
+    fn lower_print(&mut self, func: &str, args: &[CallArg], span: &Span) -> Option<()> {
+        use crate::StdOp;
+        let stderr = func == "eprint";
+        let print_str = if stderr {
+            StdOp::IoEprint
+        } else {
+            StdOp::IoPrint
+        };
+        let mut parts = Vec::with_capacity(args.len() + 1);
+        for a in args {
+            let (val, _, ty) = self.lower_expr(&a.expr, None)?;
+            parts.push(match ty {
+                IrType::Str => (print_str, val),
+                IrType::Bool => (StdOp::IoPrintBool { stderr }, val),
+                _ if ty.is_int() => {
+                    let signed = ty.is_signed_int();
+                    let wide = if signed { IrType::I64 } else { IrType::U64 };
+                    let val = if ty == wide {
+                        val
+                    } else {
+                        self.emit_val(
+                            wide,
+                            IrInstKind::Cast {
+                                from: ty,
+                                to: wide,
+                                val,
+                                signed,
+                            },
+                            a.expr.span.clone(),
+                        )
+                    };
+                    (StdOp::IoPrintInt { signed, stderr }, val)
+                }
+                _ => {
+                    self.module.emit(
+                        &a.expr.span,
+                        "internal: unprintable value reached IR lowering",
+                        "ภายใน: พบค่าที่พิมพ์ไม่ได้ในขั้นสร้าง IR",
+                    );
+                    return None;
+                }
+            });
+        }
+        if func == "println" {
+            match parts.last_mut() {
+                Some(last) if last.0 == StdOp::IoPrint => last.0 = StdOp::IoPrintln,
+                _ => {
+                    let string_id = self.module.intern_string("");
+                    let empty = self.emit_val(
+                        IrType::Str,
+                        IrInstKind::ConstStr { string_id },
+                        span.clone(),
+                    );
+                    parts.push((StdOp::IoPrintln, empty));
+                }
+            }
+        }
+        for (op, val) in parts {
+            self.emit_void(
+                IrInstKind::StdCall {
+                    op,
+                    args: vec![val],
+                    result_id: None,
+                },
+                span.clone(),
+            );
+        }
+        Some(())
     }
 
     fn lower_slotmap_method(

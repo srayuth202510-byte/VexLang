@@ -3140,16 +3140,7 @@ impl Checker {
 
         // built-in intrinsics ของ `@arena`: `arena_alloc(len)` และ `arena_str(s)`
         if matches!(name.as_str(), "arena_alloc" | "arena_str") {
-            if self.arena_depth == 0 {
-                self.emit(
-                    "E0202",
-                    "arena_required",
-                    span.clone(),
-                    format!(
-                        "`{name}(...)` can only be called inside an `@arena(...) {{ ... }}` block"
-                    ),
-                    format!("เรียก `{name}(...)` ได้เฉพาะภายในบล็อก `@arena(...) {{ ... }}` เท่านั้น"),
-                );
+            if !self.require_arena(name, span) {
                 return None;
             }
             if args.len() != 1 {
@@ -3865,6 +3856,21 @@ impl Checker {
         expected.cloned()
     }
 
+    /// ตรวจว่าอยู่ใน `@arena` สำหรับการเรียกที่จองหน่วยความจำจาก arena
+    fn require_arena(&mut self, name: &str, span: &Span) -> bool {
+        if self.arena_depth == 0 {
+            self.emit(
+                "E0202",
+                "arena_required",
+                span.clone(),
+                format!("`{name}(...)` can only be called inside an `@arena(...) {{ ... }}` block"),
+                format!("เรียก `{name}(...)` ได้เฉพาะภายในบล็อก `@arena(...) {{ ... }}` เท่านั้น"),
+            );
+            return false;
+        }
+        true
+    }
+
     fn check_std_call(
         &mut self,
         module: &str,
@@ -3948,11 +3954,47 @@ impl Checker {
                 let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
                 Some(Type::Bool)
             }
-            ("io", "print" | "println" | "eprint") => {
-                if !check_arity(self, 1) {
+            ("text", "from_utf8") => {
+                if !self.require_arena("text.from_utf8", span) || !check_arity(self, 3) {
                     return None;
                 }
-                let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
+                let bytes = Type::Slice(Box::new(Type::U8));
+                let _ = self.check_expr(&args[0].expr, Some(&bytes));
+                let _ = self.check_expr(&args[1].expr, Some(&Type::Usize));
+                let _ = self.check_expr(&args[2].expr, Some(&Type::Usize));
+                Some(str_err())
+            }
+            ("io", "print" | "println" | "eprint") => {
+                if args.is_empty() {
+                    self.emit(
+                        "E0202",
+                        "wrong_arity",
+                        span.clone(),
+                        format!("`io.{func}` expects at least 1 argument, found 0"),
+                        format!("`io.{func}` ต้องการอย่างน้อย 1 อาร์กิวเมนต์ แต่พบ 0"),
+                    );
+                    return None;
+                }
+                for arg in args {
+                    let Some(ty) = self.check_expr(&arg.expr, None) else {
+                        continue;
+                    };
+                    if !(ty.is_int() || matches!(ty, Type::Str | Type::Bool)) {
+                        self.emit(
+                            "E0202",
+                            "type_mismatch",
+                            arg.expr.span.clone(),
+                            format!(
+                                "`io.{func}` prints `str`, integers and `bool`, found `{}`",
+                                ty.display_name()
+                            ),
+                            format!(
+                                "`io.{func}` พิมพ์ได้เฉพาะ `str`, จำนวนเต็ม และ `bool` แต่พบ `{}`",
+                                ty.display_name()
+                            ),
+                        );
+                    }
+                }
                 Some(Type::Void)
             }
             ("io", "read_line") => {

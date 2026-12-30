@@ -1065,10 +1065,13 @@ impl<'a> Verifier<'a> {
                     crate::StdOp::IoPrint
                     | crate::StdOp::IoPrintln
                     | crate::StdOp::IoEprint
+                    | crate::StdOp::IoPrintInt { .. }
+                    | crate::StdOp::IoPrintBool { .. }
                     | crate::StdOp::OsExit => IrType::Void,
                     crate::StdOp::OsArgs => IrType::Slice,
                     crate::StdOp::ClockNowMs => IrType::U64,
-                    crate::StdOp::IoReadLine
+                    crate::StdOp::TextFromUtf8
+                    | crate::StdOp::IoReadLine
                     | crate::StdOp::OsGetenv
                     | crate::StdOp::NetTcpConnect => match result_id {
                         Some(rid) if (rid.0 as usize) < self.raw.results.len() => {

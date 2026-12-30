@@ -1431,7 +1431,69 @@ pub(crate) extern "C" fn vex_text_is_valid_utf8_jit(ptr: *const u8, len: u64) ->
     u8::from(crate::text_runtime::is_valid_utf8(bytes))
 }
 
+/// `text.from_utf8` (`D-029`): คืน 0 = `Ok`, 1 = `Err`, 2 = arena เต็ม; ตรวจทุกอย่างก่อนจองพื้นที่
+pub(crate) extern "C" fn vex_text_from_utf8_jit(
+    handle: *mut u8,
+    ptr: *const u8,
+    len: u64,
+    start: u64,
+    end: u64,
+    file_ptr: *const u8,
+    file_len: u64,
+    line: u32,
+    col: u32,
+    out_ptr: *mut *const u8,
+    out_len: *mut u64,
+) -> u8 {
+    let (p, l, tag) = if start > end || end > len {
+        let msg = "byte range out of bounds";
+        (msg.as_ptr(), msg.len() as u64, 1)
+    } else {
+        let n = end - start;
+        let offset = usize::try_from(start).unwrap_or(0);
+        let src = if n == 0 {
+            std::ptr::null()
+        } else {
+            // SAFETY: `start < end <= len` จึงยังอยู่ใน `[]u8` ต้นทาง
+            unsafe { ptr.add(offset) }
+        };
+        if vex_text_is_valid_utf8_jit(src, n) == 0 {
+            let msg = "invalid utf-8";
+            (msg.as_ptr(), msg.len() as u64, 1)
+        } else {
+            let dst = vex_arena_copy_str_jit(handle, src, n, file_ptr, file_len, line, col);
+            if dst.is_null() {
+                return 2;
+            }
+            (dst.cast_const(), n, 0)
+        }
+    };
+    // SAFETY: caller ส่ง pointer ไปยัง payload ของ `Result[str, str]` บน stack ที่เขียนได้
+    unsafe {
+        *out_ptr = p;
+        *out_len = l;
+    }
+    tag
+}
+
 // --- std/io (`D-022`) ---
+
+/// พิมพ์จำนวนเต็ม/`bool` (`D-029`); `kind`: 0 = unsigned, 1 = signed, 2 = bool
+pub(crate) extern "C" fn vex_io_print_scalar_jit(bits: u64, kind: u8, to_stderr: u8) {
+    fn put(out: &mut dyn std::io::Write, bits: u64, kind: u8) {
+        let _ = match kind {
+            2 => write!(out, "{}", bits != 0),
+            1 => write!(out, "{}", bits as i64),
+            _ => write!(out, "{bits}"),
+        };
+        let _ = out.flush();
+    }
+    if to_stderr == 0 {
+        put(&mut std::io::stdout().lock(), bits, kind);
+    } else {
+        put(&mut std::io::stderr().lock(), bits, kind);
+    }
+}
 
 pub(crate) extern "C" fn vex_io_print_jit(ptr: *const u8, len: u64) {
     // SAFETY: ptr/len มาจาก `str` ที่ยังมีชีวิตในโค้ด JIT

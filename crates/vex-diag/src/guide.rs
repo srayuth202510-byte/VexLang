@@ -96,6 +96,7 @@ const TOPICS: &[GuideTopic] = &[
             "Source files must be valid UTF-8 (E0101); identifiers differing only in NFC/NFD collide as E0201.",
             "Only `for` loops exist: `for {}`, `for cond {}`, and `for init; cond; post {}`.",
             "Size literals support IEC units (`B`, `KB`, `MB`, `GB`), defaulting to `usize`.",
+            "Print with `use std/io`: `io.println(\"n = \", n)` takes one or more `str`, integer or `bool` values and adds no spaces between them.",
         ],
         rules_th: &[
             "ทุกไฟล์ต้องขึ้นต้นด้วย `package <ชื่อ>` และใช้ `pub` เพื่อส่งออกฟังก์ชัน/struct/ฟิลด์",
@@ -103,6 +104,7 @@ const TOPICS: &[GuideTopic] = &[
             "ไฟล์ซอร์สต้องเป็น UTF-8 ที่ถูกต้อง (`E0101`) และชื่อที่ NFC/NFD เท่ากันจะชนเป็น `E0201`",
             "มีเฉพาะลูป `for` 3 แบบ: `for {}`, `for cond {}`, และ `for init; cond; post {}`",
             "รองรับหน่วยขนาด IEC (`B`, `KB`, `MB`, `GB`) โดยมีชนิดเริ่มต้นเป็น `usize`",
+            "พิมพ์ด้วย `use std/io`: `io.println(\"n = \", n)` รับ `str`, จำนวนเต็ม หรือ `bool` ตั้งแต่ 1 ค่า และไม่เติมช่องว่างระหว่างค่า",
         ],
         example: r#"package main
 
@@ -214,6 +216,7 @@ func main() i32 {
         summary_th: "ใช้ `@arena(size)` หรือ `@arena(size, zero_on_free)` เพื่อหลีกเลี่ยง hidden allocation โดย cleanup รันแบบ LIFO เสมอ (`defer` -> `SlotMapFree` -> `@arena` exit/wipe)",
         rules_en: &[
             "`arena_alloc(len)` requires contextual `[]T` and `arena_str(s)` copies `str` into the active `@arena`.",
+            "`text.from_utf8(buf, start, end)` copies checked bytes of a `[]u8` into the active `@arena` and returns `Result[str, str]`.",
             "Values allocated in `@arena` cannot be returned or assigned to outer scopes (E0209); Copy scalars like `.len` or `buf[0]` may escape.",
             "`zero_on_free` performs a volatile zero-wipe of the used slab on exit, return, `?`, and panic cleanup.",
             "`dbg(...)` on any value derived from `@arena(..., zero_on_free)` is rejected at compile time with E0221 (`INH-002`).",
@@ -221,6 +224,7 @@ func main() i32 {
         ],
         rules_th: &[
             "`arena_alloc(len)` ต้องมีชนิดบริบท `[]T` และ `arena_str(s)` คัดลอก `str` ลง `@arena` ที่ครอบอยู่",
+            "`text.from_utf8(buf, start, end)` ตรวจ UTF-8 แล้วคัดลอกช่วงไบต์จาก `[]u8` ลง `@arena` ที่ครอบอยู่ คืน `Result[str, str]`",
             "ค่าที่จองใน `@arena` ห้ามหลุดออกนอกบล็อก (`E0209`) แต่คืนค่า Copy scalar เช่น `.len` หรือ `buf[0]` ได้",
             "`zero_on_free` ล้างหน่วยความจำด้วย volatile zero-wipe เมื่อจบ scope, `return`, `?` และตอนเกิด panic",
             "ห้ามเรียก `dbg(...)` กับข้อมูลจาก `@arena(..., zero_on_free)` (`E0221`, `INH-002`)",

@@ -108,6 +108,14 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
         "__vex_text_is_valid_utf8",
         runtime::vex_text_is_valid_utf8_jit as *const u8,
     );
+    builder.symbol(
+        "__vex_text_from_utf8",
+        runtime::vex_text_from_utf8_jit as *const u8,
+    );
+    builder.symbol(
+        "__vex_io_print_scalar",
+        runtime::vex_io_print_scalar_jit as *const u8,
+    );
     builder.symbol("__vex_io_print", runtime::vex_io_print_jit as *const u8);
     builder.symbol("__vex_io_println", runtime::vex_io_println_jit as *const u8);
     builder.symbol("__vex_io_eprint", runtime::vex_io_eprint_jit as *const u8);

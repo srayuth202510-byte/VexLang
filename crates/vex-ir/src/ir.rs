@@ -339,9 +339,19 @@ pub enum StdOp {
     TextGraphemeNext,
     TextNfc,
     TextIsValidUtf8,
+    /// คัดลอกช่วงไบต์ที่ตรวจ UTF-8 แล้วลง `@arena` (`D-029`)
+    TextFromUtf8,
     IoPrint,
     IoPrintln,
     IoEprint,
+    /// พิมพ์จำนวนเต็มที่ขยายเป็น 64 บิตแล้ว (`D-029`)
+    IoPrintInt {
+        signed: bool,
+        stderr: bool,
+    },
+    IoPrintBool {
+        stderr: bool,
+    },
     IoReadLine,
     OsArgs,
     OsGetenv,
@@ -355,6 +365,10 @@ impl StdOp {
     pub fn param_types(self) -> &'static [IrType] {
         match self {
             Self::TextGraphemeNext => &[IrType::Str, IrType::Usize],
+            Self::TextFromUtf8 => &[IrType::Ptr, IrType::Slice, IrType::Usize, IrType::Usize],
+            Self::IoPrintInt { signed: true, .. } => &[IrType::I64],
+            Self::IoPrintInt { signed: false, .. } => &[IrType::U64],
+            Self::IoPrintBool { .. } => &[IrType::Bool],
             Self::OsExit => &[IrType::I32],
             Self::IoReadLine | Self::OsArgs | Self::ClockNowMs => &[],
             Self::TextUtf8ByteLen

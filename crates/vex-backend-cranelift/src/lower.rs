@@ -322,6 +322,8 @@ struct RuntimeIds {
     text_grapheme_next: ClFuncId,
     text_nfc: ClFuncId,
     text_is_valid_utf8: ClFuncId,
+    text_from_utf8: ClFuncId,
+    io_print_scalar: ClFuncId,
     io_print: ClFuncId,
     io_println: ClFuncId,
     io_eprint: ClFuncId,
@@ -747,6 +749,25 @@ fn declare_runtime_helpers<M: Module>(
     text_nfc_sig.params.push(AbiParam::new(ptr_ty));
     text_nfc_sig.params.push(AbiParam::new(ptr_ty));
 
+    let mut from_utf8_sig = module.make_signature();
+    from_utf8_sig.params.push(AbiParam::new(ptr_ty)); // arena handle
+    from_utf8_sig.params.push(AbiParam::new(ptr_ty)); // buf ptr
+    from_utf8_sig.params.push(AbiParam::new(types::I64)); // buf len
+    from_utf8_sig.params.push(AbiParam::new(types::I64)); // start
+    from_utf8_sig.params.push(AbiParam::new(types::I64)); // end
+    from_utf8_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
+    from_utf8_sig.params.push(AbiParam::new(types::I64)); // file_len
+    from_utf8_sig.params.push(AbiParam::new(types::I32)); // line
+    from_utf8_sig.params.push(AbiParam::new(types::I32)); // col
+    from_utf8_sig.params.push(AbiParam::new(ptr_ty)); // out_ptr
+    from_utf8_sig.params.push(AbiParam::new(ptr_ty)); // out_len
+    from_utf8_sig.returns.push(AbiParam::new(types::I8));
+
+    let mut print_scalar_sig = module.make_signature();
+    print_scalar_sig.params.push(AbiParam::new(types::I64)); // bits
+    print_scalar_sig.params.push(AbiParam::new(types::I8)); // kind
+    print_scalar_sig.params.push(AbiParam::new(types::I8)); // to_stderr
+
     let mut out_pair_ret_u8_sig = module.make_signature();
     out_pair_ret_u8_sig.params.push(AbiParam::new(ptr_ty));
     out_pair_ret_u8_sig.params.push(AbiParam::new(ptr_ty));
@@ -877,6 +898,8 @@ fn declare_runtime_helpers<M: Module>(
         text_grapheme_next: decl(module, "__vex_text_grapheme_next", &text_gn_sig)?,
         text_nfc: decl(module, "__vex_text_nfc", &text_nfc_sig)?,
         text_is_valid_utf8: decl(module, "__vex_text_is_valid_utf8", &str_u8)?,
+        text_from_utf8: decl(module, "__vex_text_from_utf8", &from_utf8_sig)?,
+        io_print_scalar: decl(module, "__vex_io_print_scalar", &print_scalar_sig)?,
         io_print: decl(module, "__vex_io_print", &str_void)?,
         io_println: decl(module, "__vex_io_println", &str_void)?,
         io_eprint: decl(module, "__vex_io_eprint", &str_void)?,
@@ -2422,6 +2445,78 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                         };
                         let f = self.module.declare_func_in_func(rid, self.builder.func);
                         let _ = self.builder.ins().call(f, &[p, l64]);
+                        LoweredVal::Void
+                    }
+                    StdOp::TextFromUtf8 => {
+                        let rid = (*result_id).ok_or_else(|| {
+                            backend_err(
+                                &inst.span,
+                                "missing ResultId for text.from_utf8",
+                                "ขาด ResultId",
+                            )
+                        })?;
+                        let res = self.ir.results()[rid.0 as usize].clone();
+                        let handle = self.scalar(args[0], &inst.span)?;
+                        let (p, l) = self.str_pair(args[1], &inst.span)?;
+                        let l64 = to_u64(&mut self.builder, l, self.ptr_ty);
+                        let start = self.scalar(args[2], &inst.span)?;
+                        let start = to_u64(&mut self.builder, start, self.ptr_ty);
+                        let end = self.scalar(args[3], &inst.span)?;
+                        let end = to_u64(&mut self.builder, end, self.ptr_ty);
+                        let (file_p, file_l) =
+                            self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                        let line = self
+                            .builder
+                            .ins()
+                            .iconst(types::I32, i64::from(inst.span.line));
+                        let col = self
+                            .builder
+                            .ins()
+                            .iconst(types::I32, i64::from(inst.span.col));
+                        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            res.size,
+                            align_shift(res.align),
+                        ));
+                        let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                        let pay_ptr = self
+                            .builder
+                            .ins()
+                            .iadd_imm(base, i64::from(res.payload_offset));
+                        let len_ptr = self.builder.ins().iadd_imm(pay_ptr, 8);
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.text_from_utf8, self.builder.func);
+                        let call = self.builder.ins().call(
+                            f,
+                            &[
+                                handle, p, l64, start, end, file_p, file_l, line, col, pay_ptr,
+                                len_ptr,
+                            ],
+                        );
+                        let tag = self.builder.inst_results(call)[0];
+                        let is_full = self.builder.ins().icmp_imm(IntCC::Equal, tag, 2);
+                        self.emit_check_or_continue(
+                            is_full,
+                            "arena capacity exceeded",
+                            "ขนาดหน่วยความจำใน @arena ไม่เพียงพอ",
+                            &inst.span,
+                        )?;
+                        self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                        LoweredVal::Scalar(base)
+                    }
+                    StdOp::IoPrintInt { stderr, .. } | StdOp::IoPrintBool { stderr } => {
+                        let v = self.scalar(args[0], &inst.span)?;
+                        let (bits, kind) = match op {
+                            StdOp::IoPrintInt { signed, .. } => (v, i64::from(*signed)),
+                            _ => (self.builder.ins().uextend(types::I64, v), 2),
+                        };
+                        let kind = self.builder.ins().iconst(types::I8, kind);
+                        let to_stderr = self.builder.ins().iconst(types::I8, i64::from(*stderr));
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.io_print_scalar, self.builder.func);
+                        let _ = self.builder.ins().call(f, &[bits, kind, to_stderr]);
                         LoweredVal::Void
                     }
                     StdOp::IoReadLine => {

@@ -3,6 +3,7 @@ package main
 use manifest
 use std/io
 use std/os
+use std/text
 
 extern "C" {
     func chdir(path *const u8) i32
@@ -13,7 +14,6 @@ extern "C" {
     func fork() i32
     func execvp(file *const u8, argv *const *const u8) i32
     func waitpid(pid i32, status *mut i32, options i32) i32
-    func write(fd i32, buf *const u8, count usize) isize
     func _exit(code i32)
 }
 
@@ -38,23 +38,13 @@ func usage() {
 }
 
 func fail(msg str) {
-    io.eprint("vexctl: ")
-    io.eprint(msg)
-    io.eprint("\n")
+    io.eprint("vexctl: ", msg, "\n")
 }
 
 func append(inout dst []u8, inout pos usize, s str) {
     for var i usize = 0; i < s.len; i = i + usize(1) {
         dst[pos] = s[i]
         pos = pos + usize(1)
-    }
-}
-
-func print_range(src []u8, r manifest.Range) {
-    if r.start < r.end {
-        unsafe {
-            _ = write(1, (*const u8)(&src[r.start]), r.end - r.start)
-        }
     }
 }
 
@@ -177,10 +167,12 @@ func run_command(cmd str, opts Options) Result[i32, str] {
             return Err("package name must use only A-Z, a-z, 0-9, `_` and `-`")
         }
         if cmd == "info" {
-            print_range(buf, name)
-            io.print(" ")
-            print_range(buf, version)
-            io.println("")
+            // `buf` ใช้ arena ชั้นนอกเต็มแล้ว ข้อความที่คัดลอกจึงต้องมี arena ของตัวเอง
+            @arena(65536) {
+                name_text := text.from_utf8(buf, name.start, name.end)?
+                version_text := text.from_utf8(buf, version.start, version.end)?
+                io.println(name_text, " ", version_text)
+            }
             return Ok(0)
         }
         var code i32 = 0

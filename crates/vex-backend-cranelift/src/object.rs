@@ -743,6 +743,40 @@ uint8_t __vex_text_is_valid_utf8(const uint8_t *p, uint64_t len) {
     }
     return 1;
 }
+/* คืน 0 = Ok, 1 = Err, 2 = arena เต็ม; ตรวจทุกอย่างก่อนจองพื้นที่ */
+uint8_t __vex_text_from_utf8(
+    void *handle, const uint8_t *p, uint64_t len, uint64_t start, uint64_t end,
+    const uint8_t *file_ptr, uint64_t file_len, uint32_t line, uint32_t col,
+    const uint8_t **out_p, uint64_t *out_l
+) {
+    static const char bad_range[] = "byte range out of bounds";
+    static const char bad_utf8[] = "invalid utf-8";
+    if (start > end || end > len) {
+        *out_p = (const uint8_t *)bad_range;
+        *out_l = sizeof(bad_range) - 1;
+        return 1;
+    }
+    uint64_t n = end - start;
+    const uint8_t *src = n == 0 ? NULL : p + start;
+    if (!__vex_text_is_valid_utf8(src, n)) {
+        *out_p = (const uint8_t *)bad_utf8;
+        *out_l = sizeof(bad_utf8) - 1;
+        return 1;
+    }
+    const uint8_t *dst = __vex_arena_copy_str(handle, src, n, file_ptr, file_len, line, col);
+    if (dst == NULL) return 2;
+    *out_p = dst;
+    *out_l = n;
+    return 0;
+}
+/* kind: 0 = unsigned, 1 = signed, 2 = bool (ตรงกับ `vex_io_print_scalar_jit`) */
+void __vex_io_print_scalar(uint64_t bits, uint8_t kind, uint8_t to_stderr) {
+    FILE *out = to_stderr ? stderr : stdout;
+    if (kind == 2) fputs(bits ? "true" : "false", out);
+    else if (kind == 1) fprintf(out, "%lld", (long long)(int64_t)bits);
+    else fprintf(out, "%llu", (unsigned long long)bits);
+    fflush(out);
+}
 void __vex_io_print(const uint8_t *p, uint64_t len) { if (p && len) fwrite(p, 1, (size_t)len, stdout); fflush(stdout); }
 void __vex_io_println(const uint8_t *p, uint64_t len) { if (p && len) fwrite(p, 1, (size_t)len, stdout); fputc('\n', stdout); fflush(stdout); }
 void __vex_io_eprint(const uint8_t *p, uint64_t len) { if (p && len) fwrite(p, 1, (size_t)len, stderr); fflush(stderr); }
