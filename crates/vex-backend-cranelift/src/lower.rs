@@ -1516,6 +1516,79 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         Ok(())
     }
 
+    /// จองจาก `@arena` โดยขยับตัวชี้เอง และเรียก runtime เฉพาะเมื่อไม่พอหรือต้องรายงาน
+    ///
+    /// ตำแหน่งฟิลด์ต้องตรงกับ `Bump` ใน `rt/vexrt.zig`; runtime ตรวจซ้ำทั้งหมดก่อนตัดสินว่าเต็ม
+    fn emit_arena_alloc(
+        &mut self,
+        handle: ClValue,
+        count: ClValue,
+        elem_size: u32,
+        elem_align: u32,
+        span: &Span,
+    ) -> Result<ClValue, Box<Diagnostic>> {
+        const USED: i32 = 0;
+        const FAST_END: i32 = 8;
+        const BASE: i32 = 16;
+        let align = i64::from(elem_align.max(1));
+        let flags = MemFlags::trusted();
+
+        let slow_bb = self.builder.create_block();
+        self.builder.set_cold_block(slow_bb);
+        let fast_bb = self.builder.create_block();
+        let done_bb = self.builder.create_block();
+        let ptr = self.builder.append_block_param(done_bb, self.ptr_ty);
+
+        let ins = self.builder.ins();
+        let used = ins.load(types::I64, flags, handle, USED);
+        let bumped = self.builder.ins().iadd_imm(used, align - 1);
+        let start = self.builder.ins().band_imm(bumped, -align);
+        let total = self.builder.ins().imul_imm(count, i64::from(elem_size));
+        let end = self.builder.ins().iadd(start, total);
+        let fast_end = self.builder.ins().load(types::I64, flags, handle, FAST_END);
+        let full = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, end, fast_end);
+        // จำนวนที่ไม่เกิน 32 บิตคูณกับขนาดแล้วไม่ล้น 64 บิต
+        let high = self.builder.ins().ushr_imm(count, 32);
+        let huge = self.builder.ins().icmp_imm(IntCC::NotEqual, high, 0);
+        let slow = self.builder.ins().bor(full, huge);
+        self.builder.ins().brif(slow, slow_bb, &[], fast_bb, &[]);
+
+        self.builder.switch_to_block(fast_bb);
+        self.builder.ins().store(flags, end, handle, USED);
+        let base = self.builder.ins().load(self.ptr_ty, flags, handle, BASE);
+        let fast_ptr = self.builder.ins().iadd(base, start);
+        self.builder.ins().jump(done_bb, &[fast_ptr]);
+
+        self.builder.switch_to_block(slow_bb);
+        let esz = self.builder.ins().iconst(types::I64, i64::from(elem_size));
+        let eal = self.builder.ins().iconst(types::I64, align);
+        let (file_p, file_l) = self.rodata_ptr_and_len(span.file.as_bytes(), span)?;
+        let line = self.builder.ins().iconst(types::I32, i64::from(span.line));
+        let col = self.builder.ins().iconst(types::I32, i64::from(span.col));
+        let f = self
+            .module
+            .declare_func_in_func(self.rt.arena_alloc, self.builder.func);
+        let call = self
+            .builder
+            .ins()
+            .call(f, &[handle, count, esz, eal, file_p, file_l, line, col]);
+        let slow_ptr = self.builder.inst_results(call)[0];
+        let is_null = self.builder.ins().icmp_imm(IntCC::Equal, slow_ptr, 0);
+        self.emit_check_or_continue(
+            is_null,
+            "arena capacity exceeded",
+            "ขนาดหน่วยความจำใน @arena ไม่เพียงพอ",
+            span,
+        )?;
+        self.builder.ins().jump(done_bb, &[slow_ptr]);
+
+        self.builder.switch_to_block(done_bb);
+        Ok(ptr)
+    }
+
     /// ห้ามตัด `str` กลางตัวอักษร UTF-8 (`D-032`); ผู้เรียกตรวจแล้วว่า `bound <= len`
     fn emit_char_boundary_check(
         &mut self,
@@ -2211,37 +2284,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 } else {
                     self.builder.ins().uextend(types::I64, count)
                 };
-                let esz = self.builder.ins().iconst(types::I64, i64::from(*elem_size));
-                let eal = self
-                    .builder
-                    .ins()
-                    .iconst(types::I64, i64::from(*elem_align));
-                let (file_p, file_l) =
-                    self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
-                let line = self
-                    .builder
-                    .ins()
-                    .iconst(types::I32, i64::from(inst.span.line));
-                let col = self
-                    .builder
-                    .ins()
-                    .iconst(types::I32, i64::from(inst.span.col));
-                let f = self
-                    .module
-                    .declare_func_in_func(self.rt.arena_alloc, self.builder.func);
-                let call = self
-                    .builder
-                    .ins()
-                    .call(f, &[h, count64, esz, eal, file_p, file_l, line, col]);
-                let ptr = self.builder.inst_results(call)[0];
-                let zero_ptr = self.builder.ins().iconst(self.ptr_ty, 0);
-                let is_null = self.builder.ins().icmp(IntCC::Equal, ptr, zero_ptr);
-                self.emit_check_or_continue(
-                    is_null,
-                    "arena capacity exceeded",
-                    "ขนาดหน่วยความจำใน @arena ไม่เพียงพอ",
-                    &inst.span,
-                )?;
+                let ptr = self.emit_arena_alloc(h, count64, *elem_size, *elem_align, &inst.span)?;
                 LoweredVal::Str(ptr, count)
             }
             IrInstKind::ArenaConcat { handle, parts } => {

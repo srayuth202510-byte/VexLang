@@ -1149,6 +1149,87 @@ func main() Result[void, str] {
     assert!(dev.stderr.contains("inline.vex:47:12"), "{dev:?}");
 }
 
+/// การจองที่โค้ดคอมไพล์ทำเองต้องได้ผลเดียวกับ runtime ซึ่ง `--trace-arena` บังคับให้ใช้ทุกครั้ง
+#[test]
+fn inline_arena_allocation_matches_the_runtime() {
+    let dir = TempDir::new("arena_inline");
+    // จำนวนที่จองครั้งสุดท้าย และจองได้หรือไม่ (เหลือที่ 24 ไบต์)
+    let last = [
+        ("0", true),
+        ("3", true),
+        ("4", false),
+        ("4294967296", false),
+        // คูณ 8 แล้วล้น 64 บิตเหลือ 0 และ 8
+        ("2305843009213693952", false),
+        ("2305843009213693953", false),
+        ("9223372036854775807", false),
+    ];
+    for (i, (count, fits)) in last.into_iter().enumerate() {
+        let src = format!(
+            r#"package main
+use std/io
+func fill(n usize) usize {{
+    @arena(64, zero_on_free) {{
+        var bytes []u8 = arena_alloc(3)
+        var words []i64 = arena_alloc(2)
+        text := arena_str("abc", 1)
+        var half []i32 = arena_alloc(1)
+        for var i usize = 0; i < 3; i += 1 {{ bytes[i] = 255 }}
+        words[0] = -1
+        words[1] = -1
+        half[0] = -1
+        io.println(bytes[2], words[1], half[0], text)
+        var rest []i64 = arena_alloc(n)
+        for var i usize = 0; i < rest.len; i += 1 {{
+            io.println("rest ", rest[i])
+            rest[i] = 7
+        }}
+        io.println(bytes[0], words[0], half[0], text, rest.len)
+        var end []u8 = arena_alloc(0)
+        return end.len
+    }}
+}}
+func main() i32 {{
+    io.println(fill(2))
+    io.println(fill({count}))
+    return 0
+}}
+"#
+        );
+        let file = format!("a{i}.vex");
+        must(std::fs::write(dir.0.join(&file), src), "write");
+        let vex = |args: &[&str]| {
+            observe(
+                Command::new(env!("CARGO_BIN_EXE_vex"))
+                    .args(args)
+                    .arg(&file)
+                    .current_dir(&dir.0),
+                b"",
+            )
+        };
+        let runtime = vex(&["run", "--trace-arena"]);
+        let fast = vex(&["run"]);
+        assert_eq!(fast.stdout, runtime.stdout, "{count}");
+        assert_eq!(fast.code, runtime.code, "{count}");
+        assert_eq!(fast, vex(&["run", "--release"]), "{count}");
+        let built = vex(&["build", "--release", "-o", "a.bin"]);
+        assert_eq!(built.code, Some(0), "{built:?}");
+        let native = observe(&mut Command::new(dir.0.join("a.bin")), b"");
+        assert_eq!(fast.stdout, native.stdout, "{count}");
+        assert_eq!(fast.stderr, native.stderr, "{count}");
+
+        assert_eq!(fast.code == Some(0), fits, "{count}: {fast:?}");
+        let full = fast.stderr.contains("arena capacity exceeded")
+            && fast.stderr.contains(&format!("{file}:14:"));
+        assert_eq!(full, !fits, "{count}: {fast:?}");
+        assert!(
+            fast.stdout
+                .starts_with("255-1-1abc1\nrest 0\nrest 0\n255-1-1abc12\n0\n"),
+            "{fast:?}"
+        );
+    }
+}
+
 /// `Map` ต้องหาเจอทุก key หลังขยายหลายรอบ และเวลาต้องไม่โตเป็นกำลังสองของจำนวน key (`BUG-034`)
 #[test]
 fn big_maps_find_every_key_quickly() {
