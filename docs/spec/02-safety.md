@@ -61,6 +61,7 @@ PostfixExpr := Primary (
                  "(" CallArgs? ")"
                | "." IDENT
                | "[" Expr "]"                          (* slice indexing *)
+               | "[" Expr? ":" Expr? "]"               (* ตัดช่วงโดยไม่คัดลอก `D-032` *)
                | "?"                                   (* postfix error propagation *)
                )*
 ```

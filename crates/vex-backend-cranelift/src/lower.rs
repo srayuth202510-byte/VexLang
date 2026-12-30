@@ -15,7 +15,7 @@ use vex_diag::{Diagnostic, Severity, Span};
 use vex_ir::{
     BinOpKind, BlockId, CmpOp, EnumId, ExternId, FuncId, IrEnum, IrFunction, IrInst, IrInstKind,
     IrModule, IrResult, IrStruct, IrTerminator, IrType, OverflowMode, ResultId, SlotId, StructId,
-    ValueId, Verified,
+    TextKind, ValueId, Verified,
 };
 use vex_sema::BuildProfile;
 
@@ -307,6 +307,7 @@ struct RuntimeIds {
     arena_enter: ClFuncId,
     arena_alloc: ClFuncId,
     arena_copy_str: ClFuncId,
+    arena_concat: ClFuncId,
     arena_exit: ClFuncId,
     slotmap_new: ClFuncId,
     slotmap_insert: ClFuncId,
@@ -446,6 +447,18 @@ where
     }
 
     Ok(func_ids)
+}
+
+/// รหัสชนิดที่ runtime ทั้งสองฝั่งใช้ร่วมกัน (`float_fmt.rs`, `vex_format_scalar`)
+const fn text_kind_code(kind: TextKind) -> i64 {
+    match kind {
+        TextKind::Int { signed: false } => 0,
+        TextKind::Int { signed: true } => 1,
+        TextKind::Bool => 2,
+        TextKind::Float { single: false } => 3,
+        TextKind::Float { single: true } => 4,
+        TextKind::Str => 5,
+    }
 }
 
 fn scalar_cl_type(ty: IrType, ptr_ty: ClType) -> Option<ClType> {
@@ -644,6 +657,17 @@ fn declare_runtime_helpers<M: Module>(
     arena_copy_str_sig.params.push(AbiParam::new(types::I32)); // line
     arena_copy_str_sig.params.push(AbiParam::new(types::I32)); // col
     arena_copy_str_sig.returns.push(AbiParam::new(ptr_ty));
+
+    let mut arena_concat_sig = module.make_signature();
+    arena_concat_sig.params.push(AbiParam::new(ptr_ty)); // handle
+    arena_concat_sig.params.push(AbiParam::new(ptr_ty)); // parts
+    arena_concat_sig.params.push(AbiParam::new(types::I64)); // count
+    arena_concat_sig.params.push(AbiParam::new(ptr_ty)); // out_len
+    arena_concat_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
+    arena_concat_sig.params.push(AbiParam::new(types::I64)); // file_len
+    arena_concat_sig.params.push(AbiParam::new(types::I32)); // line
+    arena_concat_sig.params.push(AbiParam::new(types::I32)); // col
+    arena_concat_sig.returns.push(AbiParam::new(ptr_ty));
 
     let mut arena_exit_sig = module.make_signature();
     arena_exit_sig.params.push(AbiParam::new(ptr_ty)); // handle
@@ -882,6 +906,7 @@ fn declare_runtime_helpers<M: Module>(
         dbg_struct: decl(module, "__vex_dbg_struct", &make_dbg_sig(module, &[]))?,
         arena_enter: decl(module, "__vex_arena_enter", &arena_enter_sig)?,
         arena_alloc: decl(module, "__vex_arena_alloc", &arena_alloc_sig)?,
+        arena_concat: decl(module, "__vex_arena_concat", &arena_concat_sig)?,
         arena_copy_str: decl(module, "__vex_arena_copy_str", &arena_copy_str_sig)?,
         arena_exit: decl(module, "__vex_arena_exit", &arena_exit_sig)?,
         slotmap_new: decl(module, "__vex_slotmap_new", &sm_new_sig)?,
@@ -1355,6 +1380,64 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         Ok(())
     }
 
+    /// ห้ามตัด `str` กลางตัวอักษร UTF-8 (`D-032`); ผู้เรียกตรวจแล้วว่า `bound <= len`
+    fn emit_char_boundary_check(
+        &mut self,
+        ptr: ClValue,
+        len: ClValue,
+        bound: ClValue,
+        span: &Span,
+    ) -> Result<(), Box<Diagnostic>> {
+        let read_bb = self.builder.create_block();
+        let done_bb = self.builder.create_block();
+        let at_end = self.builder.ins().icmp(IntCC::Equal, bound, len);
+        self.builder.ins().brif(at_end, done_bb, &[], read_bb, &[]);
+
+        self.builder.switch_to_block(read_bb);
+        let byte_ptr = self.builder.ins().iadd(ptr, bound);
+        let byte = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlags::new(), byte_ptr, 0);
+        let top = self.builder.ins().band_imm(byte, 0xC0);
+        let inside = self.builder.ins().icmp_imm(IntCC::Equal, top, 0x80);
+        self.emit_check_or_continue(
+            inside,
+            "slice range splits a UTF-8 character",
+            "ช่วงที่ตัดอยู่กลางตัวอักษร UTF-8",
+            span,
+        )?;
+        self.builder.ins().jump(done_bb, &[]);
+        self.builder.switch_to_block(done_bb);
+        Ok(())
+    }
+
+    fn widen_to_i64(&mut self, v: ClValue) -> ClValue {
+        if self.ptr_ty == types::I64 {
+            v
+        } else {
+            self.builder.ins().uextend(types::I64, v)
+        }
+    }
+
+    /// บิต 64 ตัวของค่าที่ไม่ใช่ `str`; ทศนิยมส่งเป็นบิตของ `f64` เสมอ
+    fn text_scalar_bits(&mut self, kind: TextKind, v: ClValue) -> ClValue {
+        match kind {
+            TextKind::Str | TextKind::Int { .. } => v,
+            TextKind::Bool => self.builder.ins().uextend(types::I64, v),
+            TextKind::Float { single } => {
+                let wide = if single {
+                    self.builder.ins().fpromote(types::F64, v)
+                } else {
+                    v
+                };
+                self.builder
+                    .ins()
+                    .bitcast(types::I64, MemFlags::new(), wide)
+            }
+        }
+    }
+
     fn lower_inst(&mut self, inst: &IrInst) -> Result<(), Box<Diagnostic>> {
         let lowered = match &inst.kind {
             IrInstKind::ConstInt { ty, bits } => {
@@ -1782,6 +1865,61 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 let elem_ptr = self.builder.ins().iadd(ptr, off);
                 self.emit_load_ty(elem_ptr, *elem_ty, &inst.span)?
             }
+            IrInstKind::SliceRange {
+                base,
+                start,
+                end,
+                elem_ty,
+            } => {
+                let (ptr, len) = self.str_pair(*base, &inst.span)?;
+                let start_val = match start {
+                    Some(v) => self.scalar(*v, &inst.span)?,
+                    None => self.builder.ins().iconst(self.ptr_ty, 0),
+                };
+                let end_val = match end {
+                    Some(v) => self.scalar(*v, &inst.span)?,
+                    None => len,
+                };
+                let past_end = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, end_val, len);
+                let reversed =
+                    self.builder
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThan, start_val, end_val);
+                let bad = self.builder.ins().bor(past_end, reversed);
+                self.emit_check_or_continue(
+                    bad,
+                    "slice range out of bounds",
+                    "ช่วงที่ตัดเกินขอบเขต",
+                    &inst.span,
+                )?;
+                let elem_size = match elem_ty {
+                    Some(ty) => {
+                        ty.size_and_align_with(
+                            self.ir.structs(),
+                            self.ir.results(),
+                            self.ir.enums(),
+                        )
+                        .0
+                    }
+                    None => {
+                        // ขอบที่เว้นไว้คือหัวหรือท้ายของ `str` จึงไม่มีทางอยู่กลางตัวอักษร
+                        for bound in [start.map(|_| start_val), end.map(|_| end_val)]
+                            .into_iter()
+                            .flatten()
+                        {
+                            self.emit_char_boundary_check(ptr, len, bound, &inst.span)?;
+                        }
+                        1
+                    }
+                };
+                let off = self.builder.ins().imul_imm(start_val, i64::from(elem_size));
+                let new_ptr = self.builder.ins().iadd(ptr, off);
+                let new_len = self.builder.ins().isub(end_val, start_val);
+                LoweredVal::Str(new_ptr, new_len)
+            }
             IrInstKind::SliceIndexAddr {
                 slice,
                 index,
@@ -1928,6 +2066,87 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     &inst.span,
                 )?;
                 LoweredVal::Str(ptr, count)
+            }
+            IrInstKind::ArenaConcat { handle, parts } => {
+                let h = self.scalar(*handle, &inst.span)?;
+                let count = u32::try_from(parts.len())
+                    .ok()
+                    .filter(|n| *n <= u32::MAX / 24)
+                    .ok_or_else(|| {
+                        backend_err(
+                            &inst.span,
+                            "too many values in `arena_str(...)`",
+                            "`arena_str(...)` มีค่ามากเกินไป",
+                        )
+                    })?;
+                // ช่องละ 24 ไบต์ ตรงกับ `TextPart` ใน `runtime.rs` และ `vex_text_part_t` ใน `object.rs`
+                let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    count * 24,
+                    3,
+                ));
+                let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                let mut off = 0i32;
+                for (kind, val) in parts {
+                    let (a, b) = if *kind == TextKind::Str {
+                        let (p, l) = self.str_pair(*val, &inst.span)?;
+                        (self.widen_to_i64(p), self.widen_to_i64(l))
+                    } else {
+                        let v = self.scalar(*val, &inst.span)?;
+                        let zero = self.builder.ins().iconst(types::I64, 0);
+                        (self.text_scalar_bits(*kind, v), zero)
+                    };
+                    let kind = self.builder.ins().iconst(types::I64, text_kind_code(*kind));
+                    for (field, v) in [(0, a), (8, b), (16, kind)] {
+                        self.builder
+                            .ins()
+                            .store(MemFlags::new(), v, base, off + field);
+                    }
+                    off += 24;
+                }
+                let len_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let len_ptr = self.builder.ins().stack_addr(self.ptr_ty, len_slot, 0);
+                let count = self.builder.ins().iconst(types::I64, i64::from(count));
+                let (file_p, file_l) =
+                    self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                let line = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.line));
+                let col = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(inst.span.col));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.arena_concat, self.builder.func);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(f, &[h, base, count, len_ptr, file_p, file_l, line, col]);
+                let ptr = self.builder.inst_results(call)[0];
+                let zero_ptr = self.builder.ins().iconst(self.ptr_ty, 0);
+                let is_null = self.builder.ins().icmp(IntCC::Equal, ptr, zero_ptr);
+                self.emit_check_or_continue(
+                    is_null,
+                    "arena capacity exceeded",
+                    "ขนาดหน่วยความจำใน @arena ไม่เพียงพอ",
+                    &inst.span,
+                )?;
+                let len = self
+                    .builder
+                    .ins()
+                    .load(types::I64, MemFlags::new(), len_ptr, 0);
+                let len = if self.ptr_ty == types::I64 {
+                    len
+                } else {
+                    self.builder.ins().ireduce(self.ptr_ty, len)
+                };
+                LoweredVal::Str(ptr, len)
             }
             IrInstKind::ArenaCopyStr { handle, src } => {
                 let h = self.scalar(*handle, &inst.span)?;
@@ -2509,23 +2728,15 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     | StdOp::IoPrintBool { stderr }
                     | StdOp::IoPrintFloat { stderr, .. } => {
                         let v = self.scalar(args[0], &inst.span)?;
-                        let (bits, kind) = match op {
-                            StdOp::IoPrintInt { signed, .. } => (v, i64::from(*signed)),
+                        let kind = match op {
+                            StdOp::IoPrintInt { signed, .. } => TextKind::Int { signed: *signed },
                             StdOp::IoPrintFloat { single, .. } => {
-                                let wide = if *single {
-                                    self.builder.ins().fpromote(types::F64, v)
-                                } else {
-                                    v
-                                };
-                                let bits =
-                                    self.builder
-                                        .ins()
-                                        .bitcast(types::I64, MemFlags::new(), wide);
-                                (bits, if *single { 4 } else { 3 })
+                                TextKind::Float { single: *single }
                             }
-                            _ => (self.builder.ins().uextend(types::I64, v), 2),
+                            _ => TextKind::Bool,
                         };
-                        let kind = self.builder.ins().iconst(types::I8, kind);
+                        let bits = self.text_scalar_bits(kind, v);
+                        let kind = self.builder.ins().iconst(types::I8, text_kind_code(kind));
                         let to_stderr = self.builder.ins().iconst(types::I8, i64::from(*stderr));
                         let f = self
                             .module

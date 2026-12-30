@@ -360,6 +360,12 @@ pub enum ExprKind {
         base: Box<Expr>,
         index: Box<Expr>,
     },
+    /// ตัดช่วง `base[start:end]` โดยไม่คัดลอก (`D-032`); ขอบที่เว้นไว้คือหัวหรือท้ายของค่าเดิม
+    Slice {
+        base: Box<Expr>,
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+    },
     /// Struct literal (`ผู้ใช้ { ชื่อ: "สมชาย", คะแนน: 10 }`)
     StructLit {
         name: String,

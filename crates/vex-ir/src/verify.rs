@@ -880,6 +880,27 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, *elem_ty, span, "SliceIndex.result");
             }
+            IrInstKind::SliceRange {
+                base,
+                start,
+                end,
+                elem_ty,
+            } => {
+                let ty = if elem_ty.is_some() {
+                    IrType::Slice
+                } else {
+                    IrType::Str
+                };
+                if let Some(bt) = self.check_value_use(ctx, *base, b_idx, use_pos, span) {
+                    self.verify_type_eq(bt, ty, span, "SliceRange.base");
+                }
+                for bound in [start, end].into_iter().flatten() {
+                    if let Some(it) = self.check_value_use(ctx, *bound, b_idx, use_pos, span) {
+                        self.verify_type_eq(it, IrType::Usize, span, "SliceRange.bound");
+                    }
+                }
+                self.verify_type_eq(inst.result_ty, ty, span, "SliceRange.result");
+            }
             IrInstKind::SliceIndexAddr { slice, index, .. } => {
                 if let Some(st) = self.check_value_use(ctx, *slice, b_idx, use_pos, span) {
                     self.verify_type_eq(st, IrType::Slice, span, "SliceIndexAddr.slice");
@@ -920,6 +941,17 @@ impl<'a> Verifier<'a> {
                     self.verify_type_eq(lt, IrType::Usize, span, "ArenaAlloc.len");
                 }
                 self.verify_type_eq(inst.result_ty, IrType::Slice, span, "ArenaAlloc.result");
+            }
+            IrInstKind::ArenaConcat { handle, parts } => {
+                if let Some(ht) = self.check_value_use(ctx, *handle, b_idx, use_pos, span) {
+                    self.verify_type_eq(ht, IrType::Ptr, span, "ArenaConcat.handle");
+                }
+                for (kind, val) in parts {
+                    if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                        self.verify_type_eq(vt, kind.ir_type(), span, "ArenaConcat.part");
+                    }
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Str, span, "ArenaConcat.result");
             }
             IrInstKind::ArenaCopyStr { handle, src } => {
                 if let Some(ht) = self.check_value_use(ctx, *handle, b_idx, use_pos, span) {

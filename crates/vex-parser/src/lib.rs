@@ -1754,16 +1754,30 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::LBracket => {
                     let _ = self.bump();
-                    let index = self.parse_expr(true)?;
-                    let close = self.expect(&TokenKind::RBracket, "`]`")?;
-                    let span = merge_span(&expr.span, &close.span);
-                    expr = Expr {
-                        kind: ExprKind::Index {
-                            base: Box::new(expr),
-                            index: Box::new(index),
-                        },
-                        span,
+                    let base_span = expr.span.clone();
+                    let base = Box::new(expr);
+                    let start = if self.current().kind == TokenKind::Colon {
+                        None
+                    } else {
+                        Some(Box::new(self.parse_expr(true)?))
                     };
+                    let kind = match start {
+                        Some(index) if self.current().kind != TokenKind::Colon => {
+                            ExprKind::Index { base, index }
+                        }
+                        start => {
+                            let _ = self.expect(&TokenKind::Colon, "`:`")?;
+                            let end = if self.current().kind == TokenKind::RBracket {
+                                None
+                            } else {
+                                Some(Box::new(self.parse_expr(true)?))
+                            };
+                            ExprKind::Slice { base, start, end }
+                        }
+                    };
+                    let close = self.expect(&TokenKind::RBracket, "`]`")?;
+                    let span = merge_span(&base_span, &close.span);
+                    expr = Expr { kind, span };
                 }
                 _ => break,
             }

@@ -236,7 +236,7 @@ func main() i32 {
         summary_en: "Use `@arena(size)` or `@arena(size, zero_on_free)` for zero hidden allocation. Cleanup runs strictly LIFO (`defer` -> `SlotMapFree` -> `@arena` exit/wipe).",
         summary_th: "ใช้ `@arena(size)` หรือ `@arena(size, zero_on_free)` เพื่อหลีกเลี่ยง hidden allocation โดย cleanup รันแบบ LIFO เสมอ (`defer` -> `SlotMapFree` -> `@arena` exit/wipe)",
         rules_en: &[
-            "`arena_alloc(len)` requires contextual `[]T` and `arena_str(s)` copies `str` into the active `@arena`.",
+            "`arena_alloc(len)` requires contextual `[]T` and `arena_str(a, b, ...)` joins `str`, numbers and `bool` into one `str` in the active `@arena`. `buf[a:b]` shares memory with `buf`.",
             "`text.from_utf8(buf, start, end)` copies checked bytes of a `[]u8` into the active `@arena` and returns `Result[str, str]`.",
             "Values allocated in `@arena` cannot be returned or assigned to outer scopes (E0209); Copy scalars like `.len` or `buf[0]` may escape.",
             "`zero_on_free` performs a volatile zero-wipe of the used slab on exit, return, `?`, and panic cleanup.",
@@ -244,7 +244,7 @@ func main() i32 {
             "Pass `--trace-arena` to `vex run`/`vex test` (or `VEX_TRACE_ARENA=1` for AOT binaries) for metadata-only JSON lines.",
         ],
         rules_th: &[
-            "`arena_alloc(len)` ต้องมีชนิดบริบท `[]T` และ `arena_str(s)` คัดลอก `str` ลง `@arena` ที่ครอบอยู่",
+            "`arena_alloc(len)` ต้องมีชนิดบริบท `[]T` และ `arena_str(a, b, ...)` ต่อ `str`, ตัวเลข และ `bool` เป็น `str` เดียวใน `@arena` ที่ครอบอยู่ ส่วน `buf[a:b]` ใช้หน่วยความจำร่วมกับ `buf`",
             "`text.from_utf8(buf, start, end)` ตรวจ UTF-8 แล้วคัดลอกช่วงไบต์จาก `[]u8` ลง `@arena` ที่ครอบอยู่ คืน `Result[str, str]`",
             "ค่าที่จองใน `@arena` ห้ามหลุดออกนอกบล็อก (`E0209`) แต่คืนค่า Copy scalar เช่น `.len` หรือ `buf[0]` ได้",
             "`zero_on_free` ล้างหน่วยความจำด้วย volatile zero-wipe เมื่อจบ scope, `return`, `?` และตอนเกิด panic",
@@ -401,14 +401,14 @@ func main() i32 {
             "`std/text`: `utf8_byte_len`, `utf8_codepoint_count`, `utf8_grapheme_count`, `grapheme_next(s, i)`, `nfc`, `is_valid_utf8`, and `from_utf8(buf, start, end)` for `[]u8` (inside `@arena`).",
             "`std/collections`: `var v Vec[T] = collections.vec_new(cap)` with `push`, `get`, `len`; `var m Map[K, V] = collections.map_new(cap)` with `insert`, `get`, `len`. `get` returns `Result[T, str]`.",
             "`std/os`: `args()`, `getenv(name)`, `exit(code)`. `std/clock`: `now_ms()`. `std/net`: `tcp_connect(addr)` always fails for now.",
-            "`str` has `.len` (bytes) and `s[i]` (`u8`), but no `+`, slicing or number-to-`str` conversion.",
+            "`str` has `.len` (bytes), `s[i]` (`u8`) and `s[a:b]` (byte offsets, no copy; a range that is out of bounds or splits a character is E0910). There is no `+`: join or convert values with `arena_str(\"n = \", n)` inside `@arena`.",
         ],
         rules_th: &[
             "`std/io`: `print`, `println`, `eprint` รับ `str`, ตัวเลข หรือ `bool` ตั้งแต่ 1 ค่า และไม่เติมช่องว่าง ทศนิยมพิมพ์สั้นที่สุดที่อ่านกลับได้ค่าเดิม: `1.0`, `0.1`, `1e+16` ส่วน `read_line()` คืน `Result[str, str]`",
             "`std/text`: `utf8_byte_len`, `utf8_codepoint_count`, `utf8_grapheme_count`, `grapheme_next(s, i)`, `nfc`, `is_valid_utf8` และ `from_utf8(buf, start, end)` สำหรับ `[]u8` (ใน `@arena`)",
             "`std/collections`: `var v Vec[T] = collections.vec_new(cap)` มี `push`, `get`, `len`; `var m Map[K, V] = collections.map_new(cap)` มี `insert`, `get`, `len` โดย `get` คืน `Result[T, str]`",
             "`std/os`: `args()`, `getenv(name)`, `exit(code)` · `std/clock`: `now_ms()` · `std/net`: `tcp_connect(addr)` ยังคืน `Err` เสมอ",
-            "`str` มี `.len` (ไบต์) และ `s[i]` (`u8`) แต่ยังต่อด้วย `+`, ตัดช่วง หรือแปลงตัวเลขเป็น `str` ไม่ได้",
+            "`str` มี `.len` (ไบต์), `s[i]` (`u8`) และ `s[a:b]` (นับเป็นไบต์ ไม่คัดลอก ช่วงที่เกินขอบเขตหรือตัดกลางตัวอักษรเป็น `E0910`) ไม่มี `+` ให้ต่อหรือแปลงค่าด้วย `arena_str(\"n = \", n)` ใน `@arena`",
         ],
         example: r#"package main
 

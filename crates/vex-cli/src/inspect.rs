@@ -288,6 +288,12 @@ fn walk_expr(expr: &Expr, meta: &mut AstMetadata) {
         }
         ExprKind::Dbg { expr: inner } | ExprKind::Try { expr: inner } => walk_expr(inner, meta),
         ExprKind::Field { base, .. } => walk_expr(base, meta),
+        ExprKind::Slice { base, start, end } => {
+            walk_expr(base, meta);
+            for bound in [start, end].into_iter().flatten() {
+                walk_expr(bound, meta);
+            }
+        }
         ExprKind::Index { base, index } => {
             walk_expr(base, meta);
             walk_expr(index, meta);

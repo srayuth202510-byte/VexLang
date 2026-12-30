@@ -932,6 +932,87 @@ pub(crate) extern "C" fn vex_arena_copy_str_jit(
     dst
 }
 
+/// ค่าหนึ่งตัวของ `arena_str(a, b, ...)`; `kind` = 5 คือ `str` (`a` = ptr, `b` = len) นอกนั้นดู `format_scalar`
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct TextPart {
+    a: u64,
+    b: u64,
+    kind: u64,
+}
+
+impl TextPart {
+    /// ส่งไบต์ของค่านี้ให้ `f`
+    ///
+    /// # Safety
+    /// ถ้า `kind` = 5 แล้ว `a`/`b` ต้องเป็น ptr/len ของ `str` ที่ยังมีชีวิต
+    unsafe fn with_bytes<R>(self, f: impl FnOnce(&[u8]) -> R) -> R {
+        if self.kind != 5 {
+            return f(crate::float_fmt::format_scalar(self.a, self.kind)
+                .as_str()
+                .as_bytes());
+        }
+        let len = usize::try_from(self.b).unwrap_or(0);
+        if self.a == 0 || len == 0 {
+            return f(&[]);
+        }
+        // SAFETY: ผู้เรียกรับประกันว่า `a`/`b` เป็น ptr/len ของ `str` ที่ยังมีชีวิต
+        f(unsafe { std::slice::from_raw_parts(self.a as usize as *const u8, len) })
+    }
+}
+
+/// ต่อหลายค่าเป็น `str` เดียวใน `@arena` ด้วยการจองครั้งเดียว (`D-032`)
+#[allow(clippy::too_many_arguments)]
+pub(crate) extern "C" fn vex_arena_concat_jit(
+    handle: *mut u8,
+    parts: *const TextPart,
+    count: u64,
+    out_len: *mut u64,
+    file_ptr: *const u8,
+    file_len: u64,
+    line: u32,
+    col: u32,
+) -> *mut u8 {
+    let count = usize::try_from(count).unwrap_or(0);
+    if parts.is_null() || out_len.is_null() || count == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: โค้ดที่สร้างเตรียม `count` ช่องไว้บน stack ของผู้เรียกและเขียนครบทุกช่องแล้ว
+    let parts = unsafe { std::slice::from_raw_parts(parts, count) };
+    let mut total = 0u64;
+    for part in parts {
+        // SAFETY: ค่า `str` ทุกตัวยังมีชีวิตตลอดการเรียกนี้
+        let len = unsafe { part.with_bytes(|b| b.len() as u64) };
+        let Some(sum) = total.checked_add(len) else {
+            return std::ptr::null_mut();
+        };
+        total = sum;
+    }
+    let Some(needed) = total.checked_add(1) else {
+        return std::ptr::null_mut();
+    };
+    let dst = vex_arena_alloc_jit(handle, needed, 1, 1, file_ptr, file_len, line, col);
+    if dst.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut pos = 0usize;
+    for part in parts {
+        // SAFETY: ผลรวมความยาวทุกส่วนคือ `total` จึงเขียนไม่เกินพื้นที่ที่จองใหม่ ซึ่งไม่ซ้อนกับค่าเดิม
+        pos += unsafe {
+            part.with_bytes(|b| {
+                std::ptr::copy_nonoverlapping(b.as_ptr(), dst.add(pos), b.len());
+                b.len()
+            })
+        };
+    }
+    // SAFETY: จองไว้ `total + 1` ไบต์ และ `out_len` ชี้ stack slot ของผู้เรียก
+    unsafe {
+        *dst.add(pos) = 0;
+        *out_len = total;
+    }
+    dst
+}
+
 /// ปิดขอบเขต `@arena` พร้อม volatile zero-wipe เมื่อ `zero_on_free != 0`
 pub(crate) extern "C" fn vex_arena_exit_jit(
     handle: *mut u8,
@@ -1483,22 +1564,15 @@ pub(crate) extern "C" fn vex_text_from_utf8_jit(
 /// พิมพ์ตัวเลข/`bool` (`D-029`, `D-031`); `kind`: 0 = unsigned, 1 = signed, 2 = bool, 3 = `f64`, 4 = `f32`
 /// (ทศนิยมส่งมาเป็นบิตของ `f64` เสมอ)
 pub(crate) extern "C" fn vex_io_print_scalar_jit(bits: u64, kind: u8, to_stderr: u8) {
-    fn put(out: &mut dyn std::io::Write, bits: u64, kind: u8) {
-        let _ = match kind {
-            3 | 4 => {
-                let text = crate::float_fmt::format_float(f64::from_bits(bits), kind == 4);
-                out.write_all(text.as_str().as_bytes())
-            }
-            2 => write!(out, "{}", bits != 0),
-            1 => write!(out, "{}", bits as i64),
-            _ => write!(out, "{bits}"),
-        };
+    fn put(out: &mut dyn std::io::Write, text: &str) {
+        let _ = out.write_all(text.as_bytes());
         let _ = out.flush();
     }
+    let text = crate::float_fmt::format_scalar(bits, u64::from(kind));
     if to_stderr == 0 {
-        put(&mut std::io::stdout().lock(), bits, kind);
+        put(&mut std::io::stdout().lock(), text.as_str());
     } else {
-        put(&mut std::io::stderr().lock(), bits, kind);
+        put(&mut std::io::stderr().lock(), text.as_str());
     }
 }
 

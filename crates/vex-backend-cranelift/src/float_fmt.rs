@@ -1,16 +1,16 @@
-//! รูปแบบการพิมพ์ `f32`/`f64` ของ `std/io` และ `dbg` (`D-031`)
+//! ข้อความของตัวเลขและ `bool` สำหรับ `std/io`, `arena_str` และ `dbg` (`D-029`, `D-031`, `D-032`)
 //!
-//! `vex_fmt_float` ใน C shim (`object.rs`) ใช้ขั้นตอนเดียวกันทุกข้อ แก้ที่ใดต้องแก้ทั้งสองที่
+//! `vex_format_float` ใน C shim (`object.rs`) ใช้ขั้นตอนเดียวกันทุกข้อ แก้ที่ใดต้องแก้ทั้งสองที่
 
 use std::fmt::Write;
 
 /// ข้อความขนาดคงที่บน stack; ยาวสุดที่เกิดได้คือ 24 ไบต์ เช่น `-0.00012345678901234567`
-pub(crate) struct FloatText {
+pub(crate) struct ScalarText {
     buf: [u8; 40],
     len: usize,
 }
 
-impl FloatText {
+impl ScalarText {
     const fn new() -> Self {
         Self {
             buf: [0; 40],
@@ -26,7 +26,7 @@ impl FloatText {
     }
 }
 
-impl Write for FloatText {
+impl Write for ScalarText {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         let end = self.len + s.len();
         let dst = self.buf.get_mut(self.len..end).ok_or(std::fmt::Error)?;
@@ -36,15 +36,28 @@ impl Write for FloatText {
     }
 }
 
+/// แปลงค่าที่ไม่ใช่ `str`; `kind`: 0 = unsigned, 1 = signed, 2 = bool, 3 = `f64`, 4 = `f32`
+/// (ทศนิยมส่งมาเป็นบิตของ `f64` เสมอ)
+pub(crate) fn format_scalar(bits: u64, kind: u64) -> ScalarText {
+    let mut out = ScalarText::new();
+    let _ = match kind {
+        3 | 4 => return format_float(f64::from_bits(bits), kind == 4),
+        2 => write!(out, "{}", bits != 0),
+        1 => write!(out, "{}", bits as i64),
+        _ => write!(out, "{bits}"),
+    };
+    out
+}
+
 /// จัดรูปแบบ `val`; `single` บอกว่าค่าเดิมเป็น `f32`
-pub(crate) fn format_float(val: f64, single: bool) -> FloatText {
-    let mut out = FloatText::new();
-    // `FloatText` ใหญ่กว่าผลที่ยาวที่สุด การเขียนจึงไม่ล้มเหลว
+pub(crate) fn format_float(val: f64, single: bool) -> ScalarText {
+    let mut out = ScalarText::new();
+    // `ScalarText` ใหญ่กว่าผลที่ยาวที่สุด การเขียนจึงไม่ล้มเหลว
     let _ = write_float(&mut out, val, single);
     out
 }
 
-fn write_float(out: &mut FloatText, val: f64, single: bool) -> std::fmt::Result {
+fn write_float(out: &mut ScalarText, val: f64, single: bool) -> std::fmt::Result {
     if val.is_nan() {
         return out.write_str("NaN");
     }
@@ -57,9 +70,9 @@ fn write_float(out: &mut FloatText, val: f64, single: bool) -> std::fmt::Result 
     }
 
     // เพิ่มจำนวนหลักทีละหนึ่งจนอ่านกลับได้ค่าเดิมในชนิดของตัวเอง
-    let mut sci = FloatText::new();
+    let mut sci = ScalarText::new();
     for precision in 0..17 {
-        sci = FloatText::new();
+        sci = ScalarText::new();
         write!(sci, "{mag:.precision$e}")?;
         let same = if single {
             sci.as_str().parse::<f32>().map(f64::from) == Ok(mag)

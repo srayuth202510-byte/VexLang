@@ -859,6 +859,15 @@ impl<'a> Merger<'a> {
             ExprKind::Try { expr: inner } => ExprKind::Try {
                 expr: Box::new(self.rewrite_expr(unit, inner, generic_params, locals)),
             },
+            ExprKind::Slice { base, start, end } => ExprKind::Slice {
+                base: Box::new(self.rewrite_expr(unit, base, generic_params, locals)),
+                start: start
+                    .as_deref()
+                    .map(|e| Box::new(self.rewrite_expr(unit, e, generic_params, locals))),
+                end: end
+                    .as_deref()
+                    .map(|e| Box::new(self.rewrite_expr(unit, e, generic_params, locals))),
+            },
             ExprKind::Index { base, index } => ExprKind::Index {
                 base: Box::new(self.rewrite_expr(unit, base, generic_params, locals)),
                 index: Box::new(self.rewrite_expr(unit, index, generic_params, locals)),

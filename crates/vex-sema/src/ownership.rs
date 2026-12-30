@@ -1297,6 +1297,12 @@ impl OwnershipVerifier {
                 self.check_expr(base);
                 self.check_expr(index);
             }
+            ExprKind::Slice { base, start, end } => {
+                self.check_expr(base);
+                for bound in [start, end].into_iter().flatten() {
+                    self.check_expr(bound);
+                }
+            }
             ExprKind::StructLit { fields, .. } => {
                 for f in fields {
                     self.check_expr(&f.value);
@@ -1602,6 +1608,7 @@ impl OwnershipVerifier {
                     arg.expr.kind,
                     ExprKind::Field { .. }
                         | ExprKind::Index { .. }
+                        | ExprKind::Slice { .. }
                         | ExprKind::Unary {
                             op: UnaryOp::Deref,
                             ..
@@ -1874,7 +1881,10 @@ impl OwnershipVerifier {
                 Some(path)
             }
             // แบบ conservative (`D-016`): แมพ `s[i]` และ `*p` กลับไปยังตัวแปรรากเพื่อกัน alias ซ้อนทับ
-            ExprKind::Index { base, .. } => Self::extract_place_path(base),
+            // ช่วงที่ตัดมาชี้หน่วยความจำเดิม จึงนับเป็นการเข้าถึงตัวแปรรากเช่นกัน (`D-032`)
+            ExprKind::Index { base, .. } | ExprKind::Slice { base, .. } => {
+                Self::extract_place_path(base)
+            }
             ExprKind::Unary {
                 op: UnaryOp::Deref,
                 operand,
@@ -1913,6 +1923,12 @@ impl OwnershipVerifier {
             }
             ExprKind::Dbg { expr: inner } | ExprKind::Try { expr: inner } => {
                 Self::collect_access_paths(inner, arg_idx, mode, out);
+            }
+            ExprKind::Slice { base, start, end } => {
+                Self::collect_access_paths(base, arg_idx, mode, out);
+                for bound in [start, end].into_iter().flatten() {
+                    Self::collect_access_paths(bound, arg_idx, mode, out);
+                }
             }
             ExprKind::Index { base, index } => {
                 Self::collect_access_paths(base, arg_idx, mode, out);
@@ -2050,6 +2066,12 @@ impl OwnershipVerifier {
                 Self::collect_expr_reads(inner, out);
             }
             ExprKind::Field { base, .. } => Self::collect_expr_reads(base, out),
+            ExprKind::Slice { base, start, end } => {
+                Self::collect_expr_reads(base, out);
+                for bound in [start, end].into_iter().flatten() {
+                    Self::collect_expr_reads(bound, out);
+                }
+            }
             ExprKind::Index { base, index } => {
                 Self::collect_expr_reads(base, out);
                 Self::collect_expr_reads(index, out);
@@ -2259,6 +2281,10 @@ impl OwnershipVerifier {
                     "tag" => Some(Type::U32),
                     _ => None,
                 },
+                _ => None,
+            },
+            ExprKind::Slice { base, .. } => match self.infer_expr_type(base)? {
+                ty @ (Type::Slice(_) | Type::Str) => Some(ty),
                 _ => None,
             },
             ExprKind::Index { base, .. } => match self.infer_expr_type(base)? {
@@ -2506,6 +2532,7 @@ impl OwnershipVerifier {
                     self.expr_escape_region(base)
                 }
             }
+            ExprKind::Slice { base, .. } => self.expr_escape_region(base),
             ExprKind::Index { base, .. } => {
                 if !self.expr_can_hold_region_ref(expr) {
                     None
@@ -2598,6 +2625,13 @@ impl OwnershipVerifier {
                     self.expr_zero_on_free_tainted(base)
                 }
             }
+            ExprKind::Slice { base, start, end } => {
+                self.expr_zero_on_free_tainted(base)
+                    || [start, end]
+                        .into_iter()
+                        .flatten()
+                        .any(|bound| self.expr_zero_on_free_tainted(bound))
+            }
             ExprKind::Index { base, index } => {
                 self.expr_zero_on_free_tainted(base) || self.expr_zero_on_free_tainted(index)
             }
@@ -2657,6 +2691,7 @@ impl OwnershipVerifier {
                     self.expr_local_ref_origin(base)
                 }
             }
+            ExprKind::Slice { base, .. } => self.expr_local_ref_origin(base),
             ExprKind::Index { base, .. } => {
                 if !self.expr_can_hold_region_ref(expr) {
                     None

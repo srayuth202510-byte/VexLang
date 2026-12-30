@@ -2480,6 +2480,29 @@ impl Checker {
                     }
                 }
             }
+            ExprKind::Slice { base, start, end } => {
+                let base_ty = self.check_expr(base, None)?;
+                for bound in [start, end].into_iter().flatten() {
+                    let _ = self.check_expr(bound, Some(&Type::Usize));
+                }
+                if !matches!(base_ty, Type::Slice(_) | Type::Str) {
+                    self.emit(
+                        "E0202",
+                        "invalid_slice",
+                        base.span.clone(),
+                        format!(
+                            "cannot slice type `{}` (expected slice or `str`)",
+                            base_ty.display_name()
+                        ),
+                        format!(
+                            "ไม่สามารถตัดช่วงชนิด `{}` (รองรับเฉพาะ slice และ `str`)",
+                            base_ty.display_name()
+                        ),
+                    );
+                    return None;
+                }
+                base_ty
+            }
             ExprKind::Index { base, index } => {
                 let base_ty = self.check_expr(base, None)?;
                 let _ = self.check_expr(index, Some(&Type::Usize));
@@ -2840,6 +2863,15 @@ impl Checker {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                 if lty.is_numeric() {
                     Some(lty)
+                } else if op == BinaryOp::Add && lty == Type::Str {
+                    self.emit(
+                        "E0202",
+                        "invalid_binary_op",
+                        span.clone(),
+                        "`str` has no `+`; join text with `arena_str(a, b)` inside `@arena`",
+                        "`str` ไม่มี `+` ให้ต่อข้อความด้วย `arena_str(a, b)` ใน `@arena`",
+                    );
+                    None
                 } else {
                     self.emit(
                         "E0202",
@@ -3138,10 +3170,24 @@ impl Checker {
             return expected.cloned();
         }
 
-        // built-in intrinsics ของ `@arena`: `arena_alloc(len)` และ `arena_str(s)`
+        // built-in intrinsics ของ `@arena`: `arena_alloc(len)` และ `arena_str(a, b, ...)`
         if matches!(name.as_str(), "arena_alloc" | "arena_str") {
             if !self.require_arena(name, span) {
                 return None;
+            }
+            if name == "arena_str" {
+                if args.is_empty() {
+                    self.emit(
+                        "E0202",
+                        "wrong_arity",
+                        span.clone(),
+                        "`arena_str(...)` expects at least 1 argument, found 0",
+                        "`arena_str(...)` ต้องการอย่างน้อย 1 อาร์กิวเมนต์ แต่พบ 0",
+                    );
+                    return None;
+                }
+                self.check_text_args(args, "`arena_str` joins", "`arena_str` ต่อ");
+                return Some(Type::Str);
             }
             if args.len() != 1 {
                 self.emit(
@@ -3153,22 +3199,18 @@ impl Checker {
                 );
                 return None;
             }
-            if name == "arena_alloc" {
-                let Some(Type::Slice(_)) = expected else {
-                    self.emit(
-                        "E0202",
-                        "missing_slice_context",
-                        span.clone(),
-                        "`arena_alloc(...)` requires a known `[]T` slice type from context",
-                        "`arena_alloc(...)` ต้องมีชนิด slice `[]T` ที่ชัดเจนจากบริบท",
-                    );
-                    return None;
-                };
-                let _ = self.check_expr(&args[0].expr, Some(&Type::Usize));
-                return expected.cloned();
-            }
-            let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
-            return Some(Type::Str);
+            let Some(Type::Slice(_)) = expected else {
+                self.emit(
+                    "E0202",
+                    "missing_slice_context",
+                    span.clone(),
+                    "`arena_alloc(...)` requires a known `[]T` slice type from context",
+                    "`arena_alloc(...)` ต้องมีชนิด slice `[]T` ที่ชัดเจนจากบริบท",
+                );
+                return None;
+            };
+            let _ = self.check_expr(&args[0].expr, Some(&Type::Usize));
+            return expected.cloned();
         }
 
         // built-in constructor `Ok(...)` / `Err(...)` ของ `Result[T, E]` (ใช้ contextual typing)
@@ -3327,6 +3369,30 @@ impl Checker {
         }
 
         Some(sig.ret)
+    }
+
+    /// ตรวจว่าทุกค่าแปลงเป็นข้อความได้ ใช้ร่วมกันระหว่าง `io.print*` (`D-029`) และ `arena_str` (`D-032`)
+    fn check_text_args(&mut self, args: &[CallArg], what_en: &str, what_th: &str) {
+        for arg in args {
+            let Some(ty) = self.check_expr(&arg.expr, None) else {
+                continue;
+            };
+            if !(ty.is_numeric() || matches!(ty, Type::Str | Type::Bool)) {
+                self.emit(
+                    "E0202",
+                    "type_mismatch",
+                    arg.expr.span.clone(),
+                    format!(
+                        "{what_en} `str`, numbers and `bool`, found `{}`",
+                        ty.display_name()
+                    ),
+                    format!(
+                        "{what_th}ได้เฉพาะ `str`, ตัวเลข และ `bool` แต่พบ `{}`",
+                        ty.display_name()
+                    ),
+                );
+            }
+        }
     }
 
     fn check_generic_call(&mut self, name: &str, args: &[CallArg], span: &Span) -> Option<Type> {
@@ -3975,26 +4041,11 @@ impl Checker {
                     );
                     return None;
                 }
-                for arg in args {
-                    let Some(ty) = self.check_expr(&arg.expr, None) else {
-                        continue;
-                    };
-                    if !(ty.is_numeric() || matches!(ty, Type::Str | Type::Bool)) {
-                        self.emit(
-                            "E0202",
-                            "type_mismatch",
-                            arg.expr.span.clone(),
-                            format!(
-                                "`io.{func}` prints `str`, numbers and `bool`, found `{}`",
-                                ty.display_name()
-                            ),
-                            format!(
-                                "`io.{func}` พิมพ์ได้เฉพาะ `str`, ตัวเลข และ `bool` แต่พบ `{}`",
-                                ty.display_name()
-                            ),
-                        );
-                    }
-                }
+                self.check_text_args(
+                    args,
+                    &format!("`io.{func}` prints"),
+                    &format!("`io.{func}` พิมพ์"),
+                );
                 Some(Type::Void)
             }
             ("io", "read_line") => {

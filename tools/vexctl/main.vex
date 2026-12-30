@@ -41,13 +41,6 @@ func fail(msg str) {
     io.eprint("vexctl: ", msg, "\n")
 }
 
-func append(inout dst []u8, inout pos usize, s str) {
-    for var i usize = 0; i < s.len; i = i + usize(1) {
-        dst[pos] = s[i]
-        pos = pos + usize(1)
-    }
-}
-
 // อ่านทั้งไฟล์; ไฟล์ที่เต็ม buffer พอดีถือว่าใหญ่เกิน จะได้ไม่ตีความ manifest ที่อ่านมาไม่ครบ
 func read_file(path str, inout buf []u8) Result[usize, str] {
     @arena(4096) {
@@ -112,8 +105,8 @@ func spawn(argv []*const u8) i32 {
     return (status >> 8) & 255
 }
 
-// `output` เป็นสตริง C ที่จบด้วย NUL หรือ slice ว่างเมื่อไม่ต้องส่ง `-o`
-func run_vex(opts Options, sub str, target str, output []u8) i32 {
+// `output` เป็นข้อความว่างเมื่อไม่ต้องส่ง `-o`
+func run_vex(opts Options, sub str, target str, output str) i32 {
     @arena(65536) {
         // ช่องท้ายที่ไม่ได้เขียนเป็น NULL อยู่แล้ว เพราะ @arena เริ่มต้นเป็นศูนย์
         var argv []*const u8 = arena_alloc(7)
@@ -123,7 +116,7 @@ func run_vex(opts Options, sub str, target str, output []u8) i32 {
         var n usize = 3
         if output.len > usize(0) {
             argv[n] = arena_str("-o").ptr
-            argv[n + usize(1)] = output.ptr
+            argv[n + usize(1)] = arena_str(output).ptr
             n = n + usize(2)
         }
         if opts.locked {
@@ -133,21 +126,13 @@ func run_vex(opts Options, sub str, target str, output []u8) i32 {
     }
 }
 
-func build(opts Options, src []u8, name manifest.Range) i32 {
+func build(opts Options, name str) i32 {
     @arena(65536) {
         unsafe {
             // มีโฟลเดอร์อยู่แล้วไม่ใช่ปัญหา; ถ้าสร้างไม่ได้จริง `vex build` จะรายงานเอง
             _ = mkdir("target", 493)
         }
-        prefix := "target/"
-        var out []u8 = arena_alloc(prefix.len + (name.end - name.start) + usize(1))
-        var pos usize = 0
-        append(inout out, inout pos, prefix)
-        for var i usize = name.start; i < name.end; i = i + usize(1) {
-            out[pos] = src[i]
-            pos = pos + usize(1)
-        }
-        return run_vex(opts, "build", "main.vex", out)
+        return run_vex(opts, "build", "main.vex", arena_str("target/", name))
     }
 }
 
@@ -176,16 +161,18 @@ func run_command(cmd str, opts Options) Result[i32, str] {
             return Ok(0)
         }
         var code i32 = 0
-        var none []u8 = arena_alloc(0)
         all := cmd == "ci"
         if all || cmd == "check" {
-            code = run_vex(opts, "check", "main.vex", none)
+            code = run_vex(opts, "check", "main.vex", "")
         }
         if code == 0 && (all || cmd == "test") {
-            code = run_vex(opts, "test", ".", none)
+            code = run_vex(opts, "test", ".", "")
         }
         if code == 0 && (all || cmd == "build") {
-            code = build(opts, buf, name)
+            // `buf` ใช้ arena ชั้นนอกเต็มแล้ว
+            @arena(65536) {
+                code = build(opts, text.from_utf8(buf, name.start, name.end)?)
+            }
         }
         return Ok(code)
     }

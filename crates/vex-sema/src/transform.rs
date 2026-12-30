@@ -107,6 +107,13 @@ fn substitute_expr(expr: &Expr, subst: &BTreeMap<String, TypeExpr>) -> Expr {
         ExprKind::Try { expr: inner } => ExprKind::Try {
             expr: Box::new(substitute_expr(inner, subst)),
         },
+        ExprKind::Slice { base, start, end } => ExprKind::Slice {
+            base: Box::new(substitute_expr(base, subst)),
+            start: start
+                .as_deref()
+                .map(|e| Box::new(substitute_expr(e, subst))),
+            end: end.as_deref().map(|e| Box::new(substitute_expr(e, subst))),
+        },
         ExprKind::Index { base, index } => ExprKind::Index {
             base: Box::new(substitute_expr(base, subst)),
             index: Box::new(substitute_expr(index, subst)),
@@ -467,6 +474,11 @@ fn rewrite_expr(expr: Expr, rw: &Rewrites) -> Expr {
         }
         ExprKind::Try { expr: inner } => ExprKind::Try {
             expr: Box::new(rewrite_expr(*inner, rw)),
+        },
+        ExprKind::Slice { base, start, end } => ExprKind::Slice {
+            base: Box::new(rewrite_expr(*base, rw)),
+            start: start.map(|e| Box::new(rewrite_expr(*e, rw))),
+            end: end.map(|e| Box::new(rewrite_expr(*e, rw))),
         },
         ExprKind::Index { base, index } => ExprKind::Index {
             base: Box::new(rewrite_expr(*base, rw)),

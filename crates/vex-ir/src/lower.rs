@@ -1046,7 +1046,9 @@ impl<'m> FnLowerer<'m> {
     fn is_droppable_place(target: &Expr, ty: &Type) -> bool {
         fn through_ptr(expr: &Expr) -> bool {
             match &expr.kind {
-                ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => through_ptr(base),
+                ExprKind::Field { base, .. }
+                | ExprKind::Index { base, .. }
+                | ExprKind::Slice { base, .. } => through_ptr(base),
                 ExprKind::Unary { .. } => true,
                 _ => false,
             }
@@ -2531,6 +2533,32 @@ impl<'m> FnLowerer<'m> {
                     Some((ok_val, *ok_sema, ok_ir))
                 }
             }
+            ExprKind::Slice { base, start, end } => {
+                let (base_val, base_sema, base_ir) = self.lower_expr(base, None)?;
+                let elem_ty = match &base_sema {
+                    Type::Slice(elem) => Some(self.module.sema_to_ir(elem, &expr.span)?),
+                    Type::Str => None,
+                    _ => return None,
+                };
+                let mut bounds = [None, None];
+                for (slot, bound) in bounds.iter_mut().zip([start, end]) {
+                    if let Some(bound) = bound {
+                        *slot = Some(self.lower_expr(bound, Some(&Type::Usize))?.0);
+                    }
+                }
+                let [start, end] = bounds;
+                let val = self.emit_val(
+                    base_ir,
+                    IrInstKind::SliceRange {
+                        base: base_val,
+                        start,
+                        end,
+                        elem_ty,
+                    },
+                    expr.span.clone(),
+                );
+                Some((val, base_sema, base_ir))
+            }
             ExprKind::Index { base, index } => {
                 let (base_val, base_sema, _) = self.lower_expr(base, None)?;
                 let (idx_val, _, _) = self.lower_expr(index, Some(&Type::Usize))?;
@@ -2952,16 +2980,15 @@ impl<'m> FnLowerer<'m> {
         }
         if name == "arena_str" {
             let handle = *self.arena_handles.last()?;
-            let src_arg = &args.first()?.expr;
-            let (src_val, _, _) = self.lower_expr(src_arg, Some(&Type::Str))?;
-            let val = self.emit_val(
-                IrType::Str,
-                IrInstKind::ArenaCopyStr {
-                    handle,
-                    src: src_val,
-                },
-                span.clone(),
-            );
+            let mut parts = Vec::with_capacity(args.len());
+            for a in args {
+                parts.push(self.lower_text_value(&a.expr)?);
+            }
+            let kind = match parts.as_slice() {
+                [(crate::TextKind::Str, src)] => IrInstKind::ArenaCopyStr { handle, src: *src },
+                _ => IrInstKind::ArenaConcat { handle, parts },
+            };
+            let val = self.emit_val(IrType::Str, kind, span.clone());
             return Some((val, Type::Str, IrType::Str));
         }
 
@@ -3267,9 +3294,51 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    /// คำนวณค่าที่แปลงเป็นข้อความได้ โดยขยายจำนวนเต็มเป็น 64 บิต
+    fn lower_text_value(&mut self, expr: &Expr) -> Option<(crate::TextKind, ValueId)> {
+        use crate::TextKind;
+        let (val, _, ty) = self.lower_expr(expr, None)?;
+        match ty {
+            IrType::Str => Some((TextKind::Str, val)),
+            IrType::Bool => Some((TextKind::Bool, val)),
+            IrType::F32 | IrType::F64 => {
+                let single = ty == IrType::F32;
+                Some((TextKind::Float { single }, val))
+            }
+            _ if ty.is_int() => {
+                let signed = ty.is_signed_int();
+                let kind = TextKind::Int { signed };
+                let wide = kind.ir_type();
+                let val = if ty == wide {
+                    val
+                } else {
+                    self.emit_val(
+                        wide,
+                        IrInstKind::Cast {
+                            from: ty,
+                            to: wide,
+                            val,
+                            signed,
+                        },
+                        expr.span.clone(),
+                    )
+                };
+                Some((kind, val))
+            }
+            _ => {
+                self.module.emit(
+                    &expr.span,
+                    "internal: value without a text form reached IR lowering",
+                    "ภายใน: พบค่าที่แปลงเป็นข้อความไม่ได้ในขั้นสร้าง IR",
+                );
+                None
+            }
+        }
+    }
+
     /// `io.print`/`println`/`eprint`: คำนวณทุกค่าจากซ้ายไปขวาให้เสร็จก่อนพิมพ์ชิ้นแรก (`D-029`)
     fn lower_print(&mut self, func: &str, args: &[CallArg], span: &Span) -> Option<()> {
-        use crate::StdOp;
+        use crate::{StdOp, TextKind};
         let stderr = func == "eprint";
         let print_str = if stderr {
             StdOp::IoEprint
@@ -3278,42 +3347,14 @@ impl<'m> FnLowerer<'m> {
         };
         let mut parts = Vec::with_capacity(args.len() + 1);
         for a in args {
-            let (val, _, ty) = self.lower_expr(&a.expr, None)?;
-            parts.push(match ty {
-                IrType::Str => (print_str, val),
-                IrType::Bool => (StdOp::IoPrintBool { stderr }, val),
-                IrType::F32 | IrType::F64 => {
-                    let single = ty == IrType::F32;
-                    (StdOp::IoPrintFloat { single, stderr }, val)
-                }
-                _ if ty.is_int() => {
-                    let signed = ty.is_signed_int();
-                    let wide = if signed { IrType::I64 } else { IrType::U64 };
-                    let val = if ty == wide {
-                        val
-                    } else {
-                        self.emit_val(
-                            wide,
-                            IrInstKind::Cast {
-                                from: ty,
-                                to: wide,
-                                val,
-                                signed,
-                            },
-                            a.expr.span.clone(),
-                        )
-                    };
-                    (StdOp::IoPrintInt { signed, stderr }, val)
-                }
-                _ => {
-                    self.module.emit(
-                        &a.expr.span,
-                        "internal: unprintable value reached IR lowering",
-                        "ภายใน: พบค่าที่พิมพ์ไม่ได้ในขั้นสร้าง IR",
-                    );
-                    return None;
-                }
-            });
+            let (kind, val) = self.lower_text_value(&a.expr)?;
+            let op = match kind {
+                TextKind::Str => print_str,
+                TextKind::Bool => StdOp::IoPrintBool { stderr },
+                TextKind::Int { signed } => StdOp::IoPrintInt { signed, stderr },
+                TextKind::Float { single } => StdOp::IoPrintFloat { single, stderr },
+            };
+            parts.push((op, val));
         }
         if func == "println" {
             match parts.last_mut() {
@@ -3671,6 +3712,15 @@ fn format_expr_label(expr: &Expr) -> String {
         ExprKind::Dbg { expr: inner } => format!("dbg({})", format_expr_label(inner)),
         ExprKind::Field { base, name } => format!("{}.{name}", format_expr_label(base)),
         ExprKind::Try { expr: inner } => format!("{}?", format_expr_label(inner)),
+        ExprKind::Slice { base, start, end } => {
+            let bound = |e: &Option<Box<Expr>>| e.as_deref().map(format_expr_label);
+            format!(
+                "{}[{}:{}]",
+                format_expr_label(base),
+                bound(start).unwrap_or_default(),
+                bound(end).unwrap_or_default()
+            )
+        }
         ExprKind::Index { base, index } => {
             format!("{}[{}]", format_expr_label(base), format_expr_label(index))
         }

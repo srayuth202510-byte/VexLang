@@ -54,6 +54,10 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
         runtime::vex_arena_alloc_jit as *const u8,
     );
     builder.symbol(
+        "__vex_arena_concat",
+        runtime::vex_arena_concat_jit as *const u8,
+    );
+    builder.symbol(
         "__vex_arena_copy_str",
         runtime::vex_arena_copy_str_jit as *const u8,
     );

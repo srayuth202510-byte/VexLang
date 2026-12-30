@@ -194,6 +194,7 @@ struct SpaceCtx<'a> {
     curr_is_ptr_star: bool,
     curr_is_slice_open: bool,
     in_inline_brace: bool,
+    prev_is_range_colon: bool,
 }
 
 fn needs_space_before(ctx: &SpaceCtx<'_>) -> bool {
@@ -207,13 +208,14 @@ fn needs_space_before(ctx: &SpaceCtx<'_>) -> bool {
         curr_is_ptr_star,
         curr_is_slice_open,
         in_inline_brace,
+        prev_is_range_colon,
     } = *ctx;
     let Some(p) = prev else {
         return false;
     };
 
-    // หลัง unary operator / `@` / `.` ไม่เว้นวรรค
-    if prev_was_unary || matches!(p.kind, TokenKind::At | TokenKind::Dot) {
+    // หลัง unary operator / `@` / `.` / `:` ของช่วง `x[a:b]` ไม่เว้นวรรค
+    if prev_was_unary || prev_is_range_colon || matches!(p.kind, TokenKind::At | TokenKind::Dot) {
         return false;
     }
 
@@ -437,6 +439,8 @@ pub fn format_source(path: &str, bytes: &[u8]) -> Result<String, Box<Diagnostic>
     let mut prev_tok: Option<&RealToken<'_>> = None;
     let mut prev_was_unary = false;
     let mut prev_was_multiline_lbrace = false;
+    let mut prev_was_range_colon = false;
+    let mut open_delims: Vec<&TokenKind> = Vec::new();
     let mut prev_was_slice_open = false;
     let mut prev_was_slice_close = false;
     let mut prev_was_comment = false;
@@ -592,6 +596,7 @@ pub fn format_source(path: &str, bytes: &[u8]) -> Result<String, Box<Diagnostic>
             curr_is_slice_open,
             in_inline_brace: inline_brace_depth > 0
                 || (tok.kind == TokenKind::RBrace && brace_inline[idx]),
+            prev_is_range_colon: prev_was_range_colon,
         };
         let can_space = if prev_was_comment {
             !out.ends_with('\n') && !out.ends_with(' ') && !out.ends_with("    ")
@@ -611,6 +616,18 @@ pub fn format_source(path: &str, bytes: &[u8]) -> Result<String, Box<Diagnostic>
             inline_brace_depth += 1;
         }
 
+        match tok.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                open_delims.push(&tok.kind);
+            }
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                let _ = open_delims.pop();
+            }
+            _ => {}
+        }
+        // `:` ที่อยู่ใน `[ ]` ชั้นในสุดคือช่วงของ `x[a:b]` ไม่ใช่ฟิลด์ของ struct literal
+        prev_was_range_colon =
+            tok.kind == TokenKind::Colon && matches!(open_delims.last(), Some(TokenKind::LBracket));
         prev_end = tok.byte_end;
         prev_tok = Some(tok);
         prev_was_unary = curr_is_unary || curr_is_ptr_star || tok.kind == TokenKind::At;

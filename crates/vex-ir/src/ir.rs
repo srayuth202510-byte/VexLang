@@ -392,6 +392,34 @@ impl StdOp {
     }
 }
 
+/// ชนิดของค่าที่แปลงเป็นข้อความได้ (`io.print*`, `arena_str`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextKind {
+    Str,
+    Bool,
+    /// ขยายเป็น 64 บิตแล้ว
+    Int {
+        signed: bool,
+    },
+    Float {
+        single: bool,
+    },
+}
+
+impl TextKind {
+    #[must_use]
+    pub const fn ir_type(self) -> IrType {
+        match self {
+            Self::Str => IrType::Str,
+            Self::Bool => IrType::Bool,
+            Self::Int { signed: true } => IrType::I64,
+            Self::Int { signed: false } => IrType::U64,
+            Self::Float { single: true } => IrType::F32,
+            Self::Float { single: false } => IrType::F64,
+        }
+    }
+}
+
 /// รายละเอียดคำสั่ง SSA แต่ละชนิด
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrInstKind {
@@ -550,6 +578,15 @@ pub enum IrInstKind {
         index: ValueId,
         elem_ty: IrType,
     },
+    /// ตัดช่วง `base[start:end]` ของ `str`/`[]T` โดยไม่คัดลอก (`E0910` เมื่อช่วงผิดหรือตัดกลางตัวอักษร, `D-032`)
+    ///
+    /// `elem_ty` เป็น `None` เมื่อ `base` เป็น `str`
+    SliceRange {
+        base: ValueId,
+        start: Option<ValueId>,
+        end: Option<ValueId>,
+        elem_ty: Option<IrType>,
+    },
     /// คืน address ของสมาชิก `slice[index]` พร้อม bounds check (`E0910`) สำหรับส่ง `inout s[i]`
     SliceIndexAddr {
         slice: ValueId,
@@ -575,6 +612,11 @@ pub enum IrInstKind {
         len: ValueId,
         elem_size: u32,
         elem_align: u32,
+    },
+    /// ต่อหลายค่าเป็น `str` เดียวใน `@arena` ด้วยการจองครั้งเดียว (`D-032`)
+    ArenaConcat {
+        handle: ValueId,
+        parts: Vec<(TextKind, ValueId)>,
     },
     /// คัดลอก `str` ลง `@arena` handle ที่ครอบอยู่ (ห้าม log payload เมื่อ `zero_on_free`)
     ArenaCopyStr {
