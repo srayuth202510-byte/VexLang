@@ -40,6 +40,7 @@ pub(crate) fn verify_raw_module_with_enums(raw: &RawIrModule, enums: &[IrEnum]) 
     verifier.diagnostics
 }
 
+/// ตัวตรวจความถูกต้องของ `RawIrModule` (CFG, SSA dominance, ชนิด และขอบเขต id)
 struct Verifier<'a> {
     raw: &'a RawIrModule,
     enums: &'a [IrEnum],
@@ -47,6 +48,7 @@ struct Verifier<'a> {
 }
 
 impl<'a> Verifier<'a> {
+    /// บันทึกข้อผิดพลาด IR ระดับ Error ลงในรายการ `diagnostics`
     fn emit(
         &mut self,
         code: &'static str,
@@ -66,6 +68,7 @@ impl<'a> Verifier<'a> {
         });
     }
 
+    /// ตรวจโครงสร้างระดับโมดูล (ชื่อ package ไม่ว่าง) และไล่ตรวจทุกฟังก์ชัน
     fn verify(&mut self) {
         if self.raw.package.trim().is_empty() {
             self.emit(
@@ -83,6 +86,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// ตรวจฟังก์ชันหนึ่งตัว: ขอบเขต CFG, การนิยาม SSA ซ้ำ, dominance และทุก instruction/terminator
     fn verify_function(&mut self, func: &IrFunction) {
         if func.blocks.is_empty() {
             self.emit(
@@ -275,6 +279,7 @@ impl<'a> Verifier<'a> {
         Some(ty)
     }
 
+    /// ตรวจว่าชนิด IR จริงตรงกับชนิดที่คาดหวัง และยิง `E0301` เมื่อไม่ตรง
     fn verify_type_eq(&mut self, actual: IrType, expected: IrType, span: &Span, context: &str) {
         if actual != expected {
             self.emit(
@@ -287,6 +292,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// ตรวจว่า `StringId` ไม่เกินขอบเขตตาราง string ของโมดูล
     fn verify_string_id(&mut self, id: crate::ir::StringId, span: &Span) {
         if (id.0 as usize) >= self.raw.strings.len() {
             self.emit(
@@ -299,6 +305,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// ตรวจชนิด ผลลัพธ์ และ dominance ของตัวถูกดำเนินการในคำสั่ง SSA หนึ่งคำสั่ง
     fn verify_inst(&mut self, ctx: &FnCheckCtx<'_>, inst: &IrInst, b_idx: usize, use_pos: usize) {
         let func = ctx.func;
         let span = &inst.span;
@@ -1247,6 +1254,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// ตรวจความถูกต้องของ `struct_id` และ `field_idx` แล้วคืนชนิดของฟิลด์
     fn verify_struct_field(
         &mut self,
         struct_id: crate::ir::StructId,
@@ -1279,6 +1287,7 @@ impl<'a> Verifier<'a> {
         Some(field.ty)
     }
 
+    /// ตรวจความถูกต้องของ terminator ปิดท้าย basic block (ชนิดเงื่อนไขและค่าคืนกลับ)
     fn verify_terminator(&mut self, ctx: &FnCheckCtx<'_>, term: &IrTerminator, b_idx: usize) {
         let func = ctx.func;
         let use_pos = usize::MAX;

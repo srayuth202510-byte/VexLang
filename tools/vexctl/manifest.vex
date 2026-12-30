@@ -6,10 +6,12 @@ pub type Range struct {
     pub end usize
 }
 
+// ตรวจว่าเป็นช่องว่างแนวนอน (space, tab, หรือ CR)
 func is_space(b u8) bool {
     return b == ' ' || b == '\t' || b == '\r'
 }
 
+// ข้ามช่องว่างแนวนอนทั้งหมดตั้งแต่ตำแหน่ง `from` แล้วคืนตำแหน่งแรกที่ไม่ใช่ช่องว่าง
 func skip_space(src []u8, from usize) usize {
     var i usize = from
     for i < src.len && is_space(src[i]) {
@@ -18,6 +20,7 @@ func skip_space(src []u8, from usize) usize {
     return i
 }
 
+// หาตำแหน่งสิ้นสุดบรรทัด (LF หรือท้ายไฟล์) เริ่มจาก `from`
 func line_end(src []u8, from usize) usize {
     var i usize = from
     for i < src.len && src[i] != '\n' {
@@ -26,6 +29,7 @@ func line_end(src []u8, from usize) usize {
     return i
 }
 
+// ตรวจว่าไบต์ใน `src` ณ ตำแหน่ง `at` ตรงกับข้อความ `want` ทุกไบต์
 func matches_at(src []u8, at usize, want str) bool {
     if at + want.len > src.len {
         return false

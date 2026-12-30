@@ -17,11 +17,13 @@ extern "C" {
     func _exit(code i32)
 }
 
+// ตัวเลือกการทำงานที่ส่งต่อให้คำสั่ง `vex`
 type Options struct {
     vex str
     locked bool
 }
 
+// พิมพ์วิธีใช้งานคำสั่งและตัวเลือกของ `vexctl`
 func usage() {
     io.println("vexctl - build, test and check a Vex project from its vex.toml")
     io.println("")
@@ -37,6 +39,7 @@ func usage() {
     io.println("Set VEX_BIN to the absolute path of the vex binary (default: `vex` from PATH).")
 }
 
+// พิมพ์ข้อความข้อผิดพลาดลง stderr พร้อมคำนำหน้า `vexctl: `
 func fail(msg str) {
     io.eprint("vexctl: ", msg, "\n")
 }
@@ -126,6 +129,7 @@ func run_vex(opts Options, sub str, target str, output str) i32 {
     }
 }
 
+// สร้างโฟลเดอร์ `target` (ถ้ายังไม่มี) แล้วเรียก `vex build` ไปยัง `target/<name>`
 func build(opts Options, name str) i32 {
     @arena(65536) {
         unsafe {
@@ -178,10 +182,12 @@ func run_command(cmd str, opts Options) Result[i32, str] {
     }
 }
 
+// ตรวจว่า `cmd` เป็นคำสั่งย่อยที่ `vexctl` รองรับ
 func is_command(cmd str) bool {
     return cmd == "info" || cmd == "check" || cmd == "test" || cmd == "build" || cmd == "ci"
 }
 
+// เปลี่ยน working directory ไปยังโฟลเดอร์โปรเจกต์เป้าหมาย
 func change_dir(dir str) bool {
     @arena(65536) {
         unsafe {
@@ -190,6 +196,7 @@ func change_dir(dir str) bool {
     }
 }
 
+// จุดเริ่มต้นของ `vexctl`: แยกอาร์กิวเมนต์ อ่าน `VEX_BIN` แล้วเรียกคำสั่งในโปรเจกต์เป้าหมาย
 pub func main() i32 {
     args := os.args()
     if args.len < 2 {

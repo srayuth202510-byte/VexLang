@@ -15,6 +15,7 @@ pub use guide::{
     render_guide_index_text,
 };
 
+/// ตำแหน่งช่วงซอร์สโค้ดในไฟล์ (`line`/`col` เริ่มที่ 1 และช่วงไบต์เป็น `[byte_start, byte_end)`)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Span {
     pub file: String,
@@ -25,6 +26,7 @@ pub struct Span {
 }
 
 impl Span {
+    /// สร้าง `Span` แบบจุดเดียว (`byte_start == byte_end`) ณ offset ที่ระบุ
     #[must_use]
     pub fn point(file: impl Into<String>, line: u32, col: u32, byte_offset: usize) -> Self {
         Self {
@@ -37,6 +39,7 @@ impl Span {
     }
 }
 
+/// ระดับความรุนแรงของ `Diagnostic`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     Error,
@@ -44,6 +47,7 @@ pub enum Severity {
 }
 
 impl Severity {
+    /// คืนชื่อระดับความรุนแรงเป็นสตริงตัวพิมพ์เล็กสำหรับแสดงผลและ JSON
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -53,12 +57,14 @@ impl Severity {
     }
 }
 
+/// ภาษาของข้อความ diagnostic (`--lang=en|th`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
     En,
     Th,
 }
 
+/// ข้อเสนอแก้ไขโค้ดอัตโนมัติ (patch) สำหรับ editor และ AI Agent
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuggestedEdit {
     pub span: Span,
@@ -66,6 +72,7 @@ pub struct SuggestedEdit {
     pub description: String,
 }
 
+/// รายการข้อผิดพลาดหรือคำเตือนพร้อมรหัสคงที่ ตำแหน่ง span ข้อความสองภาษา และข้อเสนอแก้ไข
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub code: &'static str,
@@ -79,6 +86,7 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    /// คืนข้อความ diagnostic ตามภาษาที่เลือก
     #[must_use]
     pub fn message(&self, lang: Lang) -> &str {
         match lang {
@@ -87,6 +95,7 @@ impl Diagnostic {
         }
     }
 
+    /// จัดรูปแบบ diagnostic เป็นข้อความอ่านง่ายพร้อม `file:line:col` และช่วงไบต์
     #[must_use]
     pub fn to_text(&self, lang: Lang) -> String {
         match &self.span {
@@ -110,6 +119,7 @@ impl Diagnostic {
         }
     }
 
+    /// แปลง diagnostic เป็น JSON object ตาม schema คงที่ของ `--format=json`
     #[must_use]
     pub fn to_json(&self, lang: Lang) -> String {
         let mut out = String::new();
@@ -181,22 +191,26 @@ pub struct DiagnosticsReport {
 }
 
 impl DiagnosticsReport {
+    /// สร้างรายงานจากรายการ diagnostic โดยคำนวณ `ok = true` เมื่อไม่มีระดับ `Severity::Error` เท่านั้น
     #[must_use]
     pub fn from_diagnostics(diagnostics: Vec<Diagnostic>) -> Self {
         let ok = !diagnostics.iter().any(|d| d.severity == Severity::Error);
         Self { ok, diagnostics }
     }
 
+    /// คืน `true` เมื่อไม่มี diagnostic ระดับ Error ในรายงาน
     #[must_use]
     pub const fn is_ok(&self) -> bool {
         self.ok
     }
 
+    /// คืน slice ของ diagnostic ทั้งหมดในรายงาน
     #[must_use]
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
 
+    /// แปลงรายงานทั้งหมดเป็น JSON object `{"ok":...,"diagnostics":[...]}`
     #[must_use]
     pub fn to_json(&self, lang: Lang) -> String {
         let mut out = String::new();

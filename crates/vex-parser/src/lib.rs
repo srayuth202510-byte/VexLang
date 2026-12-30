@@ -1142,6 +1142,7 @@ impl<'a> Parser<'a> {
         Ok(Stmt::If(if_node))
     }
 
+    /// อ่านโครงสร้าง `if ... { ... } [else if ... | else { ... }]` แบบเรียกซ้ำเพื่อต่อ `else if`
     fn parse_if_node(&mut self) -> Result<IfStmt, Box<Diagnostic>> {
         let kw = self.expect(&TokenKind::KwIf, "`if`")?;
         let cond = self.parse_expr(false)?;
@@ -1204,6 +1205,7 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    /// อ่านแขนของ `match` หนึ่งแขนในรูป `Variant[(a, b)] { ... }`
     fn parse_match_arm(&mut self) -> Result<MatchArm, Box<Diagnostic>> {
         let (variant, variant_span) = self.expect_ident("variant name or `else` in `match`")?;
         if self.check(&TokenKind::Dot) {

@@ -123,6 +123,7 @@ const COMBINING_CLASSES: &[(char, char, u8)] = &[
     ('\u{0346}', '\u{034E}', 230),
 ];
 
+/// คืนค่า Canonical Combining Class (CCC) ของอักขระ (0 เมื่อไม่อยู่ในตาราง)
 fn combining_class(ch: char) -> u8 {
     COMBINING_CLASSES
         .iter()
@@ -182,6 +183,7 @@ const COMPOSE_PAIRS: &[(char, char, char)] = &[
     ('C', '\u{0327}', 'Ç'),
 ];
 
+/// ค้นหาอักขระประกอบรูป NFC จากคู่ `(base, mark)` ในตาราง `COMPOSE_PAIRS`
 fn compose_pair(base: char, mark: char) -> Option<char> {
     COMPOSE_PAIRS
         .iter()

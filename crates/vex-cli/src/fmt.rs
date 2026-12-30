@@ -9,6 +9,7 @@ use vex_diag::Diagnostic;
 use vex_lexer::{Token, TokenKind, tokenize_bytes};
 use vex_parser::parse;
 
+/// ชิ้นส่วนในช่องว่างระหว่าง token ที่ต้องคงไว้ระหว่างจัดรูปแบบ
 #[derive(Debug, Clone)]
 enum GapItem<'a> {
     Newline,
@@ -16,6 +17,7 @@ enum GapItem<'a> {
     BlockComment(&'a str),
 }
 
+/// token จริง (ไม่รวม `Eof` และ ASI semicolon เสมือน) พร้อมข้อความดิบและตำแหน่งไบต์
 #[derive(Debug, Clone)]
 struct RealToken<'a> {
     kind: TokenKind,
@@ -24,6 +26,7 @@ struct RealToken<'a> {
     byte_end: usize,
 }
 
+/// แยกช่องว่างระหว่างสอง token ออกเป็น newline, line comment และ nested block comment
 fn scan_gap(gap: &str) -> Vec<GapItem<'_>> {
     let mut items = Vec::new();
     let bytes = gap.as_bytes();
@@ -74,6 +77,7 @@ fn scan_gap(gap: &str) -> Vec<GapItem<'_>> {
     items
 }
 
+/// คืน `true` เมื่อเป็น token ที่มีอยู่ในไฟล์จริง (ตัด `Eof` และ ASI semicolon ที่ lexer แทรกเอง)
 fn is_real_token(tok: &Token, src: &str) -> bool {
     match tok.kind {
         TokenKind::Eof => false,
@@ -85,6 +89,7 @@ fn is_real_token(tok: &Token, src: &str) -> bool {
     }
 }
 
+/// ตรวจว่าเป็นตัวดำเนินการแบบ binary หรือ assignment ที่ต้องเว้นวรรคทั้งสองด้าน
 fn is_binary_op(kind: &TokenKind) -> bool {
     matches!(
         kind,
@@ -112,6 +117,7 @@ fn is_binary_op(kind: &TokenKind) -> bool {
     )
 }
 
+/// ตรวจว่า token ก่อนหน้าทำให้เครื่องหมาย `+`/`-`/`*`/`&` ถัดไปเป็น unary operator หรือไม่
 fn is_unary_prev(kind: &TokenKind) -> bool {
     is_binary_op(kind)
         || matches!(
@@ -139,6 +145,7 @@ fn is_unary_prev(kind: &TokenKind) -> bool {
         )
 }
 
+/// ตรวจว่าเป็น identifier `const` หรือ `mut` สำหรับแยก `*const T` / `*mut T` ออกจากการคูณ
 fn is_pointer_qualifier(tok: Option<&RealToken<'_>>) -> bool {
     matches!(
         tok.map(|t| &t.kind),
@@ -146,6 +153,7 @@ fn is_pointer_qualifier(tok: Option<&RealToken<'_>>) -> bool {
     )
 }
 
+/// ตรวจว่าเป็น token ประเภทคำหรือ literal ที่ต้องคั่นด้วยช่องว่างเมื่ออยู่ติดกัน
 fn is_word_like(kind: &TokenKind) -> bool {
     matches!(
         kind,
@@ -182,10 +190,12 @@ fn is_word_like(kind: &TokenKind) -> bool {
     )
 }
 
+/// ตรวจว่าเป็นคำสำคัญของ dev contract (`requires` / `ensures`)
 fn is_contract_kw(kind: &TokenKind) -> bool {
     matches!(kind, TokenKind::Ident(s) if s == "requires" || s == "ensures")
 }
 
+/// ข้อมูลบริบทของ token คู่ติดกันสำหรับตัดสินใจการเว้นวรรคในบรรทัดเดียวกัน
 struct SpaceCtx<'a> {
     prev: Option<&'a RealToken<'a>>,
     prev_was_unary: bool,
@@ -199,6 +209,7 @@ struct SpaceCtx<'a> {
     prev_is_range_colon: bool,
 }
 
+/// ตัดสินใจว่าต้องแทรกช่องว่าง 1 ช่องก่อน `ctx.curr` หรือไม่ตามกฎการจัดรูปแบบ canonical
 fn needs_space_before(ctx: &SpaceCtx<'_>) -> bool {
     let SpaceCtx {
         prev,
@@ -353,12 +364,14 @@ fn needs_space_before(ctx: &SpaceCtx<'_>) -> bool {
     false
 }
 
+/// เติมย่อหน้า 4 ช่องต่อระดับความลึกของ `{ ... }`
 fn push_indent(out: &mut String, level: usize) {
     for _ in 0..level {
         out.push_str("    ");
     }
 }
 
+/// ตัดช่องว่างและแท็บท้ายบรรทัดออกเพื่อความสะอาดและ idempotency
 fn trim_line_trailing_spaces(out: &mut String) {
     while out.ends_with(' ') || out.ends_with('\t') {
         let _ = out.pop();

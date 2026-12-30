@@ -61,6 +61,7 @@ pub(crate) fn module_prefix(name: &str) -> Option<&str> {
     }
 }
 
+/// ดัชนี symbol ที่ประกาศในหนึ่งโมดูล (`ชื่อ -> is_pub`) และรายการ `extern "C"`
 #[derive(Default)]
 struct ModuleIndex {
     funcs: BTreeMap<String, bool>,
@@ -69,6 +70,7 @@ struct ModuleIndex {
     externs: BTreeSet<String>,
 }
 
+/// ตัวรวมหลายโมดูลเข้าด้วยกันพร้อมเติม prefix แยก namespace และบังคับ module-local scoping (`BUG-013`)
 struct Merger<'a> {
     indices: BTreeMap<usize, ModuleIndex>,
     diagnostics: Vec<Diagnostic>,
@@ -76,6 +78,7 @@ struct Merger<'a> {
 }
 
 impl<'a> Merger<'a> {
+    /// สร้างดัชนี symbol จากทุก `ModuleUnit` ก่อนเริ่ม rewrite ชื่ออ้างอิง
     fn new(units: &[ModuleUnit]) -> Self {
         let mut indices = BTreeMap::new();
         for unit in units {
@@ -107,11 +110,13 @@ impl<'a> Merger<'a> {
         }
     }
 
+    /// ตรวจว่าเป็นชื่อชนิด primitive หรือ built-in generic ที่ไม่ต้องเติม prefix โมดูล
     fn is_builtin_type_name(name: &str) -> bool {
         crate::Type::from_primitive_name(name).is_some()
             || matches!(name, "Vec" | "Map" | "Result" | "SlotMap" | "Handle")
     }
 
+    /// ตรวจว่าเป็นฟังก์ชัน/constructor พื้นฐานที่คอมไพเลอร์รู้จักโดยไม่ต้องเติม prefix
     fn is_builtin_callable(name: &str) -> bool {
         crate::Type::from_primitive_name(name).is_some()
             || matches!(
@@ -120,6 +125,7 @@ impl<'a> Merger<'a> {
             )
     }
 
+    /// ตรวจว่า `name` เป็นชื่อ alias ของโมดูล `std/*` ที่โมดูลนี้ `use` จริง
     fn is_imported_std_alias(unit: &ModuleUnit, name: &str) -> bool {
         matches!(name, "text" | "io" | "collections" | "os" | "net" | "clock")
             && unit
@@ -129,6 +135,7 @@ impl<'a> Merger<'a> {
                 .any(|i| i.path == format!("std/{name}"))
     }
 
+    /// บันทึกข้อผิดพลาดระหว่างการรวมโมดูล (`E0201`)
     fn emit(
         &mut self,
         code: &'static str,
@@ -148,10 +155,12 @@ impl<'a> Merger<'a> {
         });
     }
 
+    /// ตรวจว่า `name` ถูกบัง (shadow) โดยตัวแปรท้องถิ่นหรือพารามิเตอร์หรือไม่
     fn is_shadowed(locals: &[BTreeSet<String>], name: &str) -> bool {
         locals.iter().rev().any(|scope| scope.contains(name))
     }
 
+    /// rewrite ชื่อชนิดทั้งหมดภายใน `TypeExpr` ให้ตรงกับโมดูลต้นทาง
     fn rewrite_type(
         &mut self,
         unit: &ModuleUnit,
@@ -200,6 +209,7 @@ impl<'a> Merger<'a> {
         }
     }
 
+    /// แปลงชื่อชนิดเป็นชื่อที่มี prefix ของโมดูลเจ้าของ พร้อมตรวจ `pub` และกันโมดูลลูกแอบใช้ symbol ของ root
     fn resolve_type_name(
         &mut self,
         unit: &ModuleUnit,
@@ -277,6 +287,7 @@ impl<'a> Merger<'a> {
         name.to_string()
     }
 
+    /// แปลงชื่อ struct ใน struct literal พร้อมตรวจ visibility และ scoping ของโมดูล
     fn resolve_struct_lit_name(&mut self, unit: &ModuleUnit, name: &str, span: &Span) -> String {
         if let Some((alias, member)) = name.split_once('.') {
             if let Some(&target_id) = unit.import_targets.get(alias) {
@@ -339,6 +350,7 @@ impl<'a> Merger<'a> {
         name.to_string()
     }
 
+    /// ค้นหาและตรวจสิทธิ์ `pub` ของ `enum` จากโมดูลที่ import ด้วย `alias`
     fn resolve_imported_enum(
         &mut self,
         unit: &ModuleUnit,
@@ -376,6 +388,7 @@ impl<'a> Merger<'a> {
         }
     }
 
+    /// เติม prefix ให้การประกาศ top-level และ rewrite body ของฟังก์ชันในโมดูล
     fn rewrite_decl(&mut self, unit: &ModuleUnit, decl: &TopDecl) -> TopDecl {
         let prefix = mod_prefix(unit.id);
         match decl {
@@ -506,6 +519,7 @@ impl<'a> Merger<'a> {
         }
     }
 
+    /// rewrite ทุกคำสั่งในบล็อกพร้อมสร้าง scope ใหม่ของ `locals` เพื่อติดตาม shadowing
     fn rewrite_block(
         &mut self,
         unit: &ModuleUnit,
@@ -526,6 +540,7 @@ impl<'a> Merger<'a> {
         }
     }
 
+    /// rewrite คำสั่งหนึ่งคำสั่งและบันทึกชื่อตัวแปรใหม่ลง `locals`
     fn rewrite_stmt(
         &mut self,
         unit: &ModuleUnit,
@@ -686,6 +701,7 @@ impl<'a> Merger<'a> {
         }
     }
 
+    /// rewrite เงื่อนไขและทุกแขนงของ `if`/`else if`/`else`
     fn rewrite_if(
         &mut self,
         unit: &ModuleUnit,
@@ -714,6 +730,7 @@ impl<'a> Merger<'a> {
         }
     }
 
+    /// rewrite การอ้างชื่อชนิด ฟังก์ชัน enum และ struct ภายใน expression
     fn rewrite_expr(
         &mut self,
         unit: &ModuleUnit,
@@ -969,6 +986,7 @@ impl<'a> Merger<'a> {
         }
     }
 
+    /// rewrite นิพจน์ผู้ถูกเรียกในคำสั่ง call (รองรับ `alias.fn`, `alias.Enum.Variant` และฟังก์ชันในโมดูลตัวเอง)
     fn rewrite_call_callee(
         &mut self,
         unit: &ModuleUnit,
@@ -1120,6 +1138,7 @@ impl<'a> Merger<'a> {
     }
 }
 
+/// เปรียบเทียบโครงสร้าง `TypeKind` เพื่อตรวจว่า `extern "C"` ซ้ำข้ามโมดูลมี signature ตรงกัน
 fn type_kind_eq(a: &TypeKind, b: &TypeKind) -> bool {
     match (a, b) {
         (TypeKind::Named(x), TypeKind::Named(y)) => x == y,
@@ -1146,6 +1165,7 @@ fn type_kind_eq(a: &TypeKind, b: &TypeKind) -> bool {
     }
 }
 
+/// ตรวจว่าประกาศ `extern "C"` สองรายการมีชื่อ พารามิเตอร์ variadic และชนิดคืนค่าตรงกันทุกประการ
 fn extern_sig_eq(a: &ExternFn, b: &ExternFn) -> bool {
     a.name == b.name
         && a.is_variadic == b.is_variadic

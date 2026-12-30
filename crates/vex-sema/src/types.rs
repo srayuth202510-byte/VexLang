@@ -228,6 +228,7 @@ impl Type {
         }
     }
 
+    /// ตรวจว่าเป็นชนิด raw pointer (`*const T` หรือ `*mut T`)
     pub(crate) const fn is_pointer(&self) -> bool {
         matches!(self, Self::ConstPtr(_) | Self::MutPtr(_))
     }
@@ -291,6 +292,7 @@ impl Type {
         self.owns_container_inner(structs, enums, &mut BTreeSet::new())
     }
 
+    /// ตัวช่วย recursive ของ `owns_container` ที่จำชื่อชนิดซึ่งเคยเข้าแล้วกันวงจร
     fn owns_container_inner(
         &self,
         structs: &BTreeMap<String, StructInfo>,
@@ -433,6 +435,7 @@ pub struct CheckedProgram {
 }
 
 impl CheckedProgram {
+    /// สร้างข้อมูลโปรแกรมที่ผ่านการตรวจชนิดแล้วสำหรับส่งเข้า Stage 2 ownership verifier
     pub(crate) fn new(
         structs: BTreeMap<String, StructInfo>,
         enums: BTreeMap<String, EnumInfo>,
@@ -449,16 +452,19 @@ impl CheckedProgram {
         }
     }
 
+    /// ตารางนิยาม `struct` ทั้งหมดในโปรแกรม
     #[must_use]
     pub fn structs(&self) -> &BTreeMap<String, StructInfo> {
         &self.structs
     }
 
+    /// ตารางนิยาม `enum` ทั้งหมดในโปรแกรม
     #[must_use]
     pub fn enums(&self) -> &BTreeMap<String, EnumInfo> {
         &self.enums
     }
 
+    /// ตาราง signature ฟังก์ชันทั้งหมดในโปรแกรม (รวม `extern "C"`)
     #[must_use]
     pub fn functions(&self) -> &BTreeMap<String, FuncSig> {
         &self.functions
@@ -478,6 +484,7 @@ impl CheckedProgram {
             .is_none_or(|set| set.contains(cap))
     }
 
+    /// โปรไฟล์การคอมไพล์ (`Dev` หรือ `Release`)
     #[must_use]
     pub const fn profile(&self) -> BuildProfile {
         self.profile

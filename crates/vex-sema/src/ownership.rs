@@ -37,6 +37,7 @@ impl MoveState {
         }
     }
 
+    /// คืนตำแหน่ง `Span` ที่ตัวแปรถูก `move` (ถ้าอยู่ในสถานะ `Moved` หรือ `MaybeMoved`)
     fn move_span(&self) -> Option<&Span> {
         match self {
             Self::Live => None,
@@ -93,6 +94,7 @@ impl AccessPath {
         self.fields[..min_len] == other.fields[..min_len]
     }
 
+    /// จัดรูปแบบเส้นทางเป็นสตริง เช่น `p.a.b` สำหรับใช้ในข้อความ diagnostic
     fn display(&self) -> String {
         if self.fields.is_empty() {
             self.root.clone()
@@ -118,6 +120,7 @@ struct MatchSource {
     scope_depth: usize,
 }
 
+/// ภาพจำลองสถานะ ownership ของทุก lexical scope ใช้สำหรับเปรียบเทียบและ join ข้ามกิ่ง
 type ScopeSnapshot = Vec<BTreeMap<String, OwnVar>>;
 
 /// เฟรมติดตามสถานะ `continue` และ `break` ของลูป `for` ที่ครอบอยู่
@@ -169,6 +172,7 @@ pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<
     }
 }
 
+/// ตัวตรวจ ownership, Law of Exclusivity, อายุ `@arena`/`&local` และ taint `zero_on_free`
 struct OwnershipVerifier {
     functions: BTreeMap<String, FuncSig>,
     structs: BTreeMap<String, StructInfo>,
@@ -193,6 +197,7 @@ struct OwnershipVerifier {
 }
 
 impl OwnershipVerifier {
+    /// บันทึก diagnostic ระดับ Error พร้อมข้อเสนอแก้ไขอัตโนมัติ (`suggested_edits`)
     fn emit_with_edit(
         &mut self,
         code: &'static str,
@@ -213,18 +218,21 @@ impl OwnershipVerifier {
         });
     }
 
+    /// เปิด lexical scope ใหม่พร้อมรายการ `defer_reads` และ `defer_moves`
     fn push_scope(&mut self) {
         self.scopes.push(BTreeMap::new());
         self.defer_reads.push(Vec::new());
         self.defer_moves.push(Vec::new());
     }
 
+    /// ปิด lexical scope ปัจจุบันพร้อมล้างข้อมูล `defer` ของ scope นั้น
     fn pop_scope(&mut self) {
         let _ = self.scopes.pop();
         let _ = self.defer_reads.pop();
         let _ = self.defer_moves.pop();
     }
 
+    /// ผูกตัวแปรใหม่ลง scope ปัจจุบันด้วยสถานะ `MoveState::Live`
     fn bind_var(
         &mut self,
         name: String,
@@ -254,6 +262,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// ค้นหาข้อมูล `OwnVar` จาก scope ชั้นในสุดไล่ออกด้านนอก
     fn lookup_var(&self, name: &str) -> Option<&OwnVar> {
         for scope in self.scopes.iter().rev() {
             if let Some(v) = scope.get(name) {
@@ -263,6 +272,7 @@ impl OwnershipVerifier {
         None
     }
 
+    /// ค้นหา `OwnVar` แบบ mutable จาก scope ชั้นในสุดไล่ออกด้านนอก
     fn lookup_var_mut(&mut self, name: &str) -> Option<&mut OwnVar> {
         for scope in self.scopes.iter_mut().rev() {
             if let Some(v) = scope.get_mut(name) {
@@ -272,6 +282,7 @@ impl OwnershipVerifier {
         None
     }
 
+    /// รีเซ็ตสถานะแล้วตรวจ ownership/exclusivity/region/taint ของฟังก์ชันหนึ่งตัว
     fn check_func(&mut self, func: &FuncDecl) {
         self.scopes.clear();
         self.defer_reads.clear();
@@ -341,6 +352,7 @@ impl OwnershipVerifier {
         terminated
     }
 
+    /// ตรวจคำสั่งหนึ่งคำสั่งและคืน `true` หากจบการไหล (เช่น `return`/`break`/`continue`)
     fn check_stmt(&mut self, stmt: &Stmt) -> bool {
         match stmt {
             Stmt::ShortVarDecl { name, value, .. } => {
@@ -690,10 +702,12 @@ impl OwnershipVerifier {
         }
     }
 
+    /// ตรวจว่าชนิดเป็นหรือมี owned container ซ้อนอยู่ภายใน
     fn type_owns_container(&self, ty: &Type) -> bool {
         ty.owns_container(&self.structs, &self.enums)
     }
 
+    /// ตรวจว่า expression มีชนิดที่ถือ owned container อยู่หรือไม่
     fn expr_owns_container(&self, expr: &Expr) -> bool {
         self.infer_expr_type(expr)
             .is_some_and(|t| self.type_owns_container(&t))
@@ -776,6 +790,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// รายงาน `E0204` เมื่อพยายามโอน container ออกจากพารามิเตอร์ `let` หรือ `inout`
     fn emit_move_out_of_borrowed_param(&mut self, name: &str, is_inout: bool, span: &Span) {
         let (kind, mode) = if is_inout {
             ("cannot_move_inout_param", "inout")
@@ -810,6 +825,7 @@ impl OwnershipVerifier {
             .then_some(root)
     }
 
+    /// รายงาน `E0204` เมื่อพยายามย้าย container ออกจากชื่อที่ `match` แกะออกมา
     fn emit_move_out_of_match_payload(&mut self, name: &str, span: &Span) {
         self.emit_with_edit(
             "E0204",
@@ -863,6 +879,7 @@ impl OwnershipVerifier {
     ///
     /// รากต้องเป็นตัวแปรที่ฟังก์ชันนี้เป็นเจ้าของ และฟิลด์ต้องแทนสถานะ "ย้ายออกแล้ว" ด้วย null ได้ทั้งหมด
     fn movable_field_root<'e>(&self, expr: &'e Expr) -> Option<&'e str> {
+        /// ไล่หาตัวแปรรากจากสาย `a.b.c`
         fn root(expr: &Expr) -> Option<&str> {
             match &expr.kind {
                 ExprKind::Ident(name) => Some(name),
@@ -879,6 +896,7 @@ impl OwnershipVerifier {
         (!var.is_inout_param && !var.is_let_param && self.is_nullable_owned(&ty)).then_some(name)
     }
 
+    /// ตรวจว่าฟิลด์ที่ถือ container แทนสถานะ "ย้ายออกแล้ว" ด้วยค่า null ได้ทุกตัว
     fn is_nullable_owned(&self, ty: &Type) -> bool {
         match ty {
             Type::Vec(_) | Type::Map { .. } | Type::SlotMap(_) => true,
@@ -898,6 +916,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// รายงาน `E0204` สำหรับการ `move` เฉพาะบางฟิลด์ สมาชิก หรือผ่าน pointer
     fn emit_partial_move(&mut self, expr: &Expr) {
         self.emit_with_edit(
             "E0204",
@@ -946,6 +965,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// นำผลของ `defer_moves` ภายในลูปปัจจุบันมาทำเครื่องหมาย `Moved` ก่อน `break`/`continue`
     fn apply_loop_defer_moves(&mut self) {
         if let Some(depth) = self.loop_frames.last().map(|f| f.scope_depth) {
             self.apply_defer_moves_down_to(depth);
@@ -961,6 +981,7 @@ impl OwnershipVerifier {
         self.scopes.append(&mut inner_scopes);
     }
 
+    /// ตรวจทุกแขนงของ `if`/`else if`/`else` แล้ว join สถานะ `MoveState`/taint/`sources`
     fn check_if(&mut self, if_stmt: &IfStmt) -> bool {
         self.check_expr(&if_stmt.cond);
         let before = self.scopes.clone();
@@ -997,6 +1018,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// ตรวจคำสั่ง `match` พร้อมคุ้มครองค่าต้นทางและสืบทอด region/taint เข้าตัวแปรในแต่ละแขน (`D-028`)
     fn check_match(&mut self, m: &MatchStmt) -> bool {
         let value = &m.scrutinee;
         self.check_expr(value);
@@ -1095,6 +1117,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// ตรวจลูป `for` ทั้ง 3 รูปแบบโดยส่งต่อไปยัง `check_for_parts`
     fn check_for(&mut self, for_stmt: &ForStmt) {
         match for_stmt {
             ForStmt::Infinite { body, span } => {
@@ -1127,6 +1150,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// ตรวจลูปแบบ fixpoint จนกว่าข้อมูลอายุและ taint จากท้ายรอบจะไม่เปลี่ยนต้นรอบอีก (`BUG-028`)
     fn check_for_parts(
         &mut self,
         _unused_init: Option<&Stmt>,
@@ -1234,6 +1258,7 @@ impl OwnershipVerifier {
         changed
     }
 
+    /// เก็บรายชื่อตัวแปรนอกลูปที่ยัง `Live` อยู่ก่อนเข้า body เพื่อตรวจ move ในลูปตอน back-edge
     fn collect_live_outer_vars(&self, span: &Span) -> Vec<(String, Span)> {
         let mut out = Vec::new();
         for scope in &self.scopes {
@@ -1246,6 +1271,7 @@ impl OwnershipVerifier {
         out
     }
 
+    /// ยิง `E0208` หากตัวแปรนอกลูปถูก `move` ในลูปโดยไม่ได้กำหนดค่าใหม่ให้ครบทุกรอบ
     fn check_loop_back_edge(&mut self, pre_live_outer: &[(String, Span)]) {
         for (name, loop_span) in pre_live_outer {
             let moved_span = self
@@ -1271,6 +1297,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// รวมสถานะ ownership ข้ามหลายเส้นทางแบบ conservative (`MoveState::join`, OR taint, union `sources`)
     fn join_snapshots(snaps: &[ScopeSnapshot]) -> ScopeSnapshot {
         let Some(first) = snaps.first() else {
             return Vec::new();
@@ -1290,6 +1317,7 @@ impl OwnershipVerifier {
         out
     }
 
+    /// ตรวจว่าทุกตัวแปรที่ `defer` อ่านยัง `Live` อยู่เมื่อออกจาก scope ตั้งแต่ระดับ `start_idx`
     fn check_defer_reads_down_to(&mut self, start_idx: usize) {
         let snapshot: Vec<(String, Span)> = self
             .defer_reads
@@ -1302,6 +1330,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// ตรวจว่าตัวแปร `name` ยังอยู่ในสถานะ `Live` และยิง `E0208` หากถูก `move` ไปแล้ว
     fn check_var_live(&mut self, name: &str, use_span: &Span) {
         let Some(var) = self.lookup_var(name) else {
             return;
@@ -1335,6 +1364,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// ตรวจความมีชีวิตของตำแหน่งที่ถูกอ่านค่า (`x`, `x.f`, `*p`)
     fn check_place_read(&mut self, expr: &Expr) {
         match &expr.kind {
             ExprKind::Ident(name) => self.check_var_live(name, &expr.span),
@@ -1344,6 +1374,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// เดินตรวจ ownership, taint และ escape ภายใน expression
     fn check_expr(&mut self, expr: &Expr) {
         match &expr.kind {
             ExprKind::IntLit(_)
@@ -1475,6 +1506,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// ตรวจจุดเรียกฟังก์ชัน/เมธอด: โหมดพารามิเตอร์, region/ref escape, taint, `inout` store และ Exclusivity O(n)
     fn check_call(&mut self, callee: &Expr, args: &[CallArg]) {
         if let ExprKind::Field { base, name } = &callee.kind {
             if self.std_module_alias(base).is_some() {
@@ -1988,6 +2020,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// แปลงตำแหน่งที่เข้าถึง (`x`, `x.f`, `s[i]`, `s[a:b]`, `*p`) เป็น `AccessPath` สำหรับตรวจ Exclusivity
     fn extract_place_path(expr: &Expr) -> Option<AccessPath> {
         match &expr.kind {
             ExprKind::Ident(name) => Some(AccessPath {
@@ -2012,6 +2045,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// เก็บทุก `AccessPath` ที่ถูกเข้าถึงภายใน expression ของอาร์กิวเมนต์
     fn collect_access_paths(
         expr: &Expr,
         arg_idx: usize,
@@ -2085,12 +2119,14 @@ impl OwnershipVerifier {
         }
     }
 
+    /// เก็บรายชื่อตัวแปรทั้งหมดที่ถูกอ่านในบล็อก (ใช้ตรวจการอ่านภายใน `defer`)
     fn collect_block_reads(block: &Block, out: &mut Vec<(String, Span)>) {
         for stmt in &block.stmts {
             Self::collect_stmt_reads(stmt, out);
         }
     }
 
+    /// เก็บรายชื่อตัวแปรที่ถูกอ่านในเงื่อนไขและทุกแขนงของ `if`
     fn collect_if_reads(if_stmt: &IfStmt, out: &mut Vec<(String, Span)>) {
         Self::collect_expr_reads(&if_stmt.cond, out);
         Self::collect_block_reads(&if_stmt.then_block, out);
@@ -2165,6 +2201,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// เก็บรายชื่อตัวแปรที่ถูกอ่านภายใน expression (รวม receiver ของเมธอด)
     fn collect_expr_reads(expr: &Expr, out: &mut Vec<(String, Span)>) {
         match &expr.kind {
             ExprKind::Ident(name) => out.push((name.clone(), expr.span.clone())),
@@ -2224,6 +2261,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// แปลง `TypeExpr` เป็น `Type` แบบอ่านอย่างเดียวโดยไม่แก้ตารางชนิด
     fn resolve_type_readonly(&self, ty_expr: &TypeExpr) -> Option<Type> {
         match &ty_expr.kind {
             TypeKind::Named(name) => {
@@ -2293,6 +2331,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// อนุมานชนิดของ expression แบบอ่านอย่างเดียวเพื่อใช้ใน Stage 2 ownership/provenance
     fn infer_expr_type(&self, expr: &Expr) -> Option<Type> {
         match &expr.kind {
             ExprKind::IntLit(_) | ExprKind::UnitLit { .. } => Some(Type::I64),
@@ -2636,10 +2675,12 @@ impl OwnershipVerifier {
         }
     }
 
+    /// รวมเซตที่มา (`Sources`) ของอาร์กิวเมนต์ทั้งหมดในจุดเรียก
     fn args_sources(&self, args: &[CallArg]) -> Sources {
         self.union_sources(args.iter().map(|a| &a.expr))
     }
 
+    /// รวมเซตที่มา (`Sources`) ของรายการ expression
     fn union_sources<'e>(&self, exprs: impl Iterator<Item = &'e Expr>) -> Sources {
         let mut out = Sources::default();
         for expr in exprs {
@@ -2648,6 +2689,7 @@ impl OwnershipVerifier {
         out
     }
 
+    /// คำนวณที่มา (`Sources`) ดิบของ expression ก่อนกรองด้วยคุณสมบัติ `shares_ref_memory`
     fn raw_sources(&self, expr: &Expr) -> Sources {
         match &expr.kind {
             ExprKind::Ident(name) => self
@@ -2722,6 +2764,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// คำนวณที่มา (`Sources`) ของผลลัพธ์จากจุดเรียก built-in, std และฟังก์ชันผู้ใช้
     fn call_sources(&self, call: &Expr, callee: &Expr, args: &[CallArg]) -> Sources {
         match &callee.kind {
             ExprKind::Ident(name) => match name.as_str() {
@@ -2830,6 +2873,7 @@ impl OwnershipVerifier {
         known.then_some(stored)
     }
 
+    /// ตรวจว่า expression มีชนิดเป็น raw pointer (`*const T` หรือ `*mut T`)
     fn is_pointer_expr(&self, expr: &Expr) -> bool {
         matches!(
             self.infer_expr_type(expr),
@@ -2851,6 +2895,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// กำหนดเซตที่มา (`Sources`) ให้ตัวแปร `name` หลังเติมชนิดและกรองสถานะหน่วยความจำ
     fn set_sources(&mut self, name: &str, sources: Sources) {
         let ty = self.lookup_var(name).and_then(|v| v.ty.clone());
         let sources = sources.typed(ty.as_ref());
@@ -2985,6 +3030,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// อัปเดตทุกตัวแปรที่ตรงเงื่อนไข `select` ในทุก scope ด้วยฟังก์ชัน `update`
     fn update_vars(
         &mut self,
         select: impl Fn(&Self, Option<&Type>) -> bool,
@@ -3167,6 +3213,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// คืนชื่อโหมดพารามิเตอร์เป็นสตริงตัวพิมพ์เล็กสำหรับข้อความ diagnostic
     const fn mode_name(mode: ParamMode) -> &'static str {
         match mode {
             ParamMode::Let => "let",
@@ -3175,6 +3222,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// สร้างข้อความย่อของ expression (`x` หรือ `x.f`) สำหรับใส่ใน `suggested_edits`
     fn expr_snippet(expr: &Expr) -> String {
         match &expr.kind {
             ExprKind::Ident(name) => name.clone(),
@@ -3183,6 +3231,7 @@ impl OwnershipVerifier {
         }
     }
 
+    /// ตัดเครื่องหมาย `&` ด้านหน้าออกจากข้อความย่อเพื่อใช้ในข้อเสนอแก้ไข
     fn strip_addr_of_snippet(expr: &Expr) -> String {
         match &expr.kind {
             ExprKind::Unary {

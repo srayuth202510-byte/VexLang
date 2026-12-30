@@ -34,6 +34,7 @@ pub struct ExecutionTrace {
 }
 
 #[derive(Clone, Copy)]
+/// ช่องเก็บ trace event 1 รายการใน fixed ring buffer (metadata เท่านั้นตาม `INH-002`)
 struct TraceSlot {
     kind: u8,
     func_ptr: usize,
@@ -46,6 +47,7 @@ struct TraceSlot {
 }
 
 impl TraceSlot {
+    /// สร้างช่อง trace ว่างสำหรับเริ่มต้น buffer
     const fn empty() -> Self {
         Self {
             kind: 0,
@@ -60,6 +62,7 @@ impl TraceSlot {
     }
 }
 
+/// Thread-local bounded ring buffer ขนาด 256 รายการสำหรับ IR-level execution trace (`D-021`)
 struct TraceRingBuffer {
     slots: [TraceSlot; TRACE_RING_CAPACITY],
     head: usize,
@@ -68,6 +71,7 @@ struct TraceRingBuffer {
 }
 
 impl TraceRingBuffer {
+    /// สร้าง ring buffer ว่างที่ยังไม่เคยมี event ถูกทิ้ง
     const fn new() -> Self {
         Self {
             slots: [TraceSlot::empty(); TRACE_RING_CAPACITY],
@@ -79,6 +83,7 @@ impl TraceRingBuffer {
 }
 
 #[derive(Clone, Copy)]
+/// เฟรมตำแหน่งของจุดสร้าง `Err` หรือจุดส่งต่อ `?` (ไม่เก็บ payload ตาม `INH-002`)
 struct ErrTraceFrame {
     file_ptr: usize,
     file_len: u64,
@@ -89,6 +94,7 @@ struct ErrTraceFrame {
 }
 
 impl ErrTraceFrame {
+    /// สร้างเฟรมว่างสำหรับเริ่มต้น `ErrTraceBuffer`
     const fn empty() -> Self {
         Self {
             file_ptr: 0,
@@ -100,6 +106,7 @@ impl ErrTraceFrame {
     }
 }
 
+/// Fixed stack/TLS ring buffer 16 เฟรม: ปักหมุด `origin` (`Err`) ไว้ที่ slot 0 และเก็บเฟรม `?` ล่าสุด 15 ช่อง (`BUG-005`)
 struct ErrTraceBuffer {
     has_origin: bool,
     origin: ErrTraceFrame,
@@ -110,6 +117,7 @@ struct ErrTraceBuffer {
 }
 
 impl ErrTraceBuffer {
+    /// สร้าง `ErrTraceBuffer` ว่าง
     const fn new() -> Self {
         Self {
             has_origin: false,
@@ -517,6 +525,7 @@ struct DbgSite {
     ty_len: u64,
 }
 
+/// พิมพ์ผลลัพธ์ของ `dbg(expr)` 1 บรรทัดลง stderr พร้อมตำแหน่ง `file:line:col`
 fn write_dbg_line(site: DbgSite, val_display: &str) {
     // SAFETY: ชื่อไฟล์ ป้ายนิพจน์ และชื่อชนิดมาจาก static rodata ที่โมดูลนี้สร้างเอง
     let (file, label, ty_name) = unsafe {
@@ -732,6 +741,7 @@ struct JitArena {
     zero_on_free: bool,
 }
 
+/// ข้อมูลเมตาของ `@arena` สำหรับพ่น `--trace-arena` JSON line ลง stderr (ไม่แตะ payload ตาม `INH-002`)
 struct ArenaTraceMeta<'a> {
     event: &'static str,
     region_id: u32,
@@ -749,6 +759,7 @@ pub(crate) fn set_trace_arena(enabled: bool) {
     TRACE_ARENA.with(|flag| flag.set(enabled));
 }
 
+/// พ่นข้อมูลการใช้หน่วยความจำของ `@arena` ลง stderr เมื่อเปิด `--trace-arena`
 fn emit_arena_trace(meta: ArenaTraceMeta<'_>) {
     if !TRACE_ARENA.with(Cell::get) {
         return;
@@ -770,6 +781,7 @@ fn emit_arena_trace(meta: ArenaTraceMeta<'_>) {
     let _ = stderr.flush();
 }
 
+/// ล้างหน่วยความจำเป็นศูนย์ด้วย `write_volatile` เพื่อกัน optimizer ลบทิ้ง (`zero_on_free`)
 fn volatile_zero_wipe(buf: &mut [u8], len: usize) {
     let end = len.min(buf.len());
     for byte in &mut buf[..end] {
@@ -781,6 +793,7 @@ fn volatile_zero_wipe(buf: &mut [u8], len: usize) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// ปัดค่า `off` ขึ้นให้หารด้วย `align` ลงตัว (คืน `None` เมื่อ overflow)
 fn align_up_u64(off: u64, align: u64) -> Option<u64> {
     let a = align.max(1);
     let rem = off % a;
@@ -1068,6 +1081,7 @@ pub(crate) extern "C" fn vex_arena_exit_jit(
 }
 
 #[derive(Clone)]
+/// ตำแหน่งไฟล์:บรรทัด:คอลัมน์ ที่สร้างหรือลบ slot ใน `SlotMap[T]` สำหรับ stale-handle diagnostics
 struct SlotOrigin {
     file: String,
     line: u32,
@@ -1075,6 +1089,7 @@ struct SlotOrigin {
 }
 
 impl SlotOrigin {
+    /// สร้างข้อมูลตำแหน่งว่าง
     const fn empty() -> Self {
         Self {
             file: String::new(),
@@ -1083,6 +1098,7 @@ impl SlotOrigin {
         }
     }
 
+    /// จัดรูปแบบตำแหน่ง origin เป็น `file:line:col` (หรือ `<unknown>` หากไม่ทราบ)
     fn display(&self) -> String {
         if self.file.is_empty() {
             "<unknown>".to_string()
@@ -1092,6 +1108,7 @@ impl SlotOrigin {
     }
 }
 
+/// ข้อมูลเมตาประจำแต่ละ slot ของ `SlotMap[T]` (generation, สถานะ live, และ origin สร้าง/ลบ)
 struct SlotMeta {
     occupied: bool,
     generation: u32,
@@ -1126,6 +1143,7 @@ pub(crate) fn cleanup_leaked_slotmaps() {
     }
 }
 
+/// เพิ่มเลข generation ของ slot โดยไม่ให้กลับไปเป็น 0 (0 สงวนไว้สำหรับ handle ว่าง/invalid)
 fn next_generation(cur: u32) -> u32 {
     let next = cur.wrapping_add(1);
     if next == 0 { 1 } else { next }
@@ -1564,6 +1582,7 @@ pub(crate) extern "C" fn vex_text_from_utf8_jit(
 /// พิมพ์ตัวเลข/`bool` (`D-029`, `D-031`); `kind`: 0 = unsigned, 1 = signed, 2 = bool, 3 = `f64`, 4 = `f32`
 /// (ทศนิยมส่งมาเป็นบิตของ `f64` เสมอ)
 pub(crate) extern "C" fn vex_io_print_scalar_jit(bits: u64, kind: u8, to_stderr: u8) {
+    /// เขียนข้อความออก `out` โดยรายงาน `E0910` ผ่าน `record_panic` แทน panic ของ Rust เมื่อเขียนล้มเหลว
     fn put(out: &mut dyn std::io::Write, text: &str) {
         let _ = out.write_all(text.as_bytes());
         let _ = out.flush();
@@ -1879,6 +1898,7 @@ pub(crate) extern "C" fn vex_map_new_jit(
     raw.cast::<u8>()
 }
 
+/// อ่าน byte slice ของ key จาก pointer สำหรับ lookup/insert ใน `JitMap`
 fn read_map_key_bytes(m: &JitMap, key_ptr: *const u8) -> Vec<u8> {
     if m.key_is_str {
         // SAFETY: key_ptr ชี้ไปยัง `{ ptr: u64, len: u64 }` บน stack ของผู้เรียก

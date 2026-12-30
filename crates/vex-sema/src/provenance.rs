@@ -25,6 +25,7 @@ pub(crate) const UNKNOWN: &str = "memory of unknown origin";
 /// รากของ `os.args()` ซึ่งเป็นอาร์เรย์ชุดเดียวตลอดโปรแกรม
 pub(crate) const OS_ARGS: &str = "os.args()";
 
+/// ขั้นตอนการเดินเข้าสู่ตำแหน่งย่อยจากราก (`x[i]` / `*x` หรือ `x.field`)
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Step {
     /// ค่าที่อ่านออกมาจากหน่วยความจำ (`x[i]`, `*x`)
@@ -32,6 +33,7 @@ pub(crate) enum Step {
     Field(String),
 }
 
+/// แหล่งที่มาหนึ่งรายการของค่า พร้อมความลึก `skip`, เส้นทาง `path`, และอายุ `reach`
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Source {
     /// ต้องอ่านผ่านหน่วยความจำอีกกี่ชั้นจึงจะถึงค่านี้ (`n[0] = b` ทำให้ `n` มี `b` ที่ชั้น 1)
@@ -49,10 +51,12 @@ pub(crate) struct Source {
     ty: Option<Type>,
 }
 
+/// เซตของที่มาที่เป็นไปได้ทั้งหมดของค่าหนึ่งค่า
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Sources(BTreeSet<Source>);
 
 impl Sources {
+    /// สร้างเซตที่มีรากเดียวตามชื่อ ชนิด สถานะความเป็นหน่วยความจำ และอายุ `reach`
     pub(crate) fn root(name: &str, ty: Option<Type>, memory: bool, reach: Reach) -> Self {
         Self(BTreeSet::from([Source {
             skip: 0,
@@ -65,6 +69,7 @@ impl Sources {
         }]))
     }
 
+    /// ที่มาแบบไม่รู้แหล่งกำเนิด (fail-closed: ถือว่าอยู่ตลอดโปรแกรมตาม `P1`)
     pub(crate) fn unknown() -> Self {
         Self::root(UNKNOWN, None, true, 0)
     }
@@ -74,10 +79,12 @@ impl Sources {
         Self::root(&format!("&{depth}:{name}"), ty, true, depth + 1)
     }
 
+    /// แปลงทุกรายการ `Source` ในเซตด้วยฟังก์ชัน `f`
     fn map(self, f: impl FnMut(Source) -> Source) -> Self {
         Self(self.0.into_iter().map(f).collect())
     }
 
+    /// คืน iterator ไล่ดูทุกรายการ `Source` ในเซต
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Source> {
         self.0.iter()
     }
@@ -235,6 +242,7 @@ impl Source {
         self.root.starts_with('#')
     }
 
+    /// ต่อ `step` เข้ากับเส้นทาง (หากยาวถึง `MAX_STEPS` จะตั้ง `vague = true` เพื่อให้จบในลูป)
     fn push(mut self, step: Step, ty: Option<&Type>) -> Self {
         self.ty = ty.cloned();
         if self.path.len() < MAX_STEPS {

@@ -11,6 +11,7 @@ pub(crate) struct ScalarText {
 }
 
 impl ScalarText {
+    /// สร้างบัฟเฟอร์ข้อความว่างบน stack
     const fn new() -> Self {
         Self {
             buf: [0; 40],
@@ -18,6 +19,7 @@ impl ScalarText {
         }
     }
 
+    /// คืนเนื้อหาที่เขียนแล้วเป็น `&str`
     pub(crate) fn as_str(&self) -> &str {
         self.buf
             .get(..self.len)
@@ -27,6 +29,7 @@ impl ScalarText {
 }
 
 impl Write for ScalarText {
+    /// เขียนสตริงต่อท้ายบัฟเฟอร์คงที่ (คืน `Err` หากเกินขนาด 40 ไบต์)
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         let end = self.len + s.len();
         let dst = self.buf.get_mut(self.len..end).ok_or(std::fmt::Error)?;
@@ -57,6 +60,7 @@ pub(crate) fn format_float(val: f64, single: bool) -> ScalarText {
     out
 }
 
+/// เขียนทศนิยมตามรูปแบบ `D-031`: สั้นที่สุดที่อ่านกลับได้ค่าเดิม มีจุดเสมอ และใช้ `e±XX` นอกช่วง `[1e-4, 1e16)`
 fn write_float(out: &mut ScalarText, val: f64, single: bool) -> std::fmt::Result {
     if val.is_nan() {
         return out.write_str("NaN");

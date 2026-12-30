@@ -22,6 +22,7 @@ pub struct TestRunOutcome {
     pub trace: Option<runtime::ExecutionTrace>,
 }
 
+/// ผูกสัญลักษณ์ runtime ฝั่ง Rust (`__vex_*`) เข้ากับ `JITBuilder` ก่อน compile โมดูล
 fn register_jit_symbols(builder: &mut JITBuilder) {
     builder.symbol("__vex_panic", runtime::vex_panic_jit as *const u8);
     builder.symbol("__vex_panicked", runtime::vex_panicked as *const u8);
@@ -150,6 +151,7 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
     builder.symbol("__vex_map_free", runtime::vex_map_free_jit as *const u8);
 }
 
+/// สร้าง `JITBuilder` ของ host ISA ตามระดับ optimization ของ `ir.profile()`
 fn new_jit_builder(ir: &IrModule<Verified>) -> Result<JITBuilder, Box<Diagnostic>> {
     let mut flag_builder = settings::builder();
     let opt_level = match ir.profile() {
@@ -315,6 +317,7 @@ pub(crate) fn run_jit_test_fn_with_trace(
     })
 }
 
+/// lower `IrModule<Verified>` ลง `JITModule` และสร้าง wrapper `__vex_entry` สำหรับ `main`
 fn build_jit_module(ir: &IrModule<Verified>) -> Result<(JITModule, ClFuncId), Box<Diagnostic>> {
     let main_fn = find_main_func(ir)?;
     let main_ret = main_fn.ret;

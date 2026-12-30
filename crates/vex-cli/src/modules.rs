@@ -13,6 +13,7 @@ use crate::manifest::Manifest;
 const EXIT_COMPILE_ERROR: u8 = 1;
 const EXIT_SOFTWARE: u8 = 70;
 
+/// สร้าง `Diagnostic` ระดับ Error สำหรับข้อผิดพลาดในการ resolve หรือโหลดโมดูล
 fn mod_err(
     code: &'static str,
     kind: &'static str,
@@ -31,6 +32,7 @@ fn mod_err(
     }
 }
 
+/// ดึงชื่อ alias ของโมดูลจาก segment สุดท้ายของ `import_path` (ตัด `.vex` ออกถ้ามี)
 fn import_alias(import_path: &str) -> Option<&str> {
     let seg = import_path.rsplit('/').next()?;
     let trimmed = seg.strip_suffix(".vex").unwrap_or(seg);
@@ -70,6 +72,7 @@ fn validate_import_path(import_path: &str) -> Result<(), (&'static str, &'static
     Ok(())
 }
 
+/// หา canonical path ของ dependency root ที่ครอบคลุมไฟล์ปัจจุบันอยู่ (ถ้ามี)
 fn find_containing_dep_root(file: &Path, manifest: Option<&Manifest>) -> Option<PathBuf> {
     let m = manifest?;
     for dep_path in m.dependencies.values() {
@@ -97,6 +100,7 @@ fn verify_module_path(
     }
 }
 
+/// ยืนยันว่าไฟล์โมดูลหลัง canonicalize ยังอยู่ภายในโฟลเดอร์ dependency และไม่เข้า `target/` หรือ hidden dir
 fn verify_dep_containment(
     target_canon: &Path,
     dep_root: &Path,
@@ -130,6 +134,7 @@ fn verify_dep_containment(
     Ok(())
 }
 
+/// ค้นหาไฟล์โมดูลที่ไม่ใช่ `std/*` จาก dependency ใน `vex.toml` ก่อน แล้วจึงหาแบบ relative กับไฟล์ปัจจุบัน
 fn resolve_non_std_path(
     current_file: &Path,
     import_path: &str,
@@ -187,6 +192,7 @@ fn resolve_non_std_path(
     }
 }
 
+/// จัดข้อความแสดงห่วงโซ่การ import เป็นวงจร (เช่น `a.vex -> b.vex -> a.vex`) สำหรับ `E0230`
 fn format_cycle_chain(visiting: &[PathBuf], target: &Path) -> String {
     let start = visiting.iter().position(|p| p == target).unwrap_or(0);
     let mut parts: Vec<String> = visiting[start..]
@@ -206,6 +212,7 @@ fn format_cycle_chain(visiting: &[PathBuf], target: &Path) -> String {
     parts.join(" -> ")
 }
 
+/// ตัวโหลดโมดูลแบบ DFS ที่จำ `visiting` เพื่อดัก cycle และ `loaded_ids` เพื่อไม่โหลดซ้ำ
 struct Loader<'a> {
     manifest: Option<&'a Manifest>,
     visiting: Vec<PathBuf>,
@@ -215,6 +222,7 @@ struct Loader<'a> {
 }
 
 impl<'a> Loader<'a> {
+    /// โหลดและตรวจสอบไฟล์โมดูลหนึ่งไฟล์พร้อมไล่โหลด import ทั้งหมดแบบ recursive
     fn visit(
         &mut self,
         canon_path: PathBuf,
@@ -437,6 +445,7 @@ pub struct ModuleGraphData {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// สร้างชื่อโหนดโมดูลแบบ relative path เพื่อแยกไฟล์ชื่อเดียวกันจากคนละโฟลเดอร์ (`BUG-014`)
 fn node_label(path: &Path, base_dir: &Path) -> String {
     if let Ok(rel) = path.strip_prefix(base_dir) {
         let parts: Vec<String> = rel
@@ -453,6 +462,7 @@ fn node_label(path: &Path, base_dir: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// ตัวรวบรวมโหนด ขอบ และวงจรของ module dependency graph สำหรับ `vex graph`
 struct GraphCollector<'a> {
     manifest: Option<&'a Manifest>,
     base_dir: &'a Path,
@@ -464,6 +474,7 @@ struct GraphCollector<'a> {
 }
 
 impl<'a> GraphCollector<'a> {
+    /// เดินโมดูลแบบ DFS เพื่อเก็บโหนด เส้นเชื่อม `import` และวงจรทั้งหมดโดยไม่หยุดตั้งแต่ข้อผิดพลาดแรก
     fn visit(&mut self, canon_path: PathBuf, display_path: &str) {
         let from_name = node_label(&canon_path, self.base_dir);
         if self.visited.contains(&canon_path) {

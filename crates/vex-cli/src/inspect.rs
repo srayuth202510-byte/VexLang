@@ -18,6 +18,7 @@ use crate::{OutputFormat, load_and_verify_manifest, modules, render_diagnostics}
 
 const EXIT_COMPILE_ERROR: u8 = 1;
 
+/// รายการ dev contract (`requires` / `ensures`) ของฟังก์ชันพร้อมข้อความซอร์สต้นฉบับ
 #[derive(Debug, Clone)]
 struct ContractEntry {
     function: String,
@@ -26,6 +27,7 @@ struct ContractEntry {
     span: Span,
 }
 
+/// รายการจุดที่เกี่ยวข้องกับความปลอดภัย (`unsafe`, `extern "C"`, `zero_on_free`, pointer cast)
 #[derive(Debug, Clone)]
 struct UnsafeEntry {
     kind: &'static str,
@@ -33,12 +35,14 @@ struct UnsafeEntry {
     span: Span,
 }
 
+/// ข้อมูลชื่อและโหมดพารามิเตอร์ (`let` / `inout` / `move`) จาก AST
 #[derive(Debug, Clone)]
 struct ParamMeta {
     name: String,
     mode: &'static str,
 }
 
+/// ข้อมูลเมตาที่รวบรวมจากการเดิน AST เพื่อใช้ประกอบกับ layout ของ `vex-ir`
 #[derive(Default)]
 struct AstMetadata {
     func_pub: BTreeMap<String, bool>,
@@ -49,6 +53,7 @@ struct AstMetadata {
     required_caps: BTreeSet<String>,
 }
 
+/// แปลง `Span` เป็น JSON object มาตรฐาน
 fn span_json(span: &Span) -> String {
     format!(
         "{{\"file\":\"{}\",\"line\":{},\"col\":{},\"byte_start\":{},\"byte_end\":{}}}",
@@ -60,6 +65,7 @@ fn span_json(span: &Span) -> String {
     )
 }
 
+/// แปลง `Span` เป็น JSON object แบบแบนพร้อม `kind` และ `name` สำหรับอาร์เรย์ `spans`
 fn flat_span_json(kind: &str, name: &str, span: &Span) -> String {
     format!(
         "{{\"kind\":\"{}\",\"name\":\"{}\",\"file\":\"{}\",\"line\":{},\"col\":{},\"byte_start\":{},\"byte_end\":{}}}",
@@ -73,6 +79,7 @@ fn flat_span_json(kind: &str, name: &str, span: &Span) -> String {
     )
 }
 
+/// แปลง `ParamMode` เป็นชื่อโหมดตัวพิมพ์เล็กสำหรับรายงาน JSON
 fn param_mode_str(mode: ParamMode) -> &'static str {
     match mode {
         ParamMode::Let => "let",
@@ -81,6 +88,7 @@ fn param_mode_str(mode: ParamMode) -> &'static str {
     }
 }
 
+/// ดึงข้อความซอร์สตามช่วงไบต์ของ `span` พร้อม cache เพื่อไม่ให้อ่านไฟล์เดิมซ้ำ
 fn slice_source_span(span: &Span, cache: &mut BTreeMap<String, String>) -> String {
     if !cache.contains_key(&span.file)
         && let Ok(text) = std::fs::read_to_string(&span.file)
@@ -94,6 +102,7 @@ fn slice_source_span(span: &Span, cache: &mut BTreeMap<String, String>) -> Strin
         .unwrap_or_default()
 }
 
+/// เดิน AST ทั้งโมดูลเพื่อเก็บ visibility, พารามิเตอร์, dev contracts, `unsafe` และ capabilities ที่จำเป็น
 fn collect_metadata(ast: &Ast<Unchecked>) -> AstMetadata {
     let mut meta = AstMetadata::default();
     let mut file_cache = BTreeMap::new();
@@ -165,12 +174,14 @@ fn collect_metadata(ast: &Ast<Unchecked>) -> AstMetadata {
     meta
 }
 
+/// เดินทุกคำสั่งภายในบล็อกเพื่อเก็บรายการ `unsafe` และ capabilities
 fn walk_block(block: &Block, meta: &mut AstMetadata) {
     for stmt in &block.stmts {
         walk_stmt(stmt, meta);
     }
 }
 
+/// เดินคำสั่งหนึ่งคำสั่งและบันทึก `unsafe`, `@arena(..., zero_on_free)` รวมถึง expression ภายใน
 fn walk_stmt(stmt: &Stmt, meta: &mut AstMetadata) {
     match stmt {
         Stmt::ShortVarDecl { value, .. } => walk_expr(value, meta),
@@ -275,6 +286,7 @@ fn walk_stmt(stmt: &Stmt, meta: &mut AstMetadata) {
     }
 }
 
+/// เดิน expression เพื่อบันทึก `unsafe { ... }` expression block และ pointer cast
 fn walk_expr(expr: &Expr, meta: &mut AstMetadata) {
     match &expr.kind {
         ExprKind::IntLit(_)
@@ -338,6 +350,7 @@ fn walk_expr(expr: &Expr, meta: &mut AstMetadata) {
     }
 }
 
+/// บริบทข้อมูลทั้งหมดสำหรับเรนเดอร์ผลลัพธ์ `vex inspect --json`
 struct InspectContext<'a> {
     package: &'a str,
     package_span: &'a Span,
@@ -349,6 +362,7 @@ struct InspectContext<'a> {
     ir: &'a IrModule<Verified>,
 }
 
+/// เรนเดอร์ข้อมูลฟังก์ชัน struct/enum layout, contracts, capabilities และจุด `unsafe` เป็น JSON (`D-020`)
 fn render_inspect_json(ctx: &InspectContext<'_>) -> String {
     let InspectContext {
         package,
@@ -540,6 +554,7 @@ fn render_inspect_json(ctx: &InspectContext<'_>) -> String {
     )
 }
 
+/// เรนเดอร์ผลลัพธ์ `vex inspect` เป็นข้อความอ่านง่าย (รองรับ EN/TH)
 fn render_inspect_text(
     package: &str,
     unsafe_only: bool,

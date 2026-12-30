@@ -26,12 +26,14 @@ const EXIT_COMPILE_ERROR: u8 = 1;
 const EXIT_USAGE: u8 = 64;
 const EXIT_SOFTWARE: u8 = 70;
 
+/// รูปแบบผลลัพธ์ของคำสั่ง CLI (`--format=text|json`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
     Text,
     Json,
 }
 
+/// คำสั่งย่อยทั้งหมดที่ `vex` รองรับ
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     Help,
@@ -48,6 +50,7 @@ enum Command {
 }
 
 impl Command {
+    /// คืนชื่อคำสั่งย่อยเป็นสตริงสำหรับแสดงในข้อความ error และ help
     const fn as_str(self) -> &'static str {
         match self {
             Self::Help => "help",
@@ -65,6 +68,7 @@ impl Command {
     }
 }
 
+/// อาร์กิวเมนต์ที่แยกแล้วจาก command line ทั้งหมด
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliArgs {
     command: Command,
@@ -83,11 +87,13 @@ struct CliArgs {
 }
 
 impl CliArgs {
+    /// คืนไฟล์/โฟลเดอร์อินพุตตัวแรก (ถ้ามี)
     fn first_input(&self) -> Option<&str> {
         self.inputs.first().map(String::as_str)
     }
 }
 
+/// คืนข้อความวิธีใช้งาน `vex` ทั้งหมด
 fn usage_text() -> &'static str {
     "Vex compiler & toolchain (Phase 3)\n\n\
      Usage: vex <command> [file.vex|dir] [options]\n\n\
@@ -118,6 +124,7 @@ fn usage_text() -> &'static str {
        -V, --version        Show version"
 }
 
+/// สร้าง `Box<Diagnostic>` ระดับ CLI โดยไม่ผูก `Span` ปลอม (`span: None` ตาม `P4`)
 fn cli_err(
     code: &'static str,
     kind: &'static str,
@@ -135,6 +142,7 @@ fn cli_err(
     })
 }
 
+/// แยกและตรวจสอบอาร์กิวเมนต์ CLI แบบ fail-closed (`E0001`/`E0002`)
 fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
     if args.is_empty() {
         return Ok(CliArgs {
@@ -330,6 +338,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
     })
 }
 
+/// แปลงรายการ diagnostic เป็นข้อความหรือ JSON ตาม `format` และ `lang`
 fn render_diagnostics(diags: Vec<Diagnostic>, format: OutputFormat, lang: Lang) -> String {
     match format {
         OutputFormat::Json => DiagnosticsReport::from_diagnostics(diags).to_json(lang),
@@ -341,6 +350,7 @@ fn render_diagnostics(diags: Vec<Diagnostic>, format: OutputFormat, lang: Lang) 
     }
 }
 
+/// แปลงรหัส diagnostic เป็น exit code มาตรฐานของ CLI (`E0003` -> 70, อื่นๆ -> 1)
 fn diag_exit_code(diag: &Diagnostic) -> u8 {
     if diag.code == "E0003" {
         EXIT_SOFTWARE
@@ -349,6 +359,7 @@ fn diag_exit_code(diag: &Diagnostic) -> u8 {
     }
 }
 
+/// ค้นหา `vex.toml` และตรวจ/ซิงก์ `vex.lock` ก่อนคอมไพล์ (fail-closed เมื่อใช้ `--locked`)
 fn load_and_verify_manifest(
     start_path: &Path,
     locked: bool,
@@ -388,6 +399,7 @@ fn compile_to_ir(
     lower(typed).map_err(|ds| (EXIT_COMPILE_ERROR, ds))
 }
 
+/// คำนวณชื่อไบนารีปลายทางเริ่มต้นจาก file stem ของซอร์สไฟล์
 fn default_output_path(input: &str) -> PathBuf {
     let stem = Path::new(input)
         .file_stem()
@@ -397,6 +409,7 @@ fn default_output_path(input: &str) -> PathBuf {
     PathBuf::from(stem)
 }
 
+/// ตัวจ่ายคำสั่งหลัก คืน `(exit_code, output, print_to_stdout)`
 fn run_with_args(args: &[String]) -> (u8, String, bool) {
     let parsed = match parse_args(args) {
         Ok(p) => p,
@@ -714,6 +727,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
     }
 }
 
+/// รัน `vex fmt`: จัดรูปแบบทุกไฟล์ให้เสร็จก่อนเขียนจริง (รองรับ `--check` และ `-w`/`--write`)
 fn run_fmt_command(parsed: &CliArgs) -> (u8, String, bool) {
     // อ่านและจัดรูปแบบทุกไฟล์ให้เสร็จก่อนเขียนไฟล์ใดๆ (fail-closed)
     struct FmtFileResult {
@@ -894,6 +908,7 @@ fn run_fmt_command(parsed: &CliArgs) -> (u8, String, bool) {
     (0, out, true)
 }
 
+/// ค้นหาไฟล์ `*_test.vex` ภายใต้ path โดยข้ามโฟลเดอร์ `target` และโฟลเดอร์ซ่อน
 fn discover_test_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::io::Error> {
     if root.is_file() {
         if root
@@ -925,6 +940,7 @@ fn discover_test_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::i
     Ok(())
 }
 
+/// ผลการรันเทสต์ 1 เคสสำหรับรายงาน `vex test --format=json`
 struct TestCaseReport {
     file: String,
     name: String,
@@ -936,6 +952,7 @@ struct TestCaseReport {
     trace: Option<ExecutionTrace>,
 }
 
+/// แปลง execution trace จาก ring buffer เป็น JSON (`INH-002`: มีเฉพาะ metadata)
 fn format_exec_trace_json(trace: &ExecutionTrace) -> String {
     let events_json: Vec<String> = trace
         .events
@@ -959,6 +976,7 @@ fn format_exec_trace_json(trace: &ExecutionTrace) -> String {
     )
 }
 
+/// สรุปผลการรันชุดเทสต์ทั้งหมดสำหรับเรนเดอร์ JSON ตามสัญญา Positive Evidence (`D-013`)
 struct TestSuiteSummary<'a> {
     ok: bool,
     tests_discovered: usize,
@@ -970,6 +988,7 @@ struct TestSuiteSummary<'a> {
     diags: &'a [Diagnostic],
 }
 
+/// เรนเดอร์รายงานชุดเทสต์เป็น JSON ตาม schema คงที่ของ `D-013`/`D-021`
 fn render_test_json(summary: &TestSuiteSummary<'_>, lang: Lang) -> String {
     let mut cases_json = Vec::with_capacity(summary.cases.len());
     for c in summary.cases {
@@ -1015,6 +1034,7 @@ fn render_test_json(summary: &TestSuiteSummary<'_>, lang: Lang) -> String {
     )
 }
 
+/// รันไฟล์ `*_test.vex` ทั้งหมดผ่าน JIT พร้อมบังคับ Positive Evidence (`0 tests ran` = `E0920`)
 fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
     let target = parsed.first_input().unwrap_or(".");
     if parsed.locked
@@ -1254,6 +1274,7 @@ fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
     (exit_code, out, to_stdout)
 }
 
+/// จุดเริ่มต้นโปรแกรม CLI `vex`
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (code, output, to_stdout) = run_with_args(&args);
