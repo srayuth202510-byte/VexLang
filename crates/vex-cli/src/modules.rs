@@ -2,7 +2,7 @@
 //! Filesystem module resolver และ circular import detector (`E0230`) (`D-018`)
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use vex_diag::{Diagnostic, Severity};
 use vex_lexer::tokenize_bytes;
 use vex_parser::{Ast, Unchecked, parse};
@@ -41,11 +41,86 @@ fn import_alias(import_path: &str) -> Option<&str> {
     }
 }
 
+/// ตรวจว่า non-`std/` import path ไม่หลุดขอบเขตเดียวกับ `vex.lock` (`BUG-010` / `D-054`)
+fn validate_import_path(import_path: &str) -> Result<(), (&'static str, &'static str)> {
+    if import_path.is_empty()
+        || import_path.starts_with('/')
+        || import_path.contains('\\')
+        || import_path.contains('\0')
+    {
+        return Err((
+            "invalid import path (must be a clean relative path)",
+            "import path ไม่ถูกต้อง (ต้องเป็น relative path ที่ปลอดภัย)",
+        ));
+    }
+    for seg in import_path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err((
+                "invalid import path segment (empty, `.`, or `..` is forbidden)",
+                "พบ segment ต้องห้ามใน import path (ห้ามว่าง, `.`, หรือ `..`)",
+            ));
+        }
+        if seg == "target" || seg.starts_with('.') {
+            return Err((
+                "importing from `target/` or hidden directories is forbidden",
+                "ไม่อนุญาตให้ import จาก `target/` หรือโฟลเดอร์ที่ซ่อน (ขึ้นต้นด้วย `.`)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn find_containing_dep_root(file: &Path, manifest: Option<&Manifest>) -> Option<PathBuf> {
+    let m = manifest?;
+    for dep_path in m.dependencies.values() {
+        if let Ok(dep_canon) = std::fs::canonicalize(dep_path)
+            && dep_canon.is_dir()
+            && file.starts_with(&dep_canon)
+        {
+            return Some(dep_canon);
+        }
+    }
+    None
+}
+
+fn verify_dep_containment(
+    target_canon: &Path,
+    dep_root: &Path,
+) -> Result<(), (&'static str, &'static str)> {
+    let Ok(root_canon) = std::fs::canonicalize(dep_root) else {
+        return Err((
+            "failed to canonicalize dependency root",
+            "ไม่สามารถ canonicalize โฟลเดอร์ dependency ได้",
+        ));
+    };
+    if !root_canon.is_dir() {
+        return Ok(());
+    }
+    let Ok(rel) = target_canon.strip_prefix(&root_canon) else {
+        return Err((
+            "imported module escapes dependency root directory",
+            "โมดูลที่นำเข้าหลุดออกนอกขอบเขตโฟลเดอร์ dependency",
+        ));
+    };
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            let s = seg.to_string_lossy();
+            if s == "target" || s.starts_with('.') {
+                return Err((
+                    "imported module resolves into `target/` or a hidden directory inside dependency",
+                    "โมดูลที่นำเข้าชี้เข้าไปใน `target/` หรือโฟลเดอร์ซ่อนภายใน dependency",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn resolve_non_std_path(
     current_file: &Path,
     import_path: &str,
     manifest: Option<&Manifest>,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, Option<PathBuf>)> {
     // 1. ตรวจ dependency จาก `vex.toml` ก่อน
     if let Some(m) = manifest {
         let (first, rest) = match import_path.split_once('/') {
@@ -60,10 +135,10 @@ fn resolve_non_std_path(
                     dep_path.join(format!("{rest_path}.vex"))
                 };
                 if candidate.is_file() {
-                    return Some(candidate);
+                    return Some((candidate, Some(dep_path.clone())));
                 }
             } else if dep_path.is_file() {
-                return Some(dep_path.clone());
+                return Some((dep_path.clone(), Some(dep_path.clone())));
             } else {
                 let candidates = [
                     dep_path.join(format!("{first}.vex")),
@@ -73,7 +148,7 @@ fn resolve_non_std_path(
                 ];
                 for c in candidates {
                     if c.is_file() {
-                        return Some(c);
+                        return Some((c, Some(dep_path.clone())));
                     }
                 }
             }
@@ -91,7 +166,8 @@ fn resolve_non_std_path(
         parent.join(format!("{import_path}.vex"))
     };
     if candidate.is_file() {
-        Some(candidate)
+        let containing_dep = find_containing_dep_root(current_file, manifest);
+        Some((candidate, containing_dep))
     } else {
         None
     }
@@ -196,7 +272,21 @@ impl<'a> Loader<'a> {
                 continue;
             }
 
-            let Some(target_path) = resolve_non_std_path(&canon_path, &imp.path, self.manifest)
+            if let Err((msg_en, msg_th)) = validate_import_path(&imp.path) {
+                return Err((
+                    EXIT_COMPILE_ERROR,
+                    vec![mod_err(
+                        "E0201",
+                        "invalid_import",
+                        Some(imp.span.clone()),
+                        format!("invalid import `{}`: {msg_en}", imp.path),
+                        format!("import `{}` ไม่ถูกต้อง: {msg_th}", imp.path),
+                    )],
+                ));
+            }
+
+            let Some((target_path, dep_root)) =
+                resolve_non_std_path(&canon_path, &imp.path, self.manifest)
             else {
                 return Err((
                     EXIT_COMPILE_ERROR,
@@ -221,6 +311,20 @@ impl<'a> Loader<'a> {
                     )],
                 )
             })?;
+            if let Some(root) = dep_root
+                && let Err((msg_en, msg_th)) = verify_dep_containment(&target_canon, &root)
+            {
+                return Err((
+                    EXIT_COMPILE_ERROR,
+                    vec![mod_err(
+                        "E0201",
+                        "invalid_import",
+                        Some(imp.span.clone()),
+                        format!("invalid import `{}`: {msg_en}", imp.path),
+                        format!("import `{}` ไม่ถูกต้อง: {msg_th}", imp.path),
+                    )],
+                ));
+            }
 
             if self.visiting.contains(&target_canon) {
                 let chain = format_cycle_chain(&self.visiting, &target_canon);
@@ -321,24 +425,35 @@ pub struct ModuleGraphData {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-fn node_label(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.display().to_string())
+fn node_label(path: &Path, base_dir: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(base_dir) {
+        let parts: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+                _ => None,
+            })
+            .collect();
+        if !parts.is_empty() {
+            return parts.join("/");
+        }
+    }
+    path.to_string_lossy().replace('\\', "/")
 }
 
 struct GraphCollector<'a> {
     manifest: Option<&'a Manifest>,
+    base_dir: &'a Path,
     visiting: Vec<PathBuf>,
     visited: BTreeSet<PathBuf>,
-    seen_nodes: BTreeSet<String>,
+    seen_nodes: BTreeSet<PathBuf>,
     seen_std_nodes: BTreeSet<String>,
     data: ModuleGraphData,
 }
 
 impl<'a> GraphCollector<'a> {
     fn visit(&mut self, canon_path: PathBuf, display_path: &str) {
-        let from_name = node_label(&canon_path);
+        let from_name = node_label(&canon_path, self.base_dir);
         if self.visited.contains(&canon_path) {
             return;
         }
@@ -376,7 +491,7 @@ impl<'a> GraphCollector<'a> {
             }
         };
 
-        if self.seen_nodes.insert(from_name.clone()) {
+        if self.seen_nodes.insert(canon_path.clone()) {
             self.data.nodes.push(ModuleNode {
                 name: from_name.clone(),
                 path: canon_path.clone(),
@@ -411,7 +526,19 @@ impl<'a> GraphCollector<'a> {
                 continue;
             }
 
-            let Some(target_path) = resolve_non_std_path(&canon_path, &imp.path, self.manifest)
+            if let Err((msg_en, msg_th)) = validate_import_path(&imp.path) {
+                self.data.diagnostics.push(mod_err(
+                    "E0201",
+                    "invalid_import",
+                    Some(imp.span.clone()),
+                    format!("invalid import `{}`: {msg_en}", imp.path),
+                    format!("import `{}` ไม่ถูกต้อง: {msg_th}", imp.path),
+                ));
+                continue;
+            }
+
+            let Some((target_path, dep_root)) =
+                resolve_non_std_path(&canon_path, &imp.path, self.manifest)
             else {
                 self.data.diagnostics.push(mod_err(
                     "E0201",
@@ -435,7 +562,19 @@ impl<'a> GraphCollector<'a> {
                     continue;
                 }
             };
-            let to_name = node_label(&target_canon);
+            if let Some(root) = dep_root
+                && let Err((msg_en, msg_th)) = verify_dep_containment(&target_canon, &root)
+            {
+                self.data.diagnostics.push(mod_err(
+                    "E0201",
+                    "invalid_import",
+                    Some(imp.span.clone()),
+                    format!("invalid import `{}`: {msg_en}", imp.path),
+                    format!("import `{}` ไม่ถูกต้อง: {msg_th}", imp.path),
+                ));
+                continue;
+            }
+            let to_name = node_label(&target_canon, self.base_dir);
             self.data.edges.push(ModuleEdge {
                 from: from_name.clone(),
                 to: to_name,
@@ -443,9 +582,11 @@ impl<'a> GraphCollector<'a> {
             });
 
             if let Some(pos) = self.visiting.iter().position(|p| p == &target_canon) {
-                let mut cycle: Vec<String> =
-                    self.visiting[pos..].iter().map(|p| node_label(p)).collect();
-                cycle.push(node_label(&target_canon));
+                let mut cycle: Vec<String> = self.visiting[pos..]
+                    .iter()
+                    .map(|p| node_label(p, self.base_dir))
+                    .collect();
+                cycle.push(node_label(&target_canon, self.base_dir));
                 let chain = cycle.join(" -> ");
                 self.data.cycles.push(cycle);
                 self.data.diagnostics.push(mod_err(
@@ -469,10 +610,12 @@ impl<'a> GraphCollector<'a> {
 /// สร้าง module dependency graph จากรายการไฟล์เริ่มต้นและตรวจวงจร `E0230` (`D-020`)
 pub fn collect_module_graph(
     entry_files: &[PathBuf],
+    base_dir: &Path,
     manifest: Option<&Manifest>,
 ) -> ModuleGraphData {
     let mut collector = GraphCollector {
         manifest,
+        base_dir,
         visiting: Vec::new(),
         visited: BTreeSet::new(),
         seen_nodes: BTreeSet::new(),

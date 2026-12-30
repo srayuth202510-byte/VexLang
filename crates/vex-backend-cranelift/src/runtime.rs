@@ -136,6 +136,7 @@ thread_local! {
     static ALLOCATED_SLICE_BUFS: RefCell<Vec<Box<[u64]>>> = const { RefCell::new(Vec::new()) };
     static VIRTUAL_CLOCK_MODE: Cell<bool> = const { Cell::new(false) };
     static VIRTUAL_CLOCK_MS: Cell<u64> = const { Cell::new(0) };
+    static IN_TEST_RUNNER: Cell<bool> = const { Cell::new(false) };
 }
 
 /// ข้อมูลความล้มเหลวของเทสต์จาก `t.Fail(msg)` หรือ `t.Assert(cond, msg)`
@@ -382,7 +383,11 @@ pub(crate) extern "C" fn vex_err_trace_report_jit() {
     });
     LAST_PANIC.with(|slot| {
         let mut guard = slot.borrow_mut();
-        if guard.is_none() {
+        if let Some(existing) = guard.as_mut() {
+            if existing.kind == "forbidden_os_exit_in_test" && existing.span.is_none() {
+                existing.span = diag.span;
+            }
+        } else {
             *guard = Some(diag);
         }
     });
@@ -468,7 +473,11 @@ pub(crate) extern "C" fn vex_panic_jit(
     };
     LAST_PANIC.with(|slot| {
         let mut guard = slot.borrow_mut();
-        if guard.is_none() {
+        if let Some(existing) = guard.as_mut() {
+            if existing.kind == "forbidden_os_exit_in_test" && existing.span.is_none() {
+                existing.span = diag.span;
+            }
+        } else {
             *guard = Some(diag);
         }
     });
@@ -1264,7 +1273,11 @@ pub(crate) extern "C" fn vex_slotmap_get_jit(
     };
     LAST_PANIC.with(|slot| {
         let mut guard = slot.borrow_mut();
-        if guard.is_none() {
+        if let Some(existing) = guard.as_mut() {
+            if existing.kind == "forbidden_os_exit_in_test" && existing.span.is_none() {
+                existing.span = diag.span;
+            }
+        } else {
             *guard = Some(diag);
         }
     });
@@ -1305,6 +1318,11 @@ pub(crate) extern "C" fn vex_slotmap_free_jit(map: *mut u8) {
 pub(crate) fn set_virtual_clock(enabled: bool) {
     VIRTUAL_CLOCK_MODE.with(|c| c.set(enabled));
     VIRTUAL_CLOCK_MS.with(|c| c.set(0));
+}
+
+/// ตั้งโหมด test runner เพื่อบล็อก `os.exit` ไม่ให้ปิดกระบวนการ `vex test` (`BUG-009`)
+pub(crate) fn set_test_runner_mode(enabled: bool) {
+    IN_TEST_RUNNER.with(|c| c.set(enabled));
 }
 
 /// เก็บ buffer สตริง owned ที่สร้างจาก stdlib (`text.nfc`, `io.read_line`, `os.getenv`, `os.args`)
@@ -1432,6 +1450,19 @@ pub(crate) extern "C" fn vex_io_eprint_jit(ptr: *const u8, len: u64) {
 pub(crate) extern "C" fn vex_io_read_line_jit(out_ptr: *mut *const u8, out_len: *mut u64) -> u8 {
     let mut buf = String::new();
     match std::io::stdin().read_line(&mut buf) {
+        Ok(0) => {
+            let (p, l) = leak_owned_str("eof".to_string());
+            // SAFETY: caller ส่ง out pointers ที่เขียนได้
+            unsafe {
+                if !out_ptr.is_null() {
+                    *out_ptr = p;
+                }
+                if !out_len.is_null() {
+                    *out_len = l;
+                }
+            }
+            1
+        }
         Ok(_) => {
             if buf.ends_with('\n') {
                 let _ = buf.pop();
@@ -1531,6 +1562,23 @@ pub(crate) extern "C" fn vex_os_getenv_jit(
 }
 
 pub(crate) extern "C" fn vex_os_exit_jit(code: i32) {
+    if IN_TEST_RUNNER.with(Cell::get) {
+        LAST_PANIC.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.is_none() {
+                *guard = Some(Diagnostic {
+                    code: "E0910",
+                    kind: "forbidden_os_exit_in_test",
+                    severity: Severity::Error,
+                    span: None,
+                    message_en: format!("`os.exit({code})` is forbidden inside `vex test`"),
+                    message_th: format!("ไม่อนุญาตให้เรียก `os.exit({code})` ภายใน `vex test`"),
+                    suggested_edits: Vec::new(),
+                });
+            }
+        });
+        return;
+    }
     cleanup_std_allocations();
     cleanup_leaked_slotmaps();
     cleanup_leaked_arenas();

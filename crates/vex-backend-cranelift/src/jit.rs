@@ -246,10 +246,12 @@ pub(crate) fn run_jit_test_fn_with_trace(
     runtime::clear_err_trace();
     runtime::clear_exec_trace();
     runtime::set_virtual_clock(true);
+    runtime::set_test_runner_mode(true);
     runtime::set_trace_arena(trace_arena);
     // SAFETY: `__vex_test_entry` มีลายเซ็น `() -> i32`, finalize สำเร็จแล้ว และ `module` ยังมีชีวิตอยู่
     let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
     let exit_code = entry();
+    runtime::set_test_runner_mode(false);
     // SAFETY invariant: ต้อง snapshot trace ก่อน `module` ถูก drop เพื่อให้ rodata pointers ยังมีชีวิต
     let trace = if collect_trace {
         Some(runtime::snapshot_exec_trace())
@@ -359,6 +361,7 @@ pub(crate) fn run_jit_with_trace(
     runtime::clear_err_trace();
     runtime::clear_exec_trace();
     runtime::set_virtual_clock(false);
+    runtime::set_test_runner_mode(false);
     runtime::set_trace_arena(trace_arena);
     // SAFETY: `entry_cl_id` สร้างจาก `define_entry_wrapper` ที่มีลายเซ็น `() -> i32`
     // และ `module.finalize_definitions()` ผ่านสำเร็จแล้ว รวมถึง `module` ยังมีชีวิตตลอดการเรียก

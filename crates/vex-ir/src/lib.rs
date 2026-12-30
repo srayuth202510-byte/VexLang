@@ -106,11 +106,6 @@ impl<State> IrModule<State> {
 /// ```
 pub fn lower(ast: TypedAst) -> Result<IrModule<Verified>, Vec<Diagnostic>> {
     let (raw, enums) = lower::lower_typed_ast(ast)?;
-    // รัน verifier แบบ base ก่อน (จะใช้ enum table เป็นหน่วงในกรณีตรวจ enum) แล้วรันเพิ่ม enum table
-    let errors = verify::verify_raw_module(&raw);
-    if !errors.is_empty() {
-        return Err(errors);
-    }
     let errors = verify::verify_raw_module_with_enums(&raw, &enums);
     if !errors.is_empty() {
         return Err(errors);

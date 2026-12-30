@@ -428,6 +428,16 @@ impl ModuleLowerer {
                 inner_ir,
                 is_indirect,
             );
+            if mode == ParamMode::Move
+                && let Some(top) = fl.cleanup_scopes.last_mut()
+            {
+                match p_sema {
+                    Type::SlotMap(_) => top.slotmap_slots.push((slot, p_ast.span.clone())),
+                    Type::Vec(_) => top.vec_slots.push((slot, p_ast.span.clone())),
+                    Type::Map { .. } => top.map_slots.push((slot, p_ast.span.clone())),
+                    _ => {}
+                }
+            }
         }
 
         fl.lower_block(&func.body, false);
@@ -767,12 +777,273 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    fn is_owned_container(ty: &Type) -> bool {
+        matches!(ty, Type::SlotMap(_) | Type::Vec(_) | Type::Map { .. })
+    }
+
+    fn emit_null_slot(&mut self, slot: SlotId, span: &Span) {
+        let zero_u = self.emit_val(
+            IrType::Usize,
+            IrInstKind::ConstInt {
+                ty: IrType::Usize,
+                bits: 0,
+            },
+            span.clone(),
+        );
+        let null_p = self.emit_val(
+            IrType::Ptr,
+            IrInstKind::Cast {
+                from: IrType::Usize,
+                to: IrType::Ptr,
+                val: zero_u,
+                signed: false,
+            },
+            span.clone(),
+        );
+        let slot_addr = self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
+        self.emit_void(
+            IrInstKind::Store {
+                ptr: slot_addr,
+                val: null_p,
+                ty: IrType::Ptr,
+            },
+            span.clone(),
+        );
+    }
+
+    fn emit_container_free(&mut self, ptr: ValueId, ty: &Type, span: &Span) {
+        match ty {
+            Type::SlotMap(_) => {
+                self.emit_void(IrInstKind::SlotMapFree { map: ptr }, span.clone());
+            }
+            Type::Vec(_) => {
+                self.emit_void(IrInstKind::VecFree { vec: ptr }, span.clone());
+            }
+            Type::Map { .. } => {
+                self.emit_void(IrInstKind::MapFree { map: ptr }, span.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn null_moved_owned_slot(&mut self, expr: &Expr, span: &Span) {
+        match &expr.kind {
+            ExprKind::Ident(var_name) => {
+                if let Some(var) = self.lookup_var(var_name).cloned()
+                    && !var.is_indirect
+                    && Self::is_owned_container(&var.sema_ty)
+                {
+                    self.emit_null_slot(var.slot, span);
+                }
+            }
+            ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if matches!(n.as_str(), "Ok" | "Err")) => {
+                for arg in args {
+                    self.null_moved_owned_slot(&arg.expr, span);
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for f in fields {
+                    self.null_moved_owned_slot(&f.value, span);
+                }
+            }
+            ExprKind::EnumVariant { args, .. } => {
+                for arg in args {
+                    self.null_moved_owned_slot(arg, span);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn lower_eq_values(&mut self, ty: IrType, lhs: ValueId, rhs: ValueId, span: &Span) -> ValueId {
+        let IrType::Enum(eid) = ty else {
+            return self.emit_val(
+                IrType::Bool,
+                IrInstKind::Cmp {
+                    op: CmpOp::Eq,
+                    ty,
+                    lhs,
+                    rhs,
+                },
+                span.clone(),
+            );
+        };
+        let en = self.module.enums[eid.0 as usize].clone();
+        let lt = self.emit_val(
+            IrType::U32,
+            IrInstKind::EnumTag {
+                val: lhs,
+                enum_id: eid,
+            },
+            span.clone(),
+        );
+        let rt = self.emit_val(
+            IrType::U32,
+            IrInstKind::EnumTag {
+                val: rhs,
+                enum_id: eid,
+            },
+            span.clone(),
+        );
+        let tag_eq = self.emit_val(
+            IrType::Bool,
+            IrInstKind::Cmp {
+                op: CmpOp::Eq,
+                ty: IrType::U32,
+                lhs: lt,
+                rhs: rt,
+            },
+            span.clone(),
+        );
+        if en.variants.iter().all(|v| v.fields.is_empty()) {
+            return tag_eq;
+        }
+        let res_slot = self.new_slot("$eq_res", IrType::Bool, span);
+        let res_addr = self.emit_val(
+            IrType::Ptr,
+            IrInstKind::SlotAddr { slot: res_slot },
+            span.clone(),
+        );
+        let init_false = self.emit_val(IrType::Bool, IrInstKind::ConstBool(false), span.clone());
+        self.emit_void(
+            IrInstKind::Store {
+                ptr: res_addr,
+                val: init_false,
+                ty: IrType::Bool,
+            },
+            span.clone(),
+        );
+        let check_bb = self.new_block();
+        let done_bb = self.new_block();
+        self.terminate(IrTerminator::CondBr {
+            cond: tag_eq,
+            then_bb: check_bb,
+            else_bb: done_bb,
+            span: span.clone(),
+        });
+
+        self.cur_bb = check_bb;
+        for (v_idx, variant) in en.variants.iter().enumerate() {
+            let vtag = self.emit_val(
+                IrType::U32,
+                IrInstKind::ConstInt {
+                    ty: IrType::U32,
+                    bits: u64::from(variant.tag),
+                },
+                span.clone(),
+            );
+            let is_v = self.emit_val(
+                IrType::Bool,
+                IrInstKind::Cmp {
+                    op: CmpOp::Eq,
+                    ty: IrType::U32,
+                    lhs: lt,
+                    rhs: vtag,
+                },
+                span.clone(),
+            );
+            let match_bb = self.new_block();
+            let next_bb = self.new_block();
+            self.terminate(IrTerminator::CondBr {
+                cond: is_v,
+                then_bb: match_bb,
+                else_bb: next_bb,
+                span: span.clone(),
+            });
+
+            self.cur_bb = match_bb;
+            let all_true = self.emit_val(IrType::Bool, IrInstKind::ConstBool(true), span.clone());
+            let mut cur_eq = all_true;
+            for (f_idx, &f_ty) in variant.fields.iter().enumerate() {
+                let lf = self.emit_val(
+                    f_ty,
+                    IrInstKind::EnumFieldGet {
+                        val: lhs,
+                        enum_id: eid,
+                        variant: v_idx as u32,
+                        field_idx: f_idx as u32,
+                    },
+                    span.clone(),
+                );
+                let rf = self.emit_val(
+                    f_ty,
+                    IrInstKind::EnumFieldGet {
+                        val: rhs,
+                        enum_id: eid,
+                        variant: v_idx as u32,
+                        field_idx: f_idx as u32,
+                    },
+                    span.clone(),
+                );
+                let field_match_bb = self.new_block();
+                let field_fail_bb = self.new_block();
+                let feq = self.lower_eq_values(f_ty, lf, rf, span);
+                self.terminate(IrTerminator::CondBr {
+                    cond: feq,
+                    then_bb: field_match_bb,
+                    else_bb: field_fail_bb,
+                    span: span.clone(),
+                });
+                self.cur_bb = field_fail_bb;
+                self.terminate(IrTerminator::Br {
+                    target: done_bb,
+                    span: span.clone(),
+                });
+                self.cur_bb = field_match_bb;
+                cur_eq = self.emit_val(IrType::Bool, IrInstKind::ConstBool(true), span.clone());
+            }
+            let addr = self.emit_val(
+                IrType::Ptr,
+                IrInstKind::SlotAddr { slot: res_slot },
+                span.clone(),
+            );
+            self.emit_void(
+                IrInstKind::Store {
+                    ptr: addr,
+                    val: cur_eq,
+                    ty: IrType::Bool,
+                },
+                span.clone(),
+            );
+            self.terminate(IrTerminator::Br {
+                target: done_bb,
+                span: span.clone(),
+            });
+
+            self.cur_bb = next_bb;
+        }
+        self.terminate(IrTerminator::Br {
+            target: done_bb,
+            span: span.clone(),
+        });
+
+        self.cur_bb = done_bb;
+        let out_addr = self.emit_val(
+            IrType::Ptr,
+            IrInstKind::SlotAddr { slot: res_slot },
+            span.clone(),
+        );
+        self.emit_val(
+            IrType::Bool,
+            IrInstKind::Load {
+                ptr: out_addr,
+                ty: IrType::Bool,
+            },
+            span.clone(),
+        )
+    }
+
     fn lower_stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::ShortVarDecl { name, value, span } => {
-                if let Some((val, sema_ty, ir_ty)) = self.lower_expr(value, None)
-                    && name != "_"
-                {
+                if let Some((val, sema_ty, ir_ty)) = self.lower_expr(value, None) {
+                    self.null_moved_owned_slot(value, span);
+                    if name == "_" {
+                        if Self::is_owned_container(&sema_ty) {
+                            self.emit_container_free(val, &sema_ty, span);
+                        }
+                        return;
+                    }
                     let slot = self.new_slot(name, ir_ty, span);
                     let addr =
                         self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
@@ -805,9 +1076,14 @@ impl<'m> FnLowerer<'m> {
                 let Some(val_expr) = value else {
                     return;
                 };
-                if let Some((val, sema_ty, ir_ty)) = self.lower_expr(val_expr, expected.as_ref())
-                    && name != "_"
-                {
+                if let Some((val, sema_ty, ir_ty)) = self.lower_expr(val_expr, expected.as_ref()) {
+                    self.null_moved_owned_slot(val_expr, span);
+                    if name == "_" {
+                        if Self::is_owned_container(&sema_ty) {
+                            self.emit_container_free(val, &sema_ty, span);
+                        }
+                        return;
+                    }
                     let slot = self.new_slot(name, ir_ty, span);
                     let addr =
                         self.emit_val(IrType::Ptr, IrInstKind::SlotAddr { slot }, span.clone());
@@ -836,7 +1112,12 @@ impl<'m> FnLowerer<'m> {
                 span,
             } => {
                 if matches!(&target.kind, ExprKind::Ident(n) if n == "_") {
-                    let _ = self.lower_expr(value, None);
+                    if let Some((val, sema_ty, _)) = self.lower_expr(value, None) {
+                        self.null_moved_owned_slot(value, span);
+                        if Self::is_owned_container(&sema_ty) {
+                            self.emit_container_free(val, &sema_ty, span);
+                        }
+                    }
                     return;
                 }
                 if let ExprKind::Index { base, index } = &target.kind {
@@ -845,6 +1126,7 @@ impl<'m> FnLowerer<'m> {
                         && let Some((idx_val, _, _)) = self.lower_expr(index, Some(&Type::Usize))
                         && let Some((val, _, elem_ir)) = self.lower_expr(value, Some(&elem_sema))
                     {
+                        self.null_moved_owned_slot(value, span);
                         self.emit_void(
                             IrInstKind::SliceIndexStore {
                                 slice,
@@ -860,14 +1142,32 @@ impl<'m> FnLowerer<'m> {
                 if let Some((ptr, target_sema, target_ir)) = self.lower_place_addr(target)
                     && let Some((val, _, _)) = self.lower_expr(value, Some(&target_sema))
                 {
-                    self.emit_void(
-                        IrInstKind::Store {
-                            ptr,
-                            val,
-                            ty: target_ir,
-                        },
-                        span.clone(),
+                    let is_self_assign = matches!(
+                        (&target.kind, &value.kind),
+                        (ExprKind::Ident(a), ExprKind::Ident(b)) if a == b
                     );
+                    if !is_self_assign {
+                        if Self::is_owned_container(&target_sema) {
+                            let old_ptr = self.emit_val(
+                                IrType::Ptr,
+                                IrInstKind::Load {
+                                    ptr,
+                                    ty: IrType::Ptr,
+                                },
+                                span.clone(),
+                            );
+                            self.emit_container_free(old_ptr, &target_sema, span);
+                        }
+                        self.null_moved_owned_slot(value, span);
+                        self.emit_void(
+                            IrInstKind::Store {
+                                ptr,
+                                val,
+                                ty: target_ir,
+                            },
+                            span.clone(),
+                        );
+                    }
                 }
             }
             Stmt::If(if_stmt) => self.lower_if(if_stmt),
@@ -876,6 +1176,7 @@ impl<'m> FnLowerer<'m> {
                 if let Some(expr) = value {
                     let expected = self.ret_sema.clone();
                     if let Some((val, _, _)) = self.lower_expr(expr, Some(&expected)) {
+                        self.null_moved_owned_slot(expr, span);
                         self.emit_defers_down_to(0);
                         self.terminate(IrTerminator::Ret {
                             value: Some(val),
@@ -2246,45 +2547,10 @@ impl<'m> FnLowerer<'m> {
                     if let Some((ptr, _, _)) = self.lower_place_addr(&arg.expr) {
                         arg_vals.push(ptr);
                     }
-                } else if let Some((v, arg_sema, _)) = self.lower_expr(&arg.expr, Some(expected_ty))
-                {
+                } else if let Some((v, _, _)) = self.lower_expr(&arg.expr, Some(expected_ty)) {
                     // หลัง move owned container ให้ตั้งค่า slot ฝั่งผู้เรียกเป็น null กัน double-free ตอนออก scope
-                    if mode == ParamMode::Move
-                        && matches!(arg_sema, Type::SlotMap(_) | Type::Vec(_) | Type::Map { .. })
-                        && let ExprKind::Ident(var_name) = &arg.expr.kind
-                        && let Some(var) = self.lookup_var(var_name).cloned()
-                    {
-                        let zero_u = self.emit_val(
-                            IrType::Usize,
-                            IrInstKind::ConstInt {
-                                ty: IrType::Usize,
-                                bits: 0,
-                            },
-                            arg.span.clone(),
-                        );
-                        let null_p = self.emit_val(
-                            IrType::Ptr,
-                            IrInstKind::Cast {
-                                from: IrType::Usize,
-                                to: IrType::Ptr,
-                                val: zero_u,
-                                signed: false,
-                            },
-                            arg.span.clone(),
-                        );
-                        let slot_addr = self.emit_val(
-                            IrType::Ptr,
-                            IrInstKind::SlotAddr { slot: var.slot },
-                            arg.span.clone(),
-                        );
-                        self.emit_void(
-                            IrInstKind::Store {
-                                ptr: slot_addr,
-                                val: null_p,
-                                ty: IrType::Ptr,
-                            },
-                            arg.span.clone(),
-                        );
+                    if mode == ParamMode::Move {
+                        self.null_moved_owned_slot(&arg.expr, &arg.span);
                     }
                     arg_vals.push(v);
                 }
@@ -2470,56 +2736,7 @@ impl<'m> FnLowerer<'m> {
                 "eq" => {
                     let (lhs, lhs_sema, lhs_ir) = self.lower_expr(&args.first()?.expr, None)?;
                     let (rhs, _, _) = self.lower_expr(&args.get(1)?.expr, Some(&lhs_sema))?;
-                    let cond = if lhs_ir == IrType::Str {
-                        self.emit_val(
-                            IrType::Bool,
-                            IrInstKind::Cmp {
-                                op: CmpOp::Eq,
-                                ty: IrType::Str,
-                                lhs,
-                                rhs,
-                            },
-                            span.clone(),
-                        )
-                    } else if let IrType::Enum(eid) = lhs_ir {
-                        let lt = self.emit_val(
-                            IrType::U32,
-                            IrInstKind::EnumTag {
-                                val: lhs,
-                                enum_id: eid,
-                            },
-                            span.clone(),
-                        );
-                        let rt = self.emit_val(
-                            IrType::U32,
-                            IrInstKind::EnumTag {
-                                val: rhs,
-                                enum_id: eid,
-                            },
-                            span.clone(),
-                        );
-                        self.emit_val(
-                            IrType::Bool,
-                            IrInstKind::Cmp {
-                                op: CmpOp::Eq,
-                                ty: IrType::U32,
-                                lhs: lt,
-                                rhs: rt,
-                            },
-                            span.clone(),
-                        )
-                    } else {
-                        self.emit_val(
-                            IrType::Bool,
-                            IrInstKind::Cmp {
-                                op: CmpOp::Eq,
-                                ty: lhs_ir,
-                                lhs,
-                                rhs,
-                            },
-                            span.clone(),
-                        )
-                    };
+                    let cond = self.lower_eq_values(lhs_ir, lhs, rhs, span);
                     let msg_id = self
                         .module
                         .intern_string("t.eq failed: values are not equal");

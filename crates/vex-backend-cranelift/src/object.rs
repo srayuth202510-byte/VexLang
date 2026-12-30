@@ -620,11 +620,32 @@ uint8_t __vex_text_is_valid_utf8(const uint8_t *p, uint64_t len) {
     uint64_t i = 0;
     while (i < len) {
         uint8_t b = p[i];
-        if (b < 0x80) i++;
-        else if ((b & 0xE0) == 0xC0 && i + 1 < len && (p[i+1] & 0xC0) == 0x80) i += 2;
-        else if ((b & 0xF0) == 0xE0 && i + 2 < len && (p[i+1] & 0xC0) == 0x80 && (p[i+2] & 0xC0) == 0x80) i += 3;
-        else if ((b & 0xF8) == 0xF0 && i + 3 < len && (p[i+1] & 0xC0) == 0x80 && (p[i+2] & 0xC0) == 0x80 && (p[i+3] & 0xC0) == 0x80) i += 4;
-        else return 0;
+        if (b <= 0x7F) {
+            i++;
+        } else if (b >= 0xC2 && b <= 0xDF) {
+            if (i + 1 >= len || (p[i+1] & 0xC0) != 0x80) return 0;
+            i += 2;
+        } else if (b == 0xE0) {
+            if (i + 2 >= len || p[i+1] < 0xA0 || p[i+1] > 0xBF || (p[i+2] & 0xC0) != 0x80) return 0;
+            i += 3;
+        } else if ((b >= 0xE1 && b <= 0xEC) || (b >= 0xEE && b <= 0xEF)) {
+            if (i + 2 >= len || (p[i+1] & 0xC0) != 0x80 || (p[i+2] & 0xC0) != 0x80) return 0;
+            i += 3;
+        } else if (b == 0xED) {
+            if (i + 2 >= len || p[i+1] < 0x80 || p[i+1] > 0x9F || (p[i+2] & 0xC0) != 0x80) return 0;
+            i += 3;
+        } else if (b == 0xF0) {
+            if (i + 3 >= len || p[i+1] < 0x90 || p[i+1] > 0xBF || (p[i+2] & 0xC0) != 0x80 || (p[i+3] & 0xC0) != 0x80) return 0;
+            i += 4;
+        } else if (b >= 0xF1 && b <= 0xF3) {
+            if (i + 3 >= len || (p[i+1] & 0xC0) != 0x80 || (p[i+2] & 0xC0) != 0x80 || (p[i+3] & 0xC0) != 0x80) return 0;
+            i += 4;
+        } else if (b == 0xF4) {
+            if (i + 3 >= len || p[i+1] < 0x80 || p[i+1] > 0x8F || (p[i+2] & 0xC0) != 0x80 || (p[i+3] & 0xC0) != 0x80) return 0;
+            i += 4;
+        } else {
+            return 0;
+        }
     }
     return 1;
 }
@@ -632,20 +653,58 @@ void __vex_io_print(const uint8_t *p, uint64_t len) { if (p && len) fwrite(p, 1,
 void __vex_io_println(const uint8_t *p, uint64_t len) { if (p && len) fwrite(p, 1, (size_t)len, stdout); fputc('\n', stdout); fflush(stdout); }
 void __vex_io_eprint(const uint8_t *p, uint64_t len) { if (p && len) fwrite(p, 1, (size_t)len, stderr); fflush(stderr); }
 uint8_t __vex_io_read_line(const uint8_t **out_p, uint64_t *out_l) {
-    char buf[4096];
-    if (!fgets(buf, sizeof(buf), stdin)) {
+    size_t cap = 256;
+    size_t len = 0;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) {
+        static const char e[] = "out of memory";
+        if (out_p) *out_p = (const uint8_t *)e;
+        if (out_l) *out_l = 13;
+        return 1;
+    }
+    int ch = EOF;
+    for (;;) {
+        ch = fgetc(stdin);
+        if (ch == EOF || ch == '\n') break;
+        if (len == cap) {
+            if (cap > ((size_t)-1) / 2) {
+                free(buf);
+                static const char e[] = "line too long";
+                if (out_p) *out_p = (const uint8_t *)e;
+                if (out_l) *out_l = 13;
+                return 1;
+            }
+            size_t next_cap = cap * 2;
+            uint8_t *nbuf = (uint8_t *)realloc(buf, next_cap);
+            if (!nbuf) {
+                free(buf);
+                static const char e[] = "out of memory";
+                if (out_p) *out_p = (const uint8_t *)e;
+                if (out_l) *out_l = 13;
+                return 1;
+            }
+            buf = nbuf;
+            cap = next_cap;
+        }
+        buf[len++] = (uint8_t)ch;
+    }
+    if (len == 0 && ch == EOF) {
+        free(buf);
         static const char e[] = "eof";
         if (out_p) *out_p = (const uint8_t *)e;
         if (out_l) *out_l = 3;
         return 1;
     }
-    size_t n = strlen(buf);
-    while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r')) n--;
-    uint8_t *copy = (uint8_t *)malloc(n ? n : 1);
-    if (!copy) return 1;
-    if (n) memcpy(copy, buf, n);
-    if (out_p) *out_p = copy;
-    if (out_l) *out_l = (uint64_t)n;
+    if (len > 0 && buf[len - 1] == '\r') len--;
+    if (!__vex_text_is_valid_utf8(buf, (uint64_t)len)) {
+        free(buf);
+        static const char e[] = "invalid utf-8";
+        if (out_p) *out_p = (const uint8_t *)e;
+        if (out_l) *out_l = 13;
+        return 1;
+    }
+    if (out_p) *out_p = buf;
+    if (out_l) *out_l = (uint64_t)len;
     return 0;
 }
 void __vex_os_args(const uint8_t **out_p, uint64_t *out_l) { if (out_p) *out_p = NULL; if (out_l) *out_l = 0; }

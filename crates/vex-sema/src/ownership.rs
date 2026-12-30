@@ -1868,7 +1868,7 @@ impl OwnershipVerifier {
             ExprKind::Unary {
                 op: UnaryOp::AddrOf,
                 operand,
-            } => self.expr_escape_region(operand),
+            } => self.addr_of_escape_region(operand),
             ExprKind::Unary {
                 op: UnaryOp::Deref,
                 operand,
@@ -1898,12 +1898,26 @@ impl OwnershipVerifier {
                     self.expr_escape_region(base)
                 }
             }
-            ExprKind::StructLit { fields, .. } => {
+            ExprKind::StructLit { fields, .. } | ExprKind::GenericStructLit { fields, .. } => {
                 let mut deepest = None;
                 for f in fields {
                     deepest = Self::deeper_region(deepest, self.expr_escape_region(&f.value));
                 }
                 deepest
+            }
+            ExprKind::EnumVariant { args, .. } => {
+                let mut deepest = None;
+                for arg in args {
+                    deepest = Self::deeper_region(deepest, self.expr_escape_region(arg));
+                }
+                deepest
+            }
+            ExprKind::PointerCast { expr: inner, .. } => {
+                if !self.expr_can_hold_region_ref(expr) {
+                    None
+                } else {
+                    self.expr_escape_region(inner)
+                }
             }
             ExprKind::Dbg { expr: inner } => self.expr_escape_region(inner),
             ExprKind::Try { expr: inner } => {
@@ -1963,9 +1977,15 @@ impl OwnershipVerifier {
             ExprKind::Binary { lhs, rhs, .. } => {
                 self.expr_zero_on_free_tainted(lhs) || self.expr_zero_on_free_tainted(rhs)
             }
-            ExprKind::StructLit { fields, .. } => fields
-                .iter()
-                .any(|f| self.expr_zero_on_free_tainted(&f.value)),
+            ExprKind::StructLit { fields, .. } | ExprKind::GenericStructLit { fields, .. } => {
+                fields
+                    .iter()
+                    .any(|f| self.expr_zero_on_free_tainted(&f.value))
+            }
+            ExprKind::EnumVariant { args, .. } => {
+                args.iter().any(|a| self.expr_zero_on_free_tainted(a))
+            }
+            ExprKind::PointerCast { expr: inner, .. } => self.expr_zero_on_free_tainted(inner),
             ExprKind::Dbg { expr: inner } | ExprKind::Try { expr: inner } => {
                 self.expr_zero_on_free_tainted(inner)
             }
@@ -2066,7 +2086,7 @@ impl OwnershipVerifier {
                     self.expr_local_ref_origin(inner)
                 }
             }
-            ExprKind::StructLit { fields, .. } => {
+            ExprKind::StructLit { fields, .. } | ExprKind::GenericStructLit { fields, .. } => {
                 let mut found = None;
                 for f in fields {
                     found =
@@ -2074,6 +2094,14 @@ impl OwnershipVerifier {
                 }
                 found
             }
+            ExprKind::EnumVariant { args, .. } => {
+                let mut found = None;
+                for arg in args {
+                    found = Self::combine_local_ref_origin(found, self.expr_local_ref_origin(arg));
+                }
+                found
+            }
+            ExprKind::PointerCast { expr: inner, .. } => self.expr_local_ref_origin(inner),
             ExprKind::UnsafeBlock(block) => {
                 if let Some(Stmt::Expr { expr: tail, .. }) = block.stmts.last() {
                     self.expr_local_ref_origin(tail)
@@ -2082,6 +2110,21 @@ impl OwnershipVerifier {
                 }
             }
             _ => None,
+        }
+    }
+
+    /// คำนวณ region ของ pointer ที่ได้จาก `&place` แม้ชนิดปลายทางของ place จะเป็น Copy scalar
+    /// เช่น `&buf[0]` หรือ `&(*p).x` (`BUG-008` / `D-054`)
+    fn addr_of_escape_region(&self, operand: &Expr) -> Option<RegionTag> {
+        match &operand.kind {
+            ExprKind::Index { base, .. } | ExprKind::Field { base, .. } => {
+                self.addr_of_escape_region(base)
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand: inner,
+            } => self.addr_of_escape_region(inner),
+            _ => self.expr_escape_region(operand),
         }
     }
 

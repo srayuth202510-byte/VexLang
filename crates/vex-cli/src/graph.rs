@@ -219,14 +219,25 @@ pub fn run_graph(
         );
     }
 
-    let mod_graph = modules::collect_module_graph(&entry_files, manifest.as_ref());
+    let base_dir = match std::fs::canonicalize(target_path) {
+        Ok(canon) if canon.is_dir() => canon,
+        Ok(canon) => canon
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+        Err(_) => target_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
+    let mod_graph = modules::collect_module_graph(&entry_files, &base_dir, manifest.as_ref());
     let mut nodes: Vec<GraphNode> = Vec::new();
     let mut edges: Vec<GraphEdge> = Vec::new();
-    let mut seen_nodes: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen_nodes: BTreeSet<(&'static str, String, String)> = BTreeSet::new();
     let mut seen_edges: BTreeSet<(String, String, String, String, u32, u32)> = BTreeSet::new();
 
     for mn in mod_graph.nodes {
-        let key = ("module".to_string(), mn.name.clone());
+        let key = ("module", mn.name.clone(), mn.span.file.clone());
         if seen_nodes.insert(key) {
             nodes.push(GraphNode {
                 name: mn.name,
@@ -291,7 +302,7 @@ pub fn run_graph(
         };
 
         for ext in ir.externs() {
-            let key = ("extern".to_string(), ext.name.clone());
+            let key = ("extern", ext.name.clone(), ext.span.file.clone());
             if seen_nodes.insert(key) {
                 nodes.push(GraphNode {
                     name: ext.name.clone(),
@@ -301,7 +312,7 @@ pub fn run_graph(
             }
         }
         for func in ir.functions() {
-            let key = ("function".to_string(), func.name.clone());
+            let key = ("function", func.name.clone(), func.span.file.clone());
             if seen_nodes.insert(key) {
                 nodes.push(GraphNode {
                     name: func.name.clone(),

@@ -66,6 +66,7 @@ struct ModuleIndex {
     funcs: BTreeMap<String, bool>,
     structs: BTreeMap<String, bool>,
     enums: BTreeMap<String, bool>,
+    externs: BTreeSet<String>,
 }
 
 struct Merger<'a> {
@@ -90,7 +91,11 @@ impl<'a> Merger<'a> {
                     TopDecl::Enum(e) => {
                         idx.enums.entry(e.name.clone()).or_insert(e.is_pub);
                     }
-                    TopDecl::Extern(_) => {}
+                    TopDecl::Extern(ext) => {
+                        for f in &ext.fns {
+                            idx.externs.insert(f.name.clone());
+                        }
+                    }
                 }
             }
             indices.insert(unit.id, idx);
@@ -100,6 +105,28 @@ impl<'a> Merger<'a> {
             diagnostics: Vec::new(),
             _phantom: std::marker::PhantomData,
         }
+    }
+
+    fn is_builtin_type_name(name: &str) -> bool {
+        crate::Type::from_primitive_name(name).is_some()
+            || matches!(name, "Vec" | "Map" | "Result" | "SlotMap" | "Handle")
+    }
+
+    fn is_builtin_callable(name: &str) -> bool {
+        crate::Type::from_primitive_name(name).is_some()
+            || matches!(
+                name,
+                "Ok" | "Err" | "arena_alloc" | "arena_str" | "slotmap_new" | "vec_new" | "map_new"
+            )
+    }
+
+    fn is_imported_std_alias(unit: &ModuleUnit, name: &str) -> bool {
+        matches!(name, "text" | "io" | "collections" | "os" | "net" | "clock")
+            && unit
+                .ast
+                .imports()
+                .iter()
+                .any(|i| i.path == format!("std/{name}"))
     }
 
     fn emit(
@@ -220,15 +247,32 @@ impl<'a> Merger<'a> {
                     }
                 }
             }
+            self.emit(
+                "E0201",
+                "unknown_type",
+                span.clone(),
+                format!("unknown type `{name}`"),
+                format!("ไม่รู้จักชนิด `{name}`"),
+            );
             return name.to_string();
         }
 
-        if unit.id > 0
-            && !generic_params.contains(name)
-            && let Some(own) = self.indices.get(&unit.id)
-            && (own.structs.contains_key(name) || own.enums.contains_key(name))
-        {
-            return format!("{}{name}", mod_prefix(unit.id));
+        if unit.id > 0 {
+            if generic_params.contains(name) || Self::is_builtin_type_name(name) {
+                return name.to_string();
+            }
+            if let Some(own) = self.indices.get(&unit.id)
+                && (own.structs.contains_key(name) || own.enums.contains_key(name))
+            {
+                return format!("{}{name}", mod_prefix(unit.id));
+            }
+            self.emit(
+                "E0201",
+                "unknown_type",
+                span.clone(),
+                format!("type `{name}` is not defined in this module"),
+                format!("ไม่พบชนิด `{name}` ในโมดูลนี้"),
+            );
         }
         name.to_string()
     }
@@ -268,14 +312,29 @@ impl<'a> Merger<'a> {
                     }
                 }
             }
+            self.emit(
+                "E0201",
+                "unknown_type",
+                span.clone(),
+                format!("unknown struct `{name}`"),
+                format!("ไม่พบ struct `{name}`"),
+            );
             return name.to_string();
         }
 
-        if unit.id > 0
-            && let Some(own) = self.indices.get(&unit.id)
-            && own.structs.contains_key(name)
-        {
-            return format!("{}{name}", mod_prefix(unit.id));
+        if unit.id > 0 {
+            if let Some(own) = self.indices.get(&unit.id)
+                && own.structs.contains_key(name)
+            {
+                return format!("{}{name}", mod_prefix(unit.id));
+            }
+            self.emit(
+                "E0201",
+                "unknown_type",
+                span.clone(),
+                format!("struct `{name}` is not defined in this module"),
+                format!("ไม่พบ struct `{name}` ในโมดูลนี้"),
+            );
         }
         name.to_string()
     }
@@ -735,28 +794,40 @@ impl<'a> Merger<'a> {
                     return expr.clone();
                 }
 
-                // Unit enum variant ภายในโมดูลตัวเอง (`id > 0`)
+                // Unit enum variant ภายในโมดูลตัวเอง (`id > 0`) — และบล็อกการอ้างอิง enum ของ root
                 if unit.id > 0
-                    && let ExprKind::Ident(enum_name) = &base.kind
-                    && !Self::is_shadowed(locals, enum_name)
-                    && self
+                    && let ExprKind::Ident(base_name) = &base.kind
+                    && !Self::is_shadowed(locals, base_name)
+                    && !unit.import_targets.contains_key(base_name)
+                    && !Self::is_imported_std_alias(unit, base_name)
+                {
+                    if self
                         .indices
                         .get(&unit.id)
-                        .is_some_and(|i| i.enums.contains_key(enum_name))
-                {
-                    return Expr {
-                        kind: ExprKind::Field {
-                            base: Box::new(Expr {
-                                kind: ExprKind::Ident(format!(
-                                    "{}{enum_name}",
-                                    mod_prefix(unit.id)
-                                )),
-                                span: base.span.clone(),
-                            }),
-                            name: name.clone(),
-                        },
-                        span: expr.span.clone(),
-                    };
+                        .is_some_and(|i| i.enums.contains_key(base_name))
+                    {
+                        return Expr {
+                            kind: ExprKind::Field {
+                                base: Box::new(Expr {
+                                    kind: ExprKind::Ident(format!(
+                                        "{}{base_name}",
+                                        mod_prefix(unit.id)
+                                    )),
+                                    span: base.span.clone(),
+                                }),
+                                name: name.clone(),
+                            },
+                            span: expr.span.clone(),
+                        };
+                    }
+                    self.emit(
+                        "E0201",
+                        "unknown_symbol",
+                        base.span.clone(),
+                        format!("unknown symbol `{base_name}` in this module"),
+                        format!("ไม่พบ `{base_name}` ในโมดูลนี้"),
+                    );
+                    return expr.clone();
                 }
 
                 ExprKind::Field {
@@ -822,13 +893,23 @@ impl<'a> Merger<'a> {
                 variant,
                 args,
             } => {
-                let new_name = if unit.id > 0
-                    && self
+                let new_name = if unit.id > 0 {
+                    if self
                         .indices
                         .get(&unit.id)
                         .is_some_and(|i| i.enums.contains_key(enum_name))
-                {
-                    format!("{}{enum_name}", mod_prefix(unit.id))
+                    {
+                        format!("{}{enum_name}", mod_prefix(unit.id))
+                    } else {
+                        self.emit(
+                            "E0201",
+                            "unknown_type",
+                            expr.span.clone(),
+                            format!("enum `{enum_name}` is not defined in this module"),
+                            format!("ไม่พบ enum `{enum_name}` ในโมดูลนี้"),
+                        );
+                        enum_name.clone()
+                    }
                 } else {
                     enum_name.clone()
                 };
@@ -932,44 +1013,74 @@ impl<'a> Merger<'a> {
             return callee.clone();
         }
 
-        // 3. การเรียกฟังก์ชันภายในโมดูลตัวเอง (`id > 0`)
+        // 3. การเรียกฟังก์ชันภายในโมดูลตัวเอง (`id > 0`) — และบล็อกการเรียก symbol ของ root
         if unit.id > 0
             && let ExprKind::Ident(fn_name) = &callee.kind
             && !Self::is_shadowed(locals, fn_name)
-            && self
+        {
+            if self
                 .indices
                 .get(&unit.id)
                 .is_some_and(|idx| idx.funcs.contains_key(fn_name))
-        {
-            return Expr {
-                kind: ExprKind::Ident(format!("{}{fn_name}", mod_prefix(unit.id))),
-                span: callee.span.clone(),
-            };
+            {
+                return Expr {
+                    kind: ExprKind::Ident(format!("{}{fn_name}", mod_prefix(unit.id))),
+                    span: callee.span.clone(),
+                };
+            }
+            if self
+                .indices
+                .get(&unit.id)
+                .is_some_and(|idx| idx.externs.contains(fn_name))
+                || Self::is_builtin_callable(fn_name)
+            {
+                return callee.clone();
+            }
+            self.emit(
+                "E0201",
+                "unknown_function",
+                callee.span.clone(),
+                format!("function `{fn_name}` is not defined in this module"),
+                format!("ไม่พบฟังก์ชัน `{fn_name}` ในโมดูลนี้"),
+            );
+            return callee.clone();
         }
 
-        // 4. การสร้าง enum variant ภายในโมดูลตัวเอง (`id > 0`)
+        // 4. การสร้าง enum variant ภายในโมดูลตัวเอง (`id > 0`) — และบล็อก `root_enum.Variant(...)`
         if unit.id > 0
             && let ExprKind::Field {
                 base,
                 name: variant,
             } = &callee.kind
-            && let ExprKind::Ident(enum_name) = &base.kind
-            && !Self::is_shadowed(locals, enum_name)
-            && self
+            && let ExprKind::Ident(base_name) = &base.kind
+            && !Self::is_shadowed(locals, base_name)
+            && !Self::is_imported_std_alias(unit, base_name)
+            && !unit.import_targets.contains_key(base_name)
+        {
+            if self
                 .indices
                 .get(&unit.id)
-                .is_some_and(|idx| idx.enums.contains_key(enum_name))
-        {
-            return Expr {
-                kind: ExprKind::Field {
-                    base: Box::new(Expr {
-                        kind: ExprKind::Ident(format!("{}{enum_name}", mod_prefix(unit.id))),
-                        span: base.span.clone(),
-                    }),
-                    name: variant.clone(),
-                },
-                span: callee.span.clone(),
-            };
+                .is_some_and(|idx| idx.enums.contains_key(base_name))
+            {
+                return Expr {
+                    kind: ExprKind::Field {
+                        base: Box::new(Expr {
+                            kind: ExprKind::Ident(format!("{}{base_name}", mod_prefix(unit.id))),
+                            span: base.span.clone(),
+                        }),
+                        name: variant.clone(),
+                    },
+                    span: callee.span.clone(),
+                };
+            }
+            self.emit(
+                "E0201",
+                "unknown_symbol",
+                base.span.clone(),
+                format!("unknown symbol `{base_name}` in this module"),
+                format!("ไม่พบ `{base_name}` ในโมดูลนี้"),
+            );
+            return callee.clone();
         }
 
         self.rewrite_expr(unit, callee, generic_params, locals)

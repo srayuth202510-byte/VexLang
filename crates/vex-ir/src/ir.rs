@@ -428,6 +428,13 @@ pub enum IrInstKind {
         val: ValueId,
         enum_id: EnumId,
     },
+    /// อ่านฟิลด์ payload ของ `enum` ตาม `variant` และ `field_idx`
+    EnumFieldGet {
+        val: ValueId,
+        enum_id: EnumId,
+        variant: u32,
+        field_idx: u32,
+    },
     FieldGet {
         base: ValueId,
         struct_id: StructId,

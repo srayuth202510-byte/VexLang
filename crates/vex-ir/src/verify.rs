@@ -532,6 +532,58 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, IrType::U32, span, "EnumTag.result");
             }
+            IrInstKind::EnumFieldGet {
+                val,
+                enum_id,
+                variant,
+                field_idx,
+            } => {
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Enum(*enum_id), span, "EnumFieldGet.val");
+                }
+                if let Some(en) = self.enums.get(enum_id.0 as usize) {
+                    if let Some(v) = en.variants.get(*variant as usize) {
+                        if let Some(&expected_ty) = v.fields.get(*field_idx as usize) {
+                            self.verify_type_eq(
+                                inst.result_ty,
+                                expected_ty,
+                                span,
+                                "EnumFieldGet.result",
+                            );
+                        } else {
+                            self.emit(
+                                "E0301",
+                                "ir_invalid_enum_field",
+                                span,
+                                format!(
+                                    "enum `{}` variant `{}` field index {} out of bounds",
+                                    en.name, v.name, field_idx
+                                ),
+                                format!(
+                                    "ฟิลด์ลำดับ {field_idx} ของ enum `{}.{}` เกินขอบเขต",
+                                    en.name, v.name
+                                ),
+                            );
+                        }
+                    } else {
+                        self.emit(
+                            "E0301",
+                            "ir_invalid_enum_variant",
+                            span,
+                            format!("enum `{}` variant index {} out of bounds", en.name, variant),
+                            format!("variant ลำดับ {variant} ของ enum `{}` เกินขอบเขต", en.name),
+                        );
+                    }
+                } else {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_enum_id",
+                        span,
+                        format!("enum id {} out of bounds", enum_id.0),
+                        format!("enum id {} เกินขอบเขต", enum_id.0),
+                    );
+                }
+            }
             IrInstKind::FieldGet {
                 base,
                 struct_id,

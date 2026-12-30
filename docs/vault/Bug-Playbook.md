@@ -89,3 +89,51 @@
   - ให้ `Stmt::Defer` รัน `check_block(block, true)` / `check_expr(expr)` ภายใต้ `region_stack` ปัจจุบัน (ตรงตาม §5.1) พร้อม snapshot/restore เฉพาะ `MoveState` ของตัวแปรรอบนอกเพื่อไม่ให้ `move` ใน `defer` กระทบคำสั่งถัดไปใน body แต่คง propagated `escape_region`/`local_ref_origin`/`zero_on_free_tainted` และคง `defer_reads` สำหรับตรวจตอนจบ scope
   - ให้ `check_func` เรียก `check_defer_reads_down_to(0)` เฉพาะเมื่อ `!terminated` และเพิ่ม deduplication สำหรับ diagnostic ที่ซ้ำกันใน `vex-sema`
   - เพิ่ม fixtures `defer_arena_escape_assign.vex`, `defer_arena_escape_inout.vex`, `defer_dbg_zero_on_free.vex`, `defer_exclusivity_alias.vex` และ `move_let_param_noncopy.vex` (`D-017`)
+
+## BUG-007 — `t.eq` บน `enum` เปรียบเทียบเฉพาะ tag แล้วรายงานผ่านแบบ False-Green (`INH-001`)
+- **อาการ:** `t.eq(Value.Int(1), Value.Int(2))` และ `t.eq(Value.Text("ก"), Value.Text("ข"))` ผ่านใน `vex test` ทั้งที่ payload ต่างกัน
+- **สาเหตุ:** `crates/vex-ir/src/lower.rs` ในแขน `"eq"` สำหรับ `IrType::Enum(eid)` ปล่อยเฉพาะ `EnumTag(lhs) == EnumTag(rhs)` และไม่เคยเปรียบเทียบฟิลด์ payload ของ variant
+- **การแก้ไข:**
+  - เพิ่มคำสั่ง `IrInstKind::EnumFieldGet { val, enum_id, variant, field_idx }` พร้อม verifier ใน `crates/vex-ir/src/verify.rs` และ lowering ใน `crates/vex-backend-cranelift/src/lower.rs`
+  - เพิ่ม `is_eq_comparable_type` ใน `crates/vex-sema/src/lib.rs` ปฏิเสธ enum ที่มีฟิลด์เทียบไม่ได้ (เช่น `struct`/slice/container) ด้วย `E0202`
+  - เพิ่ม `lower_eq_values` ใน `crates/vex-ir/src/lower.rs` เทียบ tag ก่อนแล้วแตกกิ่งเทียบทุกฟิลด์ payload แบบ recursive (ไม่ `memcmp` byte ดิบเพื่อกัน padding และ pointer ของ `str`)
+
+## BUG-008 — Region Escape, `zero_on_free` Taint และ Local-Ref Escape หลุดผ่าน `EnumVariant` / `PointerCast` (`P1`, `INH-002`)
+- **อาการ:** คืนค่าจาก `@arena` หรือ `&local` ผ่าน `Value.Text(s)` หรือ `(*const u8)(p)` และเรียก `dbg(Value.Text(secret))` ภายใต้ `@arena(..., zero_on_free)` ผ่าน `vex check` โดยไม่ติด `E0209` / `E0221`
+- **สาเหตุ:** ใน `crates/vex-sema/src/ownership.rs` ฟังก์ชัน `expr_escape_region`, `expr_zero_on_free_tainted` และ `expr_local_ref_origin` ตกลง `_ => None` / `_ => false` สำหรับ `ExprKind::EnumVariant`, `ExprKind::PointerCast` และ `ExprKind::GenericStructLit`
+- **การแก้ไข:** เพิ่มแขน `EnumVariant`, `GenericStructLit` และ `PointerCast` ในทั้งสามฟังก์ชันให้ propagate region, taint และ `LocalRefOrigin` ครบทุกอาร์กิวเมนต์/ฟิลด์
+
+## BUG-009 — `os.exit(...)` ใน `vex test` ปิด runner ด้วย exit 0 และไม่มี JSON (`INH-001`)
+- **อาการ:** เทสต์ที่เรียก `os.exit(i32(0))` ทำให้ `vex test --format=json` จบด้วย exit 0, `stdout` ว่าง และข้ามเทสต์ที่เหลือทั้งหมด
+- **สาเหตุ:** `vex_os_exit_jit` ใน `crates/vex-backend-cranelift/src/runtime.rs` เรียก `std::process::exit(code)` โดยตรงภายในกระบวนการ JIT test runner
+- **การแก้ไข:**
+  - เพิ่ม TLS flag `IN_TEST_RUNNER` ใน `runtime.rs` (เปิดใน `run_jit_test_fn_with_trace`, ปิดหลังจบและใน `run_jit_with_trace`)
+  - เมื่อ `IN_TEST_RUNNER == true` ให้ `vex_os_exit_jit` บันทึก `Diagnostic` (`E0910`, `forbidden_os_exit_in_test`) ลง `LAST_PANIC` แทนการเรียก `process::exit`
+  - ใน `crates/vex-backend-cranelift/src/lower.rs` (`StdOp::OsExit` โหมด JIT) ตรวจ `__vex_panicked()` แล้ว abort ด้วย `emit_zero_return()` พร้อมผูก `span` ที่แม่นยำ
+
+## BUG-010 — Import จาก `target/`, hidden dir หรือ path escape เลี่ยงการตรวจ `--locked` (`D-054`)
+- **อาการ:** แก้ไฟล์ `.vex` ที่ dependency import จาก `target/` แล้วผลรันเปลี่ยนได้ทั้งที่ `--locked` ยังผ่าน
+- **สาเหตุ:** `crates/vex-cli/src/manifest.rs` (`collect_dep_files`) ข้าม `target/` และโฟลเดอร์ขึ้นต้นด้วย `.` ตอน hash `vex.lock` แต่ `crates/vex-cli/src/modules.rs` (`resolve_non_std_path`) ยังยอม resolve import เข้า `target/`, hidden dir, `..` และ symlink ที่หลุดนอก dependency root
+- **การแก้ไข:** เพิ่ม `validate_import_path` (ปฏิเสธ absolute path, `..`, `.`, `target` และ segment ขึ้นต้นด้วย `.`) และ `verify_dep_containment` บน canonical path ทั้งใน `Loader::visit` และ `GraphCollector::visit` คืน `E0201` (`invalid_import`) แบบ fail-closed
+
+## BUG-011 — `Vec` / `Map` / `SlotMap` เกิด Use-After-Free และ Double-Free ตอน `return` / move / reassign (`P1`)
+- **อาการ:** โค้ดที่ `vex build` สร้างขึ้นเรียก `free` container ก่อนส่งค่ากลับใน `Stmt::Return` และผู้เรียกเรียก `free` พื้นที่เดิมซ้ำตอนออก scope รวมถึงกรณี move (`b := a`) และ reassign (`b = make_vec()`)
+- **สาเหตุ:** `crates/vex-ir/src/lower.rs` ไม่ได้ตั้งค่า source slot ของ owned container เป็น null หลังย้ายความเป็นเจ้าของ, ไม่ได้ free ค่าเดิมก่อนเขียนทับใน `Assign`, และไม่ได้ลงทะเบียน `ParamMode::Move` container parameter ใน `cleanup_scopes`
+- **การแก้ไข:**
+  - เพิ่ม `emit_null_slot`, `is_owned_container`, `emit_container_free` และ `null_moved_owned_slot` (recursive ผ่าน `Ok`/`Err`, `StructLit`, `EnumVariant`)
+  - เรียกใช้ใน `Stmt::Return` (ก่อน `emit_defers_down_to(0)`), `ShortVarDecl`, `VarDecl`, `Assign` (free handle เดิมเมื่อไม่ self-assign), และ `ParamMode::Move` พร้อมลงทะเบียน `ParamMode::Move` container param ใน `cleanup_scopes` และ free ทันทีเมื่อทิ้งลง `_`
+
+## BUG-012 — AOT `io.read_line()` ตัดบรรทัดยาวกลางตัวอักษร UTF-8 และ JIT EOF ไม่สอดคล้อง (`D-022`)
+- **อาการ:** บรรทัดภาษาไทยยาวเกิน 4095 ไบต์ในไบนารีจาก `vex build` ถูกตัดกลาง UTF-8 กลายเป็นข้อมูลเสีย, ไม่ตรวจความถูกต้องของ UTF-8 และ JIT `vex_io_read_line_jit` คืน `Ok("")` เมื่อเจอ EOF
+- **สาเหตุ:** `__vex_io_read_line` ใน `crates/vex-backend-cranelift/src/object.rs` ใช้ fixed buffer `char buf[4096]` + `fgets` + `strlen` และ `__vex_text_is_valid_utf8` ยังยอมรับ overlong/surrogate ส่วน `runtime.rs` จับ `Ok(_)` แทนการแยก `Ok(0)`
+- **การแก้ไข:** เขียน `__vex_io_read_line` ใหม่ด้วย growing heap buffer (`fgetc`/`realloc`), คืน `Err("eof")` เมื่อ EOF, และตรวจด้วย `__vex_text_is_valid_utf8` แบบ strict RFC 3629 พร้อมให้ `vex_io_read_line_jit` คืน `Err("eof")` เมื่อ `read_line()` คืน `Ok(0)`
+
+## BUG-013 — โมดูลที่ถูก import เรียก symbol private ของไฟล์หลักได้โดยไม่ต้อง import กลับ (`D-018`)
+- **อาการ:** ไฟล์ที่ถูก import เรียกฟังก์ชัน/ชนิด/enum หรือ `extern "C"` ที่ไม่ได้ประกาศเป็น `pub` ในไฟล์หลัก (`id = 0`) ได้ตรงๆ
+- **สาเหตุ:** `crates/vex-sema/src/modules.rs` ใช้ prefix ว่าง `""` สำหรับไฟล์หลัก เมื่อโมดูลลูก (`unit.id > 0`) อ้างถึงชื่อที่ไม่พบในตัวเอง merger ปล่อยชื่อเดิมไว้จน `vex-sema` ไปจับคู่กับ symbol ของไฟล์หลัก
+- **การแก้ไข:** เก็บ `externs` ใน `ModuleIndex` และบังคับ module-local scoping สำหรับ `unit.id > 0` ใน `resolve_type_name`, `resolve_struct_lit_name`, `rewrite_call_callee` และ `rewrite_expr` โดยคืน `E0201` สำหรับชื่อที่ไม่ประกาศในโมดูลตัวเอง (ยกเว้น local vars, generic params, primitives/built-ins, `own.externs` และ `std/*` ที่ import จริง)
+
+## BUG-014 — `vex graph` รวมไฟล์ชื่อเดียวกันจากคนละโฟลเดอร์เป็นโหนดเดียว (`D-020`)
+- **อาการ:** เมื่อมี `a/util.vex` และ `b/util.vex` ผลของ `vex graph` เหลือเพียงโหนด `util.vex` เดียวและรวมขอบ/ฟังก์ชันชนกัน
+- **สาเหตุ:** `node_label` ใน `crates/vex-cli/src/modules.rs` ใช้เฉพาะ `file_name()` และ `seen_nodes` ใช้ชื่อสั้นเป็น key เช่นเดียวกับ `crates/vex-cli/src/graph.rs` ที่ dedup โหนดโดยไม่รวม `span.file`
+- **การแก้ไข:** ส่ง `base_dir` (canonical) เข้า `collect_module_graph` เพื่อสร้าง label แบบ relative path (`a/util.vex`, `b/util.vex`), เปลี่ยน `GraphCollector::seen_nodes` เป็น key ด้วย `PathBuf` และเปลี่ยน `graph.rs::seen_nodes` เป็น `(kind, name, span.file)`

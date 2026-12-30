@@ -1525,6 +1525,37 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 let tag = self.builder.ins().uextend(types::I32, tag8);
                 LoweredVal::Scalar(tag)
             }
+            IrInstKind::EnumFieldGet {
+                val,
+                enum_id,
+                variant,
+                field_idx,
+            } => {
+                let base_ptr = self.scalar(*val, &inst.span)?;
+                let en = self.enum_def(*enum_id, &inst.span)?;
+                let Some(v) = en.variants.get(*variant as usize) else {
+                    return Err(backend_err(
+                        &inst.span,
+                        format!("invalid enum variant index {variant} on `{}`", en.name),
+                        format!("ไม่พบ variant ลำดับ {variant} ของ enum `{}`", en.name),
+                    ));
+                };
+                let (Some(&f_ty), Some(&f_off)) = (
+                    v.fields.get(*field_idx as usize),
+                    v.field_offsets.get(*field_idx as usize),
+                ) else {
+                    return Err(backend_err(
+                        &inst.span,
+                        format!(
+                            "invalid field index {field_idx} on enum `{}.{}`",
+                            en.name, v.name
+                        ),
+                        format!("ไม่พบฟิลด์ลำดับ {field_idx} ของ enum `{}.{}`", en.name, v.name),
+                    ));
+                };
+                let f_addr = self.builder.ins().iadd_imm(base_ptr, i64::from(f_off));
+                self.emit_load_ty(f_addr, f_ty, &inst.span)?
+            }
             IrInstKind::FieldGet {
                 base,
                 struct_id,
@@ -2484,6 +2515,19 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                             .module
                             .declare_func_in_func(self.rt.os_exit, self.builder.func);
                         let _ = self.builder.ins().call(f, &[code]);
+                        if self.is_jit {
+                            let panicked_ref = self
+                                .module
+                                .declare_func_in_func(self.rt.panicked, self.builder.func);
+                            let pcall = self.builder.ins().call(panicked_ref, &[]);
+                            let pflag = self.builder.inst_results(pcall)[0];
+                            self.emit_check_or_continue(
+                                pflag,
+                                "`os.exit` is forbidden inside `vex test`",
+                                "ไม่อนุญาตให้เรียก `os.exit` ภายใน `vex test`",
+                                &inst.span,
+                            )?;
+                        }
                         LoweredVal::Void
                     }
                     StdOp::ClockNowMs => {

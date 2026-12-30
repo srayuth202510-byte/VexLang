@@ -3840,6 +3840,27 @@ impl Checker {
         }
     }
 
+    fn is_eq_comparable_type(&self, ty: &Type, visiting: &mut BTreeSet<String>) -> bool {
+        if ty.is_numeric() || matches!(ty, Type::Bool | Type::Str) {
+            return true;
+        }
+        let Type::Enum(name) = ty else {
+            return false;
+        };
+        if !visiting.insert(name.clone()) {
+            return false;
+        }
+        let ok = self.enums.get(name).is_some_and(|info| {
+            info.variants.iter().all(|v| {
+                v.fields
+                    .iter()
+                    .all(|ft| self.is_eq_comparable_type(ft, visiting))
+            })
+        });
+        let _ = visiting.remove(name);
+        ok
+    }
+
     fn check_slotmap_method(
         &mut self,
         base: &Expr,
@@ -3907,9 +3928,7 @@ impl Checker {
                         self.emit_type_mismatch(&args[1].expr, &lhs_ty, &rhs_ty);
                         return None;
                     }
-                    if !(lhs_ty.is_numeric()
-                        || matches!(lhs_ty, Type::Bool | Type::Str | Type::Enum(_)))
-                    {
+                    if !self.is_eq_comparable_type(&lhs_ty, &mut BTreeSet::new()) {
                         self.emit(
                             "E0202",
                             "invalid_eq_type",
