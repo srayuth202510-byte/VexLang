@@ -574,6 +574,197 @@ void __vex_trace_event(
     (void)line;
     (void)col;
 }
+
+uint64_t __vex_text_byte_len(const uint8_t *p, uint64_t len) { (void)p; return len; }
+uint64_t __vex_text_cp_count(const uint8_t *p, uint64_t len) {
+    uint64_t n = 0;
+    for (uint64_t i = 0; i < len; i++) { if ((p[i] & 0xC0) != 0x80) n++; }
+    return n;
+}
+static int vex_is_thai_ext(uint32_t cp) {
+    return cp == 0x0E31 || (cp >= 0x0E33 && cp <= 0x0E3A) || (cp >= 0x0E47 && cp <= 0x0E4E)
+        || (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0xFE00 && cp <= 0xFE0F) || cp == 0x200D;
+}
+static uint32_t vex_utf8_next(const uint8_t *p, uint64_t len, uint64_t *pos) {
+    uint64_t i = *pos;
+    if (i >= len) return 0;
+    uint8_t b0 = p[i];
+    if (b0 < 0x80) { *pos = i + 1; return b0; }
+    if ((b0 & 0xE0) == 0xC0 && i + 1 < len) { *pos = i + 2; return ((uint32_t)(b0 & 0x1F) << 6) | (p[i+1] & 0x3F); }
+    if ((b0 & 0xF0) == 0xE0 && i + 2 < len) { *pos = i + 3; return ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(p[i+1] & 0x3F) << 6) | (p[i+2] & 0x3F); }
+    if ((b0 & 0xF8) == 0xF0 && i + 3 < len) { *pos = i + 4; return ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(p[i+1] & 0x3F) << 12) | ((uint32_t)(p[i+2] & 0x3F) << 6) | (p[i+3] & 0x3F); }
+    *pos = i + 1; return 0xFFFD;
+}
+uint64_t __vex_text_grapheme_next(const uint8_t *p, uint64_t len, uint64_t idx) {
+    if (idx >= len) return len;
+    uint64_t pos = idx;
+    uint32_t first = vex_utf8_next(p, len, &pos);
+    if (first == '\r' && pos < len && p[pos] == '\n') return pos + 1;
+    while (pos < len) {
+        uint64_t save = pos;
+        uint32_t cp = vex_utf8_next(p, len, &pos);
+        if (!vex_is_thai_ext(cp)) { pos = save; break; }
+    }
+    return pos;
+}
+uint64_t __vex_text_grapheme_count(const uint8_t *p, uint64_t len) {
+    uint64_t n = 0, i = 0;
+    while (i < len) { uint64_t nx = __vex_text_grapheme_next(p, len, i); if (nx <= i) break; n++; i = nx; }
+    return n;
+}
+void __vex_text_nfc(const uint8_t *p, uint64_t len, const uint8_t **out_p, uint64_t *out_l) {
+    if (out_p) *out_p = p;
+    if (out_l) *out_l = len;
+}
+uint8_t __vex_text_is_valid_utf8(const uint8_t *p, uint64_t len) {
+    uint64_t i = 0;
+    while (i < len) {
+        uint8_t b = p[i];
+        if (b < 0x80) i++;
+        else if ((b & 0xE0) == 0xC0 && i + 1 < len && (p[i+1] & 0xC0) == 0x80) i += 2;
+        else if ((b & 0xF0) == 0xE0 && i + 2 < len && (p[i+1] & 0xC0) == 0x80 && (p[i+2] & 0xC0) == 0x80) i += 3;
+        else if ((b & 0xF8) == 0xF0 && i + 3 < len && (p[i+1] & 0xC0) == 0x80 && (p[i+2] & 0xC0) == 0x80 && (p[i+3] & 0xC0) == 0x80) i += 4;
+        else return 0;
+    }
+    return 1;
+}
+void __vex_io_print(const uint8_t *p, uint64_t len) { if (p && len) fwrite(p, 1, (size_t)len, stdout); fflush(stdout); }
+void __vex_io_println(const uint8_t *p, uint64_t len) { if (p && len) fwrite(p, 1, (size_t)len, stdout); fputc('\n', stdout); fflush(stdout); }
+void __vex_io_eprint(const uint8_t *p, uint64_t len) { if (p && len) fwrite(p, 1, (size_t)len, stderr); fflush(stderr); }
+uint8_t __vex_io_read_line(const uint8_t **out_p, uint64_t *out_l) {
+    char buf[4096];
+    if (!fgets(buf, sizeof(buf), stdin)) {
+        static const char e[] = "eof";
+        if (out_p) *out_p = (const uint8_t *)e;
+        if (out_l) *out_l = 3;
+        return 1;
+    }
+    size_t n = strlen(buf);
+    while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r')) n--;
+    uint8_t *copy = (uint8_t *)malloc(n ? n : 1);
+    if (!copy) return 1;
+    if (n) memcpy(copy, buf, n);
+    if (out_p) *out_p = copy;
+    if (out_l) *out_l = (uint64_t)n;
+    return 0;
+}
+void __vex_os_args(const uint8_t **out_p, uint64_t *out_l) { if (out_p) *out_p = NULL; if (out_l) *out_l = 0; }
+uint8_t __vex_os_getenv(const uint8_t *kp, uint64_t kl, const uint8_t **out_p, uint64_t *out_l) {
+    char *k = (char *)malloc((size_t)kl + 1);
+    if (!k) return 1;
+    if (kl) memcpy(k, kp, (size_t)kl);
+    k[kl] = '\0';
+    const char *v = getenv(k);
+    free(k);
+    if (!v) {
+        static const char e[] = "env var not set";
+        if (out_p) *out_p = (const uint8_t *)e;
+        if (out_l) *out_l = 15;
+        return 1;
+    }
+    if (out_p) *out_p = (const uint8_t *)v;
+    if (out_l) *out_l = (uint64_t)strlen(v);
+    return 0;
+}
+void __vex_os_exit(int32_t code) { exit(code); }
+uint64_t __vex_clock_now_ms(void) { return 0; }
+int32_t __vex_net_tcp_connect(const uint8_t *ap, uint64_t al, const uint8_t **ep, uint64_t *el) {
+    (void)ap; (void)al;
+    static const char e[] = "network disabled in safe runtime";
+    if (ep) *ep = (const uint8_t *)e;
+    if (el) *el = sizeof(e) - 1;
+    return -1;
+}
+typedef struct { uint8_t *data; uint64_t len; uint64_t cap; uint64_t es; } vex_vec_t;
+void *__vex_vec_new(uint64_t cap, uint64_t es, uint64_t ea) {
+    (void)ea;
+    vex_vec_t *v = (vex_vec_t *)calloc(1, sizeof(vex_vec_t));
+    if (!v) return NULL;
+    v->es = es ? es : 1;
+    v->cap = cap ? cap : 4;
+    v->data = (uint8_t *)calloc((size_t)v->cap, (size_t)v->es);
+    return v;
+}
+void __vex_vec_push(void *vp, const uint8_t *val) {
+    vex_vec_t *v = (vex_vec_t *)vp;
+    if (!v || !val) return;
+    if (v->len >= v->cap) {
+        v->cap *= 2;
+        v->data = (uint8_t *)realloc(v->data, (size_t)(v->cap * v->es));
+    }
+    memcpy(v->data + v->len * v->es, val, (size_t)v->es);
+    v->len++;
+}
+uint8_t __vex_vec_get(void *vp, uint64_t idx, uint8_t *out) {
+    vex_vec_t *v = (vex_vec_t *)vp;
+    if (!v || !out || idx >= v->len) {
+        static const char e[] = "index out of bounds";
+        uint64_t ep = (uint64_t)(uintptr_t)e, el = sizeof(e) - 1;
+        if (out) { memcpy(out, &ep, 8); memcpy(out + 8, &el, 8); }
+        return 1;
+    }
+    memcpy(out, v->data + idx * v->es, (size_t)v->es);
+    return 0;
+}
+uint64_t __vex_vec_len(void *vp) { return vp ? ((vex_vec_t *)vp)->len : 0; }
+void __vex_vec_free(void *vp) { if (vp) { free(((vex_vec_t *)vp)->data); free(vp); } }
+
+typedef struct { uint8_t *k; uint64_t kl; uint8_t *v; } vex_map_entry_t;
+typedef struct { vex_map_entry_t *entries; uint64_t len; uint64_t cap; uint8_t kstr; uint64_t ks; uint64_t vs; } vex_map_t;
+void *__vex_map_new(uint64_t cap, uint8_t kstr, uint64_t ks, uint64_t vs, uint64_t va) {
+    (void)va;
+    vex_map_t *m = (vex_map_t *)calloc(1, sizeof(vex_map_t));
+    if (!m) return NULL;
+    m->kstr = kstr; m->ks = ks ? ks : 1; m->vs = vs ? vs : 1; m->cap = cap ? cap : 4;
+    m->entries = (vex_map_entry_t *)calloc((size_t)m->cap, sizeof(vex_map_entry_t));
+    return m;
+}
+static void vex_map_key_slice(vex_map_t *m, const uint8_t *kp, const uint8_t **out_k, uint64_t *out_kl) {
+    if (m->kstr) {
+        uint64_t p = 0, l = 0; memcpy(&p, kp, 8); memcpy(&l, kp + 8, 8);
+        *out_k = (const uint8_t *)(uintptr_t)p; *out_kl = l;
+    } else { *out_k = kp; *out_kl = m->ks; }
+}
+void __vex_map_insert(void *mp, const uint8_t *kp, const uint8_t *vp) {
+    vex_map_t *m = (vex_map_t *)mp;
+    if (!m || !kp || !vp) return;
+    const uint8_t *kb; uint64_t kl; vex_map_key_slice(m, kp, &kb, &kl);
+    for (uint64_t i = 0; i < m->len; i++) {
+        if (m->entries[i].kl == kl && (kl == 0 || memcmp(m->entries[i].k, kb, (size_t)kl) == 0)) {
+            memcpy(m->entries[i].v, vp, (size_t)m->vs); return;
+        }
+    }
+    if (m->len >= m->cap) {
+        m->cap *= 2;
+        m->entries = (vex_map_entry_t *)realloc(m->entries, (size_t)m->cap * sizeof(vex_map_entry_t));
+    }
+    uint8_t *kc = (uint8_t *)malloc((size_t)(kl ? kl : 1));
+    uint8_t *vc = (uint8_t *)malloc((size_t)m->vs);
+    if (kl) memcpy(kc, kb, (size_t)kl);
+    memcpy(vc, vp, (size_t)m->vs);
+    m->entries[m->len].k = kc; m->entries[m->len].kl = kl; m->entries[m->len].v = vc; m->len++;
+}
+uint8_t __vex_map_get(void *mp, const uint8_t *kp, uint8_t *out) {
+    vex_map_t *m = (vex_map_t *)mp;
+    if (!m || !kp || !out) return 1;
+    const uint8_t *kb; uint64_t kl; vex_map_key_slice(m, kp, &kb, &kl);
+    for (uint64_t i = 0; i < m->len; i++) {
+        if (m->entries[i].kl == kl && (kl == 0 || memcmp(m->entries[i].k, kb, (size_t)kl) == 0)) {
+            memcpy(out, m->entries[i].v, (size_t)m->vs); return 0;
+        }
+    }
+    static const char e[] = "key not found";
+    uint64_t ep = (uint64_t)(uintptr_t)e, el = sizeof(e) - 1;
+    memcpy(out, &ep, 8); memcpy(out + 8, &el, 8);
+    return 1;
+}
+uint64_t __vex_map_len(void *mp) { return mp ? ((vex_map_t *)mp)->len : 0; }
+void __vex_map_free(void *mp) {
+    vex_map_t *m = (vex_map_t *)mp;
+    if (!m) return;
+    for (uint64_t i = 0; i < m->len; i++) { free(m->entries[i].k); free(m->entries[i].v); }
+    free(m->entries); free(m);
+}
 "#;
 
 /// RAII guard สำหรับลบโฟลเดอร์ชั่วคราวหลัง link เสร็จ (หรือล้มเหลว)

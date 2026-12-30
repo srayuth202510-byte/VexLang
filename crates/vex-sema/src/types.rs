@@ -69,9 +69,19 @@ pub enum Type {
     ConstPtr(Box<Type>),
     MutPtr(Box<Type>),
     Slice(Box<Type>),
-    Result { ok: Box<Type>, err: Box<Type> },
+    Result {
+        ok: Box<Type>,
+        err: Box<Type>,
+    },
     SlotMap(Box<Type>),
     Handle(Box<Type>),
+    /// ชนิด dynamic array built-in (`Vec[T]`, `D-022`)
+    Vec(Box<Type>),
+    /// ชนิด map built-in (`Map[K, V]`, `D-022`)
+    Map {
+        key: Box<Type>,
+        val: Box<Type>,
+    },
     TestingT,
     Struct(String),
     Enum(String),
@@ -182,9 +192,13 @@ impl Type {
     #[must_use]
     pub fn can_hold_region_ref(&self, structs: &BTreeMap<String, StructInfo>) -> bool {
         match self {
-            Self::Str | Self::Slice(_) | Self::ConstPtr(_) | Self::MutPtr(_) | Self::SlotMap(_) => {
-                true
-            }
+            Self::Str
+            | Self::Slice(_)
+            | Self::ConstPtr(_)
+            | Self::MutPtr(_)
+            | Self::SlotMap(_)
+            | Self::Vec(_)
+            | Self::Map { .. } => true,
             Self::Result { ok, err } => {
                 ok.can_hold_region_ref(structs) || err.can_hold_region_ref(structs)
             }
@@ -239,7 +253,12 @@ impl Type {
             | Self::ConstPtr(_)
             | Self::MutPtr(_)
             | Self::Handle(_) => true,
-            Self::Slice(_) | Self::SlotMap(_) | Self::TestingT | Self::Enum(_) => false,
+            Self::Slice(_)
+            | Self::SlotMap(_)
+            | Self::Vec(_)
+            | Self::Map { .. }
+            | Self::TestingT
+            | Self::Enum(_) => false,
             Self::Result { ok, err } => ok.is_copy(structs) && err.is_copy(structs),
             Self::Struct(name) => structs.get(name).is_some_and(|info| {
                 // ป้องกัน recursion กรณี struct ผิดพลาดก่อนผ่านการตรวจวงจร
@@ -275,6 +294,10 @@ impl Type {
             }
             Self::SlotMap(elem) => format!("SlotMap[{}]", elem.display_name()),
             Self::Handle(elem) => format!("Handle[{}]", elem.display_name()),
+            Self::Vec(elem) => format!("Vec[{}]", elem.display_name()),
+            Self::Map { key, val } => {
+                format!("Map[{}, {}]", key.display_name(), val.display_name())
+            }
             Self::TestingT => "testing.T".to_string(),
             Self::Struct(name) | Self::Enum(name) => name.clone(),
         }

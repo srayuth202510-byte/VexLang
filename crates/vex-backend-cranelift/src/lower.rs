@@ -316,6 +316,31 @@ struct RuntimeIds {
     slotmap_free: ClFuncId,
     test_fail: ClFuncId,
     trace_event: ClFuncId,
+    text_byte_len: ClFuncId,
+    text_cp_count: ClFuncId,
+    text_grapheme_count: ClFuncId,
+    text_grapheme_next: ClFuncId,
+    text_nfc: ClFuncId,
+    text_is_valid_utf8: ClFuncId,
+    io_print: ClFuncId,
+    io_println: ClFuncId,
+    io_eprint: ClFuncId,
+    io_read_line: ClFuncId,
+    os_args: ClFuncId,
+    os_getenv: ClFuncId,
+    os_exit: ClFuncId,
+    clock_now_ms: ClFuncId,
+    net_tcp_connect: ClFuncId,
+    vec_new: ClFuncId,
+    vec_push: ClFuncId,
+    vec_get: ClFuncId,
+    vec_len: ClFuncId,
+    vec_free: ClFuncId,
+    map_new: ClFuncId,
+    map_insert: ClFuncId,
+    map_get: ClFuncId,
+    map_len: ClFuncId,
+    map_free: ClFuncId,
 }
 
 /// คอมไพล์ทุกฟังก์ชันใน `IrModule<Verified>` ลง `module` (ใช้ร่วมกันทั้ง JIT และ Object)
@@ -690,6 +715,113 @@ fn declare_runtime_helpers<M: Module>(
     trace_event_sig.params.push(AbiParam::new(types::I32)); // line
     trace_event_sig.params.push(AbiParam::new(types::I32)); // col
 
+    let make_str_to_u64 = |m: &mut M| {
+        let mut sig = m.make_signature();
+        sig.params.push(AbiParam::new(ptr_ty));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        sig
+    };
+    let make_str_void = |m: &mut M| {
+        let mut sig = m.make_signature();
+        sig.params.push(AbiParam::new(ptr_ty));
+        sig.params.push(AbiParam::new(types::I64));
+        sig
+    };
+    let make_str_to_u8 = |m: &mut M| {
+        let mut sig = m.make_signature();
+        sig.params.push(AbiParam::new(ptr_ty));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I8));
+        sig
+    };
+    let mut text_gn_sig = module.make_signature();
+    text_gn_sig.params.push(AbiParam::new(ptr_ty));
+    text_gn_sig.params.push(AbiParam::new(types::I64));
+    text_gn_sig.params.push(AbiParam::new(types::I64));
+    text_gn_sig.returns.push(AbiParam::new(types::I64));
+
+    let mut text_nfc_sig = module.make_signature();
+    text_nfc_sig.params.push(AbiParam::new(ptr_ty));
+    text_nfc_sig.params.push(AbiParam::new(types::I64));
+    text_nfc_sig.params.push(AbiParam::new(ptr_ty));
+    text_nfc_sig.params.push(AbiParam::new(ptr_ty));
+
+    let mut out_pair_ret_u8_sig = module.make_signature();
+    out_pair_ret_u8_sig.params.push(AbiParam::new(ptr_ty));
+    out_pair_ret_u8_sig.params.push(AbiParam::new(ptr_ty));
+    out_pair_ret_u8_sig.returns.push(AbiParam::new(types::I8));
+
+    let mut out_pair_void_sig = module.make_signature();
+    out_pair_void_sig.params.push(AbiParam::new(ptr_ty));
+    out_pair_void_sig.params.push(AbiParam::new(ptr_ty));
+
+    let mut str_out_pair_u8_sig = module.make_signature();
+    str_out_pair_u8_sig.params.push(AbiParam::new(ptr_ty));
+    str_out_pair_u8_sig.params.push(AbiParam::new(types::I64));
+    str_out_pair_u8_sig.params.push(AbiParam::new(ptr_ty));
+    str_out_pair_u8_sig.params.push(AbiParam::new(ptr_ty));
+    str_out_pair_u8_sig.returns.push(AbiParam::new(types::I8));
+
+    let mut str_out_pair_i32_sig = module.make_signature();
+    str_out_pair_i32_sig.params.push(AbiParam::new(ptr_ty));
+    str_out_pair_i32_sig.params.push(AbiParam::new(types::I64));
+    str_out_pair_i32_sig.params.push(AbiParam::new(ptr_ty));
+    str_out_pair_i32_sig.params.push(AbiParam::new(ptr_ty));
+    str_out_pair_i32_sig.returns.push(AbiParam::new(types::I32));
+
+    let mut exit_sig = module.make_signature();
+    exit_sig.params.push(AbiParam::new(types::I32));
+
+    let mut clock_sig = module.make_signature();
+    clock_sig.returns.push(AbiParam::new(types::I64));
+
+    let mut vec_new_sig = module.make_signature();
+    vec_new_sig.params.push(AbiParam::new(types::I64));
+    vec_new_sig.params.push(AbiParam::new(types::I64));
+    vec_new_sig.params.push(AbiParam::new(types::I64));
+    vec_new_sig.returns.push(AbiParam::new(ptr_ty));
+
+    let mut ptr_ptr_sig = module.make_signature();
+    ptr_ptr_sig.params.push(AbiParam::new(ptr_ty));
+    ptr_ptr_sig.params.push(AbiParam::new(ptr_ty));
+
+    let mut vec_get_sig = module.make_signature();
+    vec_get_sig.params.push(AbiParam::new(ptr_ty));
+    vec_get_sig.params.push(AbiParam::new(types::I64));
+    vec_get_sig.params.push(AbiParam::new(ptr_ty));
+    vec_get_sig.returns.push(AbiParam::new(types::I8));
+
+    let mut ptr_to_u64_sig = module.make_signature();
+    ptr_to_u64_sig.params.push(AbiParam::new(ptr_ty));
+    ptr_to_u64_sig.returns.push(AbiParam::new(types::I64));
+
+    let mut ptr_void_sig = module.make_signature();
+    ptr_void_sig.params.push(AbiParam::new(ptr_ty));
+
+    let mut map_new_sig = module.make_signature();
+    map_new_sig.params.push(AbiParam::new(types::I64));
+    map_new_sig.params.push(AbiParam::new(types::I8));
+    map_new_sig.params.push(AbiParam::new(types::I64));
+    map_new_sig.params.push(AbiParam::new(types::I64));
+    map_new_sig.params.push(AbiParam::new(types::I64));
+    map_new_sig.returns.push(AbiParam::new(ptr_ty));
+
+    let mut map_insert_sig = module.make_signature();
+    map_insert_sig.params.push(AbiParam::new(ptr_ty));
+    map_insert_sig.params.push(AbiParam::new(ptr_ty));
+    map_insert_sig.params.push(AbiParam::new(ptr_ty));
+
+    let mut map_get_sig = module.make_signature();
+    map_get_sig.params.push(AbiParam::new(ptr_ty));
+    map_get_sig.params.push(AbiParam::new(ptr_ty));
+    map_get_sig.params.push(AbiParam::new(ptr_ty));
+    map_get_sig.returns.push(AbiParam::new(types::I8));
+
+    let str_u64 = make_str_to_u64(module);
+    let str_void = make_str_void(module);
+    let str_u8 = make_str_to_u8(module);
+
     Ok(RuntimeIds {
         panic: decl(module, "__vex_panic", &panic_sig)?,
         panicked: decl(module, "__vex_panicked", &panicked_sig)?,
@@ -739,6 +871,31 @@ fn declare_runtime_helpers<M: Module>(
         slotmap_free: decl(module, "__vex_slotmap_free", &sm_free_sig)?,
         test_fail: decl(module, "__vex_test_fail", &test_fail_sig)?,
         trace_event: decl(module, "__vex_trace_event", &trace_event_sig)?,
+        text_byte_len: decl(module, "__vex_text_byte_len", &str_u64)?,
+        text_cp_count: decl(module, "__vex_text_cp_count", &str_u64)?,
+        text_grapheme_count: decl(module, "__vex_text_grapheme_count", &str_u64)?,
+        text_grapheme_next: decl(module, "__vex_text_grapheme_next", &text_gn_sig)?,
+        text_nfc: decl(module, "__vex_text_nfc", &text_nfc_sig)?,
+        text_is_valid_utf8: decl(module, "__vex_text_is_valid_utf8", &str_u8)?,
+        io_print: decl(module, "__vex_io_print", &str_void)?,
+        io_println: decl(module, "__vex_io_println", &str_void)?,
+        io_eprint: decl(module, "__vex_io_eprint", &str_void)?,
+        io_read_line: decl(module, "__vex_io_read_line", &out_pair_ret_u8_sig)?,
+        os_args: decl(module, "__vex_os_args", &out_pair_void_sig)?,
+        os_getenv: decl(module, "__vex_os_getenv", &str_out_pair_u8_sig)?,
+        os_exit: decl(module, "__vex_os_exit", &exit_sig)?,
+        clock_now_ms: decl(module, "__vex_clock_now_ms", &clock_sig)?,
+        net_tcp_connect: decl(module, "__vex_net_tcp_connect", &str_out_pair_i32_sig)?,
+        vec_new: decl(module, "__vex_vec_new", &vec_new_sig)?,
+        vec_push: decl(module, "__vex_vec_push", &ptr_ptr_sig)?,
+        vec_get: decl(module, "__vex_vec_get", &vec_get_sig)?,
+        vec_len: decl(module, "__vex_vec_len", &ptr_to_u64_sig)?,
+        vec_free: decl(module, "__vex_vec_free", &ptr_void_sig)?,
+        map_new: decl(module, "__vex_map_new", &map_new_sig)?,
+        map_insert: decl(module, "__vex_map_insert", &map_insert_sig)?,
+        map_get: decl(module, "__vex_map_get", &map_get_sig)?,
+        map_len: decl(module, "__vex_map_len", &ptr_to_u64_sig)?,
+        map_free: decl(module, "__vex_map_free", &ptr_void_sig)?,
     })
 }
 
@@ -2133,6 +2290,490 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 self.builder.seal_block(fail_bb);
                 self.builder.seal_block(ok_bb);
                 self.builder.switch_to_block(ok_bb);
+                LoweredVal::Void
+            }
+            IrInstKind::StdCall {
+                op,
+                args,
+                result_id,
+            } => {
+                use vex_ir::StdOp;
+                let to_u64 = |b: &mut FunctionBuilder<'_>, v: ClValue, ptr_ty: ClType| {
+                    if ptr_ty == types::I64 {
+                        v
+                    } else {
+                        b.ins().uextend(types::I64, v)
+                    }
+                };
+                match op {
+                    StdOp::TextUtf8ByteLen
+                    | StdOp::TextUtf8CodepointCount
+                    | StdOp::TextUtf8GraphemeCount => {
+                        let (p, l) = self.str_pair(args[0], &inst.span)?;
+                        let l64 = to_u64(&mut self.builder, l, self.ptr_ty);
+                        let rid = match op {
+                            StdOp::TextUtf8ByteLen => self.rt.text_byte_len,
+                            StdOp::TextUtf8CodepointCount => self.rt.text_cp_count,
+                            _ => self.rt.text_grapheme_count,
+                        };
+                        let f = self.module.declare_func_in_func(rid, self.builder.func);
+                        let call = self.builder.ins().call(f, &[p, l64]);
+                        let v = self.builder.inst_results(call)[0];
+                        let out = if self.ptr_ty == types::I64 {
+                            v
+                        } else {
+                            self.builder.ins().ireduce(self.ptr_ty, v)
+                        };
+                        LoweredVal::Scalar(out)
+                    }
+                    StdOp::TextGraphemeNext => {
+                        let (p, l) = self.str_pair(args[0], &inst.span)?;
+                        let l64 = to_u64(&mut self.builder, l, self.ptr_ty);
+                        let idx = self.scalar(args[1], &inst.span)?;
+                        let idx64 = to_u64(&mut self.builder, idx, self.ptr_ty);
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.text_grapheme_next, self.builder.func);
+                        let call = self.builder.ins().call(f, &[p, l64, idx64]);
+                        let v = self.builder.inst_results(call)[0];
+                        let out = if self.ptr_ty == types::I64 {
+                            v
+                        } else {
+                            self.builder.ins().ireduce(self.ptr_ty, v)
+                        };
+                        LoweredVal::Scalar(out)
+                    }
+                    StdOp::TextNfc => {
+                        let (p, l) = self.str_pair(args[0], &inst.span)?;
+                        let l64 = to_u64(&mut self.builder, l, self.ptr_ty);
+                        let op_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            16,
+                            3,
+                        ));
+                        let base = self.builder.ins().stack_addr(self.ptr_ty, op_slot, 0);
+                        let len_ptr = self.builder.ins().iadd_imm(base, 8);
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.text_nfc, self.builder.func);
+                        let _ = self.builder.ins().call(f, &[p, l64, base, len_ptr]);
+                        let out_p = self
+                            .builder
+                            .ins()
+                            .load(self.ptr_ty, MemFlags::new(), base, 0);
+                        let out_l =
+                            self.builder
+                                .ins()
+                                .load(types::I64, MemFlags::new(), len_ptr, 0);
+                        let out_l_p = if self.ptr_ty == types::I64 {
+                            out_l
+                        } else {
+                            self.builder.ins().ireduce(self.ptr_ty, out_l)
+                        };
+                        LoweredVal::Str(out_p, out_l_p)
+                    }
+                    StdOp::TextIsValidUtf8 => {
+                        let (p, l) = self.str_pair(args[0], &inst.span)?;
+                        let l64 = to_u64(&mut self.builder, l, self.ptr_ty);
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.text_is_valid_utf8, self.builder.func);
+                        let call = self.builder.ins().call(f, &[p, l64]);
+                        LoweredVal::Scalar(self.builder.inst_results(call)[0])
+                    }
+                    StdOp::IoPrint | StdOp::IoPrintln | StdOp::IoEprint => {
+                        let (p, l) = self.str_pair(args[0], &inst.span)?;
+                        let l64 = to_u64(&mut self.builder, l, self.ptr_ty);
+                        let rid = match op {
+                            StdOp::IoPrint => self.rt.io_print,
+                            StdOp::IoPrintln => self.rt.io_println,
+                            _ => self.rt.io_eprint,
+                        };
+                        let f = self.module.declare_func_in_func(rid, self.builder.func);
+                        let _ = self.builder.ins().call(f, &[p, l64]);
+                        LoweredVal::Void
+                    }
+                    StdOp::IoReadLine => {
+                        let rid = (*result_id).ok_or_else(|| {
+                            backend_err(
+                                &inst.span,
+                                "missing ResultId for io.read_line",
+                                "ขาด ResultId",
+                            )
+                        })?;
+                        let res = self.ir.results()[rid.0 as usize].clone();
+                        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            res.size,
+                            align_shift(res.align),
+                        ));
+                        let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                        let pay_ptr = self
+                            .builder
+                            .ins()
+                            .iadd_imm(base, i64::from(res.payload_offset));
+                        let len_ptr = self.builder.ins().iadd_imm(pay_ptr, 8);
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.io_read_line, self.builder.func);
+                        let call = self.builder.ins().call(f, &[pay_ptr, len_ptr]);
+                        let tag = self.builder.inst_results(call)[0];
+                        self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                        LoweredVal::Scalar(base)
+                    }
+                    StdOp::OsArgs => {
+                        let op_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            16,
+                            3,
+                        ));
+                        let base = self.builder.ins().stack_addr(self.ptr_ty, op_slot, 0);
+                        let len_ptr = self.builder.ins().iadd_imm(base, 8);
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.os_args, self.builder.func);
+                        let _ = self.builder.ins().call(f, &[base, len_ptr]);
+                        let out_p = self
+                            .builder
+                            .ins()
+                            .load(self.ptr_ty, MemFlags::new(), base, 0);
+                        let out_l =
+                            self.builder
+                                .ins()
+                                .load(types::I64, MemFlags::new(), len_ptr, 0);
+                        let out_l_p = if self.ptr_ty == types::I64 {
+                            out_l
+                        } else {
+                            self.builder.ins().ireduce(self.ptr_ty, out_l)
+                        };
+                        LoweredVal::Str(out_p, out_l_p)
+                    }
+                    StdOp::OsGetenv => {
+                        let rid = (*result_id).ok_or_else(|| {
+                            backend_err(
+                                &inst.span,
+                                "missing ResultId for os.getenv",
+                                "ขาด ResultId",
+                            )
+                        })?;
+                        let res = self.ir.results()[rid.0 as usize].clone();
+                        let (kp, kl) = self.str_pair(args[0], &inst.span)?;
+                        let kl64 = to_u64(&mut self.builder, kl, self.ptr_ty);
+                        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            res.size,
+                            align_shift(res.align),
+                        ));
+                        let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                        let pay_ptr = self
+                            .builder
+                            .ins()
+                            .iadd_imm(base, i64::from(res.payload_offset));
+                        let len_ptr = self.builder.ins().iadd_imm(pay_ptr, 8);
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.os_getenv, self.builder.func);
+                        let call = self.builder.ins().call(f, &[kp, kl64, pay_ptr, len_ptr]);
+                        let tag = self.builder.inst_results(call)[0];
+                        self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                        LoweredVal::Scalar(base)
+                    }
+                    StdOp::OsExit => {
+                        let code = self.scalar(args[0], &inst.span)?;
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.os_exit, self.builder.func);
+                        let _ = self.builder.ins().call(f, &[code]);
+                        LoweredVal::Void
+                    }
+                    StdOp::ClockNowMs => {
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.clock_now_ms, self.builder.func);
+                        let call = self.builder.ins().call(f, &[]);
+                        LoweredVal::Scalar(self.builder.inst_results(call)[0])
+                    }
+                    StdOp::NetTcpConnect => {
+                        let rid = (*result_id).ok_or_else(|| {
+                            backend_err(
+                                &inst.span,
+                                "missing ResultId for net.tcp_connect",
+                                "ขาด ResultId",
+                            )
+                        })?;
+                        let res = self.ir.results()[rid.0 as usize].clone();
+                        let (ap, al) = self.str_pair(args[0], &inst.span)?;
+                        let al64 = to_u64(&mut self.builder, al, self.ptr_ty);
+                        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            res.size,
+                            align_shift(res.align),
+                        ));
+                        let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                        let pay_ptr = self
+                            .builder
+                            .ins()
+                            .iadd_imm(base, i64::from(res.payload_offset));
+                        let len_ptr = self.builder.ins().iadd_imm(pay_ptr, 8);
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.net_tcp_connect, self.builder.func);
+                        let call = self.builder.ins().call(f, &[ap, al64, pay_ptr, len_ptr]);
+                        let fd = self.builder.inst_results(call)[0];
+                        let neg1 = self.builder.ins().iconst(types::I32, -1);
+                        let is_err = self.builder.ins().icmp(IntCC::Equal, fd, neg1);
+                        let one = self.builder.ins().iconst(types::I8, 1);
+                        let zero = self.builder.ins().iconst(types::I8, 0);
+                        let tag = self.builder.ins().select(is_err, one, zero);
+                        self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                        let ok_bb = self.builder.create_block();
+                        let done_bb = self.builder.create_block();
+                        self.builder.ins().brif(is_err, done_bb, &[], ok_bb, &[]);
+                        self.builder.switch_to_block(ok_bb);
+                        self.builder.ins().store(MemFlags::new(), fd, pay_ptr, 0);
+                        self.builder.ins().jump(done_bb, &[]);
+                        self.builder.seal_block(ok_bb);
+                        self.builder.seal_block(done_bb);
+                        self.builder.switch_to_block(done_bb);
+                        LoweredVal::Scalar(base)
+                    }
+                }
+            }
+            IrInstKind::VecNew {
+                cap,
+                elem_size,
+                elem_align,
+            } => {
+                let c = self.scalar(*cap, &inst.span)?;
+                let c64 = if self.ptr_ty == types::I64 {
+                    c
+                } else {
+                    self.builder.ins().uextend(types::I64, c)
+                };
+                let es = self.builder.ins().iconst(types::I64, i64::from(*elem_size));
+                let ea = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, i64::from(*elem_align));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.vec_new, self.builder.func);
+                let call = self.builder.ins().call(f, &[c64, es, ea]);
+                LoweredVal::Scalar(self.builder.inst_results(call)[0])
+            }
+            IrInstKind::VecPush { vec, val, elem_ty } => {
+                let vptr = self.scalar(*vec, &inst.span)?;
+                let (es, ea) = elem_ty.size_and_align_with(
+                    self.ir.structs(),
+                    self.ir.results(),
+                    self.ir.enums(),
+                );
+                let tmp = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    es.max(1),
+                    align_shift(ea),
+                ));
+                let tmp_ptr = self.builder.ins().stack_addr(self.ptr_ty, tmp, 0);
+                let lv = self.values.get(val).copied().ok_or_else(|| {
+                    backend_err(&inst.span, "undefined value in VecPush", "ไม่พบค่าใน VecPush")
+                })?;
+                self.emit_store_ty(tmp_ptr, lv, *elem_ty, &inst.span)?;
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.vec_push, self.builder.func);
+                let _ = self.builder.ins().call(f, &[vptr, tmp_ptr]);
+                LoweredVal::Void
+            }
+            IrInstKind::VecGet {
+                vec,
+                index,
+                result_id,
+                ..
+            } => {
+                let vptr = self.scalar(*vec, &inst.span)?;
+                let idx = self.scalar(*index, &inst.span)?;
+                let idx64 = if self.ptr_ty == types::I64 {
+                    idx
+                } else {
+                    self.builder.ins().uextend(types::I64, idx)
+                };
+                let res = self.ir.results()[result_id.0 as usize].clone();
+                let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    res.size,
+                    align_shift(res.align),
+                ));
+                let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                let pay_ptr = self
+                    .builder
+                    .ins()
+                    .iadd_imm(base, i64::from(res.payload_offset));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.vec_get, self.builder.func);
+                let call = self.builder.ins().call(f, &[vptr, idx64, pay_ptr]);
+                let tag = self.builder.inst_results(call)[0];
+                self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                LoweredVal::Scalar(base)
+            }
+            IrInstKind::VecLen { vec } => {
+                let vptr = self.scalar(*vec, &inst.span)?;
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.vec_len, self.builder.func);
+                let call = self.builder.ins().call(f, &[vptr]);
+                let v = self.builder.inst_results(call)[0];
+                let out = if self.ptr_ty == types::I64 {
+                    v
+                } else {
+                    self.builder.ins().ireduce(self.ptr_ty, v)
+                };
+                LoweredVal::Scalar(out)
+            }
+            IrInstKind::VecFree { vec } => {
+                let vptr = self.scalar(*vec, &inst.span)?;
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.vec_free, self.builder.func);
+                let _ = self.builder.ins().call(f, &[vptr]);
+                LoweredVal::Void
+            }
+            IrInstKind::MapNew {
+                cap,
+                key_is_str,
+                key_size,
+                val_size,
+                val_align,
+            } => {
+                let c = self.scalar(*cap, &inst.span)?;
+                let c64 = if self.ptr_ty == types::I64 {
+                    c
+                } else {
+                    self.builder.ins().uextend(types::I64, c)
+                };
+                let kis = self.builder.ins().iconst(types::I8, i64::from(*key_is_str));
+                let ks = self.builder.ins().iconst(types::I64, i64::from(*key_size));
+                let vs = self.builder.ins().iconst(types::I64, i64::from(*val_size));
+                let va = self.builder.ins().iconst(types::I64, i64::from(*val_align));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.map_new, self.builder.func);
+                let call = self.builder.ins().call(f, &[c64, kis, ks, vs, va]);
+                LoweredVal::Scalar(self.builder.inst_results(call)[0])
+            }
+            IrInstKind::MapInsert {
+                map,
+                key,
+                val,
+                key_ty,
+                val_ty,
+            } => {
+                let mptr = self.scalar(*map, &inst.span)?;
+                let (ks, ka) = key_ty.size_and_align_with(
+                    self.ir.structs(),
+                    self.ir.results(),
+                    self.ir.enums(),
+                );
+                let kslot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    ks.max(1),
+                    align_shift(ka),
+                ));
+                let kptr = self.builder.ins().stack_addr(self.ptr_ty, kslot, 0);
+                let klv = self.values.get(key).copied().ok_or_else(|| {
+                    backend_err(&inst.span, "undefined key in Map op", "ไม่พบ key ใน Map op")
+                })?;
+                self.emit_store_ty(kptr, klv, *key_ty, &inst.span)?;
+
+                let (vs, va) = val_ty.size_and_align_with(
+                    self.ir.structs(),
+                    self.ir.results(),
+                    self.ir.enums(),
+                );
+                let vslot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    vs.max(1),
+                    align_shift(va),
+                ));
+                let vptr = self.builder.ins().stack_addr(self.ptr_ty, vslot, 0);
+                let vlv = self.values.get(val).copied().ok_or_else(|| {
+                    backend_err(
+                        &inst.span,
+                        "undefined val in MapInsert",
+                        "ไม่พบ value ใน MapInsert",
+                    )
+                })?;
+                self.emit_store_ty(vptr, vlv, *val_ty, &inst.span)?;
+
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.map_insert, self.builder.func);
+                let _ = self.builder.ins().call(f, &[mptr, kptr, vptr]);
+                LoweredVal::Void
+            }
+            IrInstKind::MapGet {
+                map,
+                key,
+                result_id,
+                key_ty,
+                ..
+            } => {
+                let mptr = self.scalar(*map, &inst.span)?;
+                let (ks, ka) = key_ty.size_and_align_with(
+                    self.ir.structs(),
+                    self.ir.results(),
+                    self.ir.enums(),
+                );
+                let kslot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    ks.max(1),
+                    align_shift(ka),
+                ));
+                let kptr = self.builder.ins().stack_addr(self.ptr_ty, kslot, 0);
+                let klv = self.values.get(key).copied().ok_or_else(|| {
+                    backend_err(&inst.span, "undefined key in Map op", "ไม่พบ key ใน Map op")
+                })?;
+                self.emit_store_ty(kptr, klv, *key_ty, &inst.span)?;
+
+                let res = self.ir.results()[result_id.0 as usize].clone();
+                let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    res.size,
+                    align_shift(res.align),
+                ));
+                let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                let pay_ptr = self
+                    .builder
+                    .ins()
+                    .iadd_imm(base, i64::from(res.payload_offset));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.map_get, self.builder.func);
+                let call = self.builder.ins().call(f, &[mptr, kptr, pay_ptr]);
+                let tag = self.builder.inst_results(call)[0];
+                self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                LoweredVal::Scalar(base)
+            }
+            IrInstKind::MapLen { map } => {
+                let mptr = self.scalar(*map, &inst.span)?;
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.map_len, self.builder.func);
+                let call = self.builder.ins().call(f, &[mptr]);
+                let v = self.builder.inst_results(call)[0];
+                let out = if self.ptr_ty == types::I64 {
+                    v
+                } else {
+                    self.builder.ins().ireduce(self.ptr_ty, v)
+                };
+                LoweredVal::Scalar(out)
+            }
+            IrInstKind::MapFree { map } => {
+                let mptr = self.scalar(*map, &inst.span)?;
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.map_free, self.builder.func);
+                let _ = self.builder.ins().call(f, &[mptr]);
                 LoweredVal::Void
             }
         };

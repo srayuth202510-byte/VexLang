@@ -210,6 +210,7 @@ struct Checker {
     arena_depth: usize,
     current_ret: Type,
     current_fn_name: String,
+    imported_std: BTreeSet<String>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -235,6 +236,7 @@ impl Checker {
             arena_depth: 0,
             current_ret: Type::Void,
             current_fn_name: String::new(),
+            imported_std: BTreeSet::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -242,6 +244,9 @@ impl Checker {
     /// ตรวจ capability สำหรับ `import "std/..."` แบบ fail-closed (`D-019`, `D-022`)
     fn check_imports(&mut self, imports: &[vex_parser::ImportDecl]) {
         for imp in imports {
+            if let Some(std_name) = imp.path.strip_prefix("std/") {
+                self.imported_std.insert(std_name.to_string());
+            }
             match imp.path.as_str() {
                 "std/os" => self.require_capability(
                     "os",
@@ -456,6 +461,36 @@ impl Checker {
             TypeKind::UserGeneric { name, args } => {
                 for a in args {
                     self.validate_generic_type_expr(a, params);
+                }
+                if name == "Vec"
+                    && !self.generic_structs.contains_key(name)
+                    && !self.generic_enums.contains_key(name)
+                {
+                    if args.len() != 1 {
+                        self.emit(
+                            "E0202",
+                            "generic_arity_mismatch",
+                            ty.span.clone(),
+                            format!("`Vec[T]` expects 1 type argument, found {}", args.len()),
+                            format!("`Vec[T]` ต้องการ type argument 1 ตัว แต่พบ {}", args.len()),
+                        );
+                    }
+                    return;
+                }
+                if name == "Map"
+                    && !self.generic_structs.contains_key(name)
+                    && !self.generic_enums.contains_key(name)
+                {
+                    if args.len() != 2 {
+                        self.emit(
+                            "E0202",
+                            "generic_arity_mismatch",
+                            ty.span.clone(),
+                            format!("`Map[K, V]` expects 2 type arguments, found {}", args.len()),
+                            format!("`Map[K, V]` ต้องการ type argument 2 ตัว แต่พบ {}", args.len()),
+                        );
+                    }
+                    return;
                 }
                 let expected = self
                     .generic_structs
@@ -932,6 +967,60 @@ impl Checker {
                 .resolve_type_expr(elem)
                 .map(|t| Type::Handle(Box::new(t))),
             TypeKind::UserGeneric { name, args } => {
+                if name == "Vec"
+                    && !self.generic_structs.contains_key(name)
+                    && !self.generic_enums.contains_key(name)
+                {
+                    if args.len() != 1 {
+                        self.emit(
+                            "E0202",
+                            "generic_arity_mismatch",
+                            ty_expr.span.clone(),
+                            format!("`Vec[T]` expects 1 type argument, found {}", args.len()),
+                            format!("`Vec[T]` ต้องการ type argument 1 ตัว แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let elem = self.resolve_type_expr(&args[0])?;
+                    return Some(Type::Vec(Box::new(elem)));
+                }
+                if name == "Map"
+                    && !self.generic_structs.contains_key(name)
+                    && !self.generic_enums.contains_key(name)
+                {
+                    if args.len() != 2 {
+                        self.emit(
+                            "E0202",
+                            "generic_arity_mismatch",
+                            ty_expr.span.clone(),
+                            format!("`Map[K, V]` expects 2 type arguments, found {}", args.len()),
+                            format!("`Map[K, V]` ต้องการ type argument 2 ตัว แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let key = self.resolve_type_expr(&args[0])?;
+                    let val = self.resolve_type_expr(&args[1])?;
+                    if !(key == Type::Str || key.is_int() || key == Type::Bool) {
+                        self.emit(
+                            "E0202",
+                            "invalid_map_key_type",
+                            args[0].span.clone(),
+                            format!(
+                                "`Map` key type must be `str`, integer, or `bool`, found `{}`",
+                                key.display_name()
+                            ),
+                            format!(
+                                "ชนิด key ของ `Map` ต้องเป็น `str`, จำนวนเต็ม หรือ `bool` (พบ `{}`)",
+                                key.display_name()
+                            ),
+                        );
+                        return None;
+                    }
+                    return Some(Type::Map {
+                        key: Box::new(key),
+                        val: Box::new(val),
+                    });
+                }
                 let mut arg_types = Vec::with_capacity(args.len());
                 for a in args {
                     arg_types.push(self.resolve_type_expr(a)?);
@@ -984,6 +1073,17 @@ impl Checker {
             Type::Handle(elem) => {
                 TypeKind::Handle(Box::new(Self::type_to_type_expr(elem, span.clone())))
             }
+            Type::Vec(elem) => TypeKind::UserGeneric {
+                name: "Vec".to_string(),
+                args: vec![Self::type_to_type_expr(elem, span.clone())],
+            },
+            Type::Map { key, val } => TypeKind::UserGeneric {
+                name: "Map".to_string(),
+                args: vec![
+                    Self::type_to_type_expr(key, span.clone()),
+                    Self::type_to_type_expr(val, span.clone()),
+                ],
+            },
         };
         TypeExpr { kind, span }
     }
@@ -2785,7 +2885,19 @@ impl Checker {
                 .push((span.clone(), enum_name.clone(), name.clone()));
             return Some(Type::Enum(enum_name.clone()));
         }
-        // Method calls บนชนิด built-in `SlotMap[T]` (`Insert`, `Remove`, `Get`, `Len`)
+        // Stdlib module calls (`text.*`, `io.*`, `collections.*`, `os.*`, `net.*`, `clock.*`) — `D-022`
+        if let ExprKind::Field { base, name } = &callee.kind
+            && let ExprKind::Ident(alias) = &base.kind
+            && self.lookup_var(alias).is_none()
+            && matches!(
+                alias.as_str(),
+                "text" | "io" | "collections" | "os" | "net" | "clock"
+            )
+        {
+            return self.check_std_call(alias, name, args, expected, span);
+        }
+
+        // Method calls บนชนิด built-in `testing.T`, `SlotMap[T]`, `Vec[T]`, `Map[K, V]`
         if let ExprKind::Field { base, name } = &callee.kind {
             return self.check_slotmap_method(base, name, args, span);
         }
@@ -2800,6 +2912,14 @@ impl Checker {
             );
             return None;
         };
+
+        // built-in constructor `vec_new(cap)` / `map_new(cap)` เมื่อ `import "std/collections"`
+        if name == "vec_new" && self.imported_std.contains("collections") {
+            return self.check_vec_new(args, expected, span);
+        }
+        if name == "map_new" && self.imported_std.contains("collections") {
+            return self.check_map_new(args, expected, span);
+        }
 
         // built-in constructor `slotmap_new(cap)` สำหรับ `SlotMap[T]` (ใช้ contextual typing)
         if name == "slotmap_new" {
@@ -3513,6 +3633,213 @@ impl Checker {
         }
     }
 
+    fn check_vec_new(
+        &mut self,
+        args: &[CallArg],
+        expected: Option<&Type>,
+        span: &Span,
+    ) -> Option<Type> {
+        let Some(Type::Vec(_)) = expected else {
+            self.emit(
+                "E0202",
+                "missing_vec_context",
+                span.clone(),
+                "`vec_new(...)` requires a known `Vec[T]` type from context",
+                "`vec_new(...)` ต้องมีชนิด `Vec[T]` ที่ชัดเจนจากบริบท",
+            );
+            return None;
+        };
+        if args.len() != 1 {
+            self.emit(
+                "E0202",
+                "wrong_arity",
+                span.clone(),
+                format!("`vec_new` expects 1 argument, found {}", args.len()),
+                format!("`vec_new` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+            );
+            return None;
+        }
+        let _ = self.check_expr(&args[0].expr, Some(&Type::Usize));
+        expected.cloned()
+    }
+
+    fn check_map_new(
+        &mut self,
+        args: &[CallArg],
+        expected: Option<&Type>,
+        span: &Span,
+    ) -> Option<Type> {
+        let Some(Type::Map { .. }) = expected else {
+            self.emit(
+                "E0202",
+                "missing_map_context",
+                span.clone(),
+                "`map_new(...)` requires a known `Map[K, V]` type from context",
+                "`map_new(...)` ต้องมีชนิด `Map[K, V]` ที่ชัดเจนจากบริบท",
+            );
+            return None;
+        };
+        if args.len() != 1 {
+            self.emit(
+                "E0202",
+                "wrong_arity",
+                span.clone(),
+                format!("`map_new` expects 1 argument, found {}", args.len()),
+                format!("`map_new` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+            );
+            return None;
+        }
+        let _ = self.check_expr(&args[0].expr, Some(&Type::Usize));
+        expected.cloned()
+    }
+
+    fn check_std_call(
+        &mut self,
+        module: &str,
+        func: &str,
+        args: &[CallArg],
+        expected: Option<&Type>,
+        span: &Span,
+    ) -> Option<Type> {
+        if !self.imported_std.contains(module) {
+            self.emit(
+                "E0201",
+                "missing_std_import",
+                span.clone(),
+                format!("module `std/{module}` is not imported (add `import \"std/{module}\"`)"),
+                format!("ยังไม่ได้นำเข้า `std/{module}` (เพิ่ม `import \"std/{module}\"`)"),
+            );
+            return None;
+        }
+        for arg in args {
+            if arg.mode != ParamMode::Let {
+                self.emit(
+                    "E0204",
+                    "param_mode_mismatch",
+                    arg.span.clone(),
+                    format!("`{module}.{func}` does not accept `inout`/`move` arguments"),
+                    format!("`{module}.{func}` ไม่รับอาร์กิวเมนต์แบบ `inout`/`move`"),
+                );
+            }
+        }
+        let check_arity = |this: &mut Self, want: usize| -> bool {
+            if args.len() != want {
+                this.emit(
+                    "E0202",
+                    "wrong_arity",
+                    span.clone(),
+                    format!(
+                        "`{module}.{func}` expects {want} argument(s), found {}",
+                        args.len()
+                    ),
+                    format!(
+                        "`{module}.{func}` ต้องการ {want} อาร์กิวเมนต์ แต่พบ {}",
+                        args.len()
+                    ),
+                );
+                false
+            } else {
+                true
+            }
+        };
+        let str_err = || Type::Result {
+            ok: Box::new(Type::Str),
+            err: Box::new(Type::Str),
+        };
+        match (module, func) {
+            ("text", "utf8_byte_len" | "utf8_codepoint_count" | "utf8_grapheme_count") => {
+                if !check_arity(self, 1) {
+                    return None;
+                }
+                let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
+                Some(Type::Usize)
+            }
+            ("text", "grapheme_next") => {
+                if !check_arity(self, 2) {
+                    return None;
+                }
+                let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
+                let _ = self.check_expr(&args[1].expr, Some(&Type::Usize));
+                Some(Type::Usize)
+            }
+            ("text", "nfc") => {
+                if !check_arity(self, 1) {
+                    return None;
+                }
+                let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
+                Some(Type::Str)
+            }
+            ("text", "is_valid_utf8") => {
+                if !check_arity(self, 1) {
+                    return None;
+                }
+                let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
+                Some(Type::Bool)
+            }
+            ("io", "print" | "println" | "eprint") => {
+                if !check_arity(self, 1) {
+                    return None;
+                }
+                let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
+                Some(Type::Void)
+            }
+            ("io", "read_line") => {
+                if !check_arity(self, 0) {
+                    return None;
+                }
+                Some(str_err())
+            }
+            ("os", "args") => {
+                if !check_arity(self, 0) {
+                    return None;
+                }
+                Some(Type::Slice(Box::new(Type::Str)))
+            }
+            ("os", "getenv") => {
+                if !check_arity(self, 1) {
+                    return None;
+                }
+                let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
+                Some(str_err())
+            }
+            ("os", "exit") => {
+                if !check_arity(self, 1) {
+                    return None;
+                }
+                let _ = self.check_expr(&args[0].expr, Some(&Type::I32));
+                Some(Type::Void)
+            }
+            ("clock", "now_ms") => {
+                if !check_arity(self, 0) {
+                    return None;
+                }
+                Some(Type::U64)
+            }
+            ("net", "tcp_connect") => {
+                if !check_arity(self, 1) {
+                    return None;
+                }
+                let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
+                Some(Type::Result {
+                    ok: Box::new(Type::I32),
+                    err: Box::new(Type::Str),
+                })
+            }
+            ("collections", "vec_new") => self.check_vec_new(args, expected, span),
+            ("collections", "map_new") => self.check_map_new(args, expected, span),
+            _ => {
+                self.emit(
+                    "E0201",
+                    "unknown_function",
+                    span.clone(),
+                    format!("standard module `std/{module}` has no function `{func}`"),
+                    format!("โมดูลมาตรฐาน `std/{module}` ไม่มีฟังก์ชัน `{func}`"),
+                );
+                None
+            }
+        }
+    }
+
     fn check_slotmap_method(
         &mut self,
         base: &Expr,
@@ -3520,7 +3847,10 @@ impl Checker {
         args: &[CallArg],
         span: &Span,
     ) -> Option<Type> {
-        let is_mut_method = matches!(method, "Insert" | "Remove" | "Fail" | "Assert");
+        let is_mut_method = matches!(
+            method,
+            "Insert" | "Remove" | "Fail" | "Assert" | "eq" | "must" | "push" | "insert"
+        );
         let base_ty = if is_mut_method {
             self.check_assign_target(base)?
         } else {
@@ -3560,6 +3890,73 @@ impl Checker {
                     let _ = self.check_expr(&args[1].expr, Some(&Type::Str));
                     Some(Type::Void)
                 }
+                "eq" => {
+                    if args.len() != 2 {
+                        self.emit(
+                            "E0202",
+                            "wrong_arity",
+                            span.clone(),
+                            format!("`testing.T.eq` expects 2 arguments, found {}", args.len()),
+                            format!("`testing.T.eq` ต้องการ 2 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let lhs_ty = self.check_expr(&args[0].expr, None)?;
+                    let rhs_ty = self.check_expr(&args[1].expr, Some(&lhs_ty))?;
+                    if lhs_ty != rhs_ty {
+                        self.emit_type_mismatch(&args[1].expr, &lhs_ty, &rhs_ty);
+                        return None;
+                    }
+                    if !(lhs_ty.is_numeric()
+                        || matches!(lhs_ty, Type::Bool | Type::Str | Type::Enum(_)))
+                    {
+                        self.emit(
+                            "E0202",
+                            "invalid_eq_type",
+                            span.clone(),
+                            format!(
+                                "`testing.T.eq` does not support comparing type `{}`",
+                                lhs_ty.display_name()
+                            ),
+                            format!(
+                                "`testing.T.eq` ไม่รองรับการเปรียบเทียบชนิด `{}`",
+                                lhs_ty.display_name()
+                            ),
+                        );
+                        return None;
+                    }
+                    Some(Type::Void)
+                }
+                "must" => {
+                    if args.len() != 1 {
+                        self.emit(
+                            "E0202",
+                            "wrong_arity",
+                            span.clone(),
+                            format!("`testing.T.must` expects 1 argument, found {}", args.len()),
+                            format!("`testing.T.must` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let res_ty = self.check_expr(&args[0].expr, None)?;
+                    let Type::Result { ok, .. } = res_ty else {
+                        self.emit(
+                            "E0202",
+                            "type_mismatch",
+                            args[0].expr.span.clone(),
+                            format!(
+                                "`testing.T.must` expects `Result[T, E]`, found `{}`",
+                                res_ty.display_name()
+                            ),
+                            format!(
+                                "`testing.T.must` ต้องการ `Result[T, E]` แต่พบ `{}`",
+                                res_ty.display_name()
+                            ),
+                        );
+                        return None;
+                    };
+                    Some(*ok)
+                }
                 _ => {
                     self.emit(
                         "E0201",
@@ -3567,6 +3964,123 @@ impl Checker {
                         span.clone(),
                         format!("`testing.T` has no method `{method}`"),
                         format!("`testing.T` ไม่มีเมธอด `{method}`"),
+                    );
+                    None
+                }
+            };
+        }
+        if let Type::Vec(elem) = base_ty {
+            return match method {
+                "push" => {
+                    if args.len() != 1 {
+                        self.emit(
+                            "E0202",
+                            "wrong_arity",
+                            span.clone(),
+                            format!("`Vec.push` expects 1 argument, found {}", args.len()),
+                            format!("`Vec.push` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let _ = self.check_expr(&args[0].expr, Some(&elem));
+                    Some(Type::Void)
+                }
+                "len" => {
+                    if !args.is_empty() {
+                        self.emit(
+                            "E0202",
+                            "wrong_arity",
+                            span.clone(),
+                            format!("`Vec.len` expects 0 arguments, found {}", args.len()),
+                            format!("`Vec.len` ไม่รับอาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    Some(Type::Usize)
+                }
+                "get" => {
+                    if args.len() != 1 {
+                        self.emit(
+                            "E0202",
+                            "wrong_arity",
+                            span.clone(),
+                            format!("`Vec.get` expects 1 argument, found {}", args.len()),
+                            format!("`Vec.get` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let _ = self.check_expr(&args[0].expr, Some(&Type::Usize));
+                    Some(Type::Result {
+                        ok: elem,
+                        err: Box::new(Type::Str),
+                    })
+                }
+                _ => {
+                    self.emit(
+                        "E0201",
+                        "unknown_method",
+                        span.clone(),
+                        format!("`Vec` has no method `{method}`"),
+                        format!("`Vec` ไม่มีเมธอด `{method}`"),
+                    );
+                    None
+                }
+            };
+        }
+        if let Type::Map { key, val } = base_ty {
+            return match method {
+                "insert" => {
+                    if args.len() != 2 {
+                        self.emit(
+                            "E0202",
+                            "wrong_arity",
+                            span.clone(),
+                            format!("`Map.insert` expects 2 arguments, found {}", args.len()),
+                            format!("`Map.insert` ต้องการ 2 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let _ = self.check_expr(&args[0].expr, Some(&key));
+                    let _ = self.check_expr(&args[1].expr, Some(&val));
+                    Some(Type::Void)
+                }
+                "get" => {
+                    if args.len() != 1 {
+                        self.emit(
+                            "E0202",
+                            "wrong_arity",
+                            span.clone(),
+                            format!("`Map.get` expects 1 argument, found {}", args.len()),
+                            format!("`Map.get` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let _ = self.check_expr(&args[0].expr, Some(&key));
+                    Some(Type::Result {
+                        ok: val,
+                        err: Box::new(Type::Str),
+                    })
+                }
+                "len" => {
+                    if !args.is_empty() {
+                        self.emit(
+                            "E0202",
+                            "wrong_arity",
+                            span.clone(),
+                            format!("`Map.len` expects 0 arguments, found {}", args.len()),
+                            format!("`Map.len` ไม่รับอาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    Some(Type::Usize)
+                }
+                _ => {
+                    self.emit(
+                        "E0201",
+                        "unknown_method",
+                        span.clone(),
+                        format!("`Map` has no method `{method}`"),
+                        format!("`Map` ไม่มีเมธอด `{method}`"),
                     );
                     None
                 }

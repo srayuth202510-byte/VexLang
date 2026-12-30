@@ -975,6 +975,167 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, IrType::Void, span, "TestAssert.result");
             }
+            IrInstKind::StdCall {
+                op,
+                args,
+                result_id,
+            } => {
+                for a in args {
+                    let _ = self.check_value_use(ctx, *a, b_idx, use_pos, span);
+                }
+                let expected_ret = match op {
+                    crate::StdOp::TextUtf8ByteLen
+                    | crate::StdOp::TextUtf8CodepointCount
+                    | crate::StdOp::TextUtf8GraphemeCount
+                    | crate::StdOp::TextGraphemeNext => IrType::Usize,
+                    crate::StdOp::TextNfc => IrType::Str,
+                    crate::StdOp::TextIsValidUtf8 => IrType::Bool,
+                    crate::StdOp::IoPrint
+                    | crate::StdOp::IoPrintln
+                    | crate::StdOp::IoEprint
+                    | crate::StdOp::OsExit => IrType::Void,
+                    crate::StdOp::OsArgs => IrType::Slice,
+                    crate::StdOp::ClockNowMs => IrType::U64,
+                    crate::StdOp::IoReadLine
+                    | crate::StdOp::OsGetenv
+                    | crate::StdOp::NetTcpConnect => match result_id {
+                        Some(rid) if (rid.0 as usize) < self.raw.results.len() => {
+                            IrType::Result(*rid)
+                        }
+                        _ => {
+                            self.emit(
+                                "E0301",
+                                "ir_invalid_result_id",
+                                span,
+                                "StdCall returning Result requires valid ResultId",
+                                "StdCall ที่คืน Result ต้องมี ResultId ที่ถูกต้อง",
+                            );
+                            return;
+                        }
+                    },
+                };
+                self.verify_type_eq(inst.result_ty, expected_ret, span, "StdCall.result");
+            }
+            IrInstKind::VecNew { cap, .. } => {
+                if let Some(ct) = self.check_value_use(ctx, *cap, b_idx, use_pos, span) {
+                    self.verify_type_eq(ct, IrType::Usize, span, "VecNew.cap");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Ptr, span, "VecNew.result");
+            }
+            IrInstKind::VecPush { vec, val, elem_ty } => {
+                if let Some(vt) = self.check_value_use(ctx, *vec, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Ptr, span, "VecPush.vec");
+                }
+                if let Some(xt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(xt, *elem_ty, span, "VecPush.val");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "VecPush.result");
+            }
+            IrInstKind::VecGet {
+                vec,
+                index,
+                result_id,
+                ..
+            } => {
+                if let Some(vt) = self.check_value_use(ctx, *vec, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Ptr, span, "VecGet.vec");
+                }
+                if let Some(it) = self.check_value_use(ctx, *index, b_idx, use_pos, span) {
+                    self.verify_type_eq(it, IrType::Usize, span, "VecGet.index");
+                }
+                if (result_id.0 as usize) >= self.raw.results.len() {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_result_id",
+                        span,
+                        format!("result id {} out of bounds", result_id.0),
+                        format!("result id {} เกินขอบเขต", result_id.0),
+                    );
+                }
+                self.verify_type_eq(
+                    inst.result_ty,
+                    IrType::Result(*result_id),
+                    span,
+                    "VecGet.result",
+                );
+            }
+            IrInstKind::VecLen { vec } => {
+                if let Some(vt) = self.check_value_use(ctx, *vec, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Ptr, span, "VecLen.vec");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Usize, span, "VecLen.result");
+            }
+            IrInstKind::VecFree { vec } => {
+                if let Some(vt) = self.check_value_use(ctx, *vec, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Ptr, span, "VecFree.vec");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "VecFree.result");
+            }
+            IrInstKind::MapNew { cap, .. } => {
+                if let Some(ct) = self.check_value_use(ctx, *cap, b_idx, use_pos, span) {
+                    self.verify_type_eq(ct, IrType::Usize, span, "MapNew.cap");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Ptr, span, "MapNew.result");
+            }
+            IrInstKind::MapInsert {
+                map,
+                key,
+                val,
+                key_ty,
+                val_ty,
+            } => {
+                if let Some(mt) = self.check_value_use(ctx, *map, b_idx, use_pos, span) {
+                    self.verify_type_eq(mt, IrType::Ptr, span, "MapInsert.map");
+                }
+                if let Some(kt) = self.check_value_use(ctx, *key, b_idx, use_pos, span) {
+                    self.verify_type_eq(kt, *key_ty, span, "MapInsert.key");
+                }
+                if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, *val_ty, span, "MapInsert.val");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "MapInsert.result");
+            }
+            IrInstKind::MapGet {
+                map,
+                key,
+                result_id,
+                key_ty,
+                ..
+            } => {
+                if let Some(mt) = self.check_value_use(ctx, *map, b_idx, use_pos, span) {
+                    self.verify_type_eq(mt, IrType::Ptr, span, "MapGet.map");
+                }
+                if let Some(kt) = self.check_value_use(ctx, *key, b_idx, use_pos, span) {
+                    self.verify_type_eq(kt, *key_ty, span, "MapGet.key");
+                }
+                if (result_id.0 as usize) >= self.raw.results.len() {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_result_id",
+                        span,
+                        format!("result id {} out of bounds", result_id.0),
+                        format!("result id {} เกินขอบเขต", result_id.0),
+                    );
+                }
+                self.verify_type_eq(
+                    inst.result_ty,
+                    IrType::Result(*result_id),
+                    span,
+                    "MapGet.result",
+                );
+            }
+            IrInstKind::MapLen { map } => {
+                if let Some(mt) = self.check_value_use(ctx, *map, b_idx, use_pos, span) {
+                    self.verify_type_eq(mt, IrType::Ptr, span, "MapLen.map");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Usize, span, "MapLen.result");
+            }
+            IrInstKind::MapFree { map } => {
+                if let Some(mt) = self.check_value_use(ctx, *map, b_idx, use_pos, span) {
+                    self.verify_type_eq(mt, IrType::Ptr, span, "MapFree.map");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "MapFree.result");
+            }
         }
     }
 

@@ -901,6 +901,18 @@ impl OwnershipVerifier {
 
     fn check_call(&mut self, callee: &Expr, args: &[CallArg]) {
         if let ExprKind::Field { base, name } = &callee.kind {
+            if let ExprKind::Ident(alias) = &base.kind
+                && self.lookup_var(alias).is_none()
+                && matches!(
+                    alias.as_str(),
+                    "text" | "io" | "collections" | "os" | "net" | "clock"
+                )
+            {
+                for arg in args {
+                    self.check_expr(&arg.expr);
+                }
+                return;
+            }
             self.check_expr(base);
             let mut deepest_arg_region = None;
             let mut any_arg_zero_tainted = false;
@@ -932,8 +944,8 @@ impl OwnershipVerifier {
                     self.expr_local_ref_origin(&arg.expr),
                 );
             }
-            // Local O(n) Type-Directed (`D-016`): SlotMap.Insert ห้ามนำค่าจาก @arena ชั้นในเก็บลง map ชั้นนอก
-            if name == "Insert"
+            // Local O(n) Type-Directed (`D-016`): SlotMap.Insert / Vec.push / Map.insert ห้ามเก็บค่าจาก @arena ชั้นในลง container ชั้นนอก
+            if matches!(name.as_str(), "Insert" | "push" | "insert")
                 && let Some(root) = Self::extract_place_path(base).map(|p| p.root)
             {
                 self.check_local_ref_escape_to_var(&root, any_arg_local_origin, &callee.span);
@@ -947,11 +959,11 @@ impl OwnershipVerifier {
                             "arena_escape",
                             callee.span.clone(),
                             format!(
-                                "value allocated in `@arena` (region #{}) cannot be inserted into outer `SlotMap` `{root}`",
+                                "value allocated in `@arena` (region #{}) cannot be inserted into outer container `{root}`",
                                 reg.id
                             ),
                             format!(
-                                "ห้ามแทรกค่าที่จองใน `@arena` (region #{}) ลงใน `SlotMap` `{root}` ที่อยู่ขอบเขตชั้นนอก",
+                                "ห้ามแทรกค่าที่จองใน `@arena` (region #{}) ลงใน container `{root}` ที่อยู่ขอบเขตชั้นนอก",
                                 reg.id
                             ),
                             SuggestedEdit {
@@ -989,7 +1001,7 @@ impl OwnershipVerifier {
         let sig_opt = self.functions.get(name).cloned();
         let is_let_only = matches!(
             name.as_str(),
-            "Ok" | "Err" | "arena_alloc" | "arena_str" | "slotmap_new"
+            "Ok" | "Err" | "arena_alloc" | "arena_str" | "slotmap_new" | "vec_new" | "map_new"
         ) || Type::from_primitive_name(name).is_some()
             || sig_opt.as_ref().is_some_and(|s| s.is_extern);
 
@@ -1562,6 +1574,19 @@ impl OwnershipVerifier {
                 .resolve_type_readonly(elem)
                 .map(|t| Type::Handle(Box::new(t))),
             TypeKind::UserGeneric { name, args } => {
+                if name == "Vec" && args.len() == 1 {
+                    return self
+                        .resolve_type_readonly(&args[0])
+                        .map(|t| Type::Vec(Box::new(t)));
+                }
+                if name == "Map" && args.len() == 2 {
+                    let k = self.resolve_type_readonly(&args[0])?;
+                    let v = self.resolve_type_readonly(&args[1])?;
+                    return Some(Type::Map {
+                        key: Box::new(k),
+                        val: Box::new(v),
+                    });
+                }
                 let mut resolved = Vec::with_capacity(args.len());
                 for a in args {
                     resolved.push(self.resolve_type_readonly(a)?);
@@ -1680,7 +1705,35 @@ impl OwnershipVerifier {
                         "Len" => Some(Type::Usize),
                         _ => None,
                     },
-                    Type::TestingT => Some(Type::Void),
+                    Type::Vec(elem) => match name.as_str() {
+                        "push" => Some(Type::Void),
+                        "len" => Some(Type::Usize),
+                        "get" => Some(Type::Result {
+                            ok: elem,
+                            err: Box::new(Type::Str),
+                        }),
+                        _ => None,
+                    },
+                    Type::Map { val, .. } => match name.as_str() {
+                        "insert" => Some(Type::Void),
+                        "len" => Some(Type::Usize),
+                        "get" => Some(Type::Result {
+                            ok: val,
+                            err: Box::new(Type::Str),
+                        }),
+                        _ => None,
+                    },
+                    Type::TestingT => {
+                        if name == "must" {
+                            args.first()
+                                .and_then(|a| match self.infer_expr_type(&a.expr) {
+                                    Some(Type::Result { ok, .. }) => Some(*ok),
+                                    _ => None,
+                                })
+                        } else {
+                            Some(Type::Void)
+                        }
+                    }
                     _ => None,
                 },
                 ExprKind::Ident(name) => {
@@ -1771,10 +1824,16 @@ impl OwnershipVerifier {
         match &expr.kind {
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Field { base, name } = &callee.kind {
-                    if name == "Get" {
+                    if matches!(name.as_str(), "Get" | "get") {
                         if matches!(
                             self.infer_expr_type(base),
-                            Some(Type::SlotMap(elem)) if !elem.can_hold_region_ref(&self.structs)
+                            Some(Type::SlotMap(elem)) | Some(Type::Vec(elem)) if !elem.can_hold_region_ref(&self.structs)
+                        ) {
+                            return None;
+                        }
+                        if matches!(
+                            self.infer_expr_type(base),
+                            Some(Type::Map { val, .. }) if !val.can_hold_region_ref(&self.structs)
                         ) {
                             return None;
                         }
@@ -1783,7 +1842,10 @@ impl OwnershipVerifier {
                     return None;
                 }
                 if let ExprKind::Ident(name) = &callee.kind {
-                    if matches!(name.as_str(), "arena_alloc" | "arena_str" | "slotmap_new") {
+                    if matches!(
+                        name.as_str(),
+                        "arena_alloc" | "arena_str" | "slotmap_new" | "vec_new" | "map_new"
+                    ) {
                         return self.region_stack.last().copied();
                     }
                     if matches!(name.as_str(), "Ok" | "Err") {
@@ -1871,7 +1933,10 @@ impl OwnershipVerifier {
                         || args.iter().any(|a| self.expr_zero_on_free_tainted(&a.expr));
                 }
                 if let ExprKind::Ident(name) = &callee.kind
-                    && matches!(name.as_str(), "arena_alloc" | "arena_str" | "slotmap_new")
+                    && matches!(
+                        name.as_str(),
+                        "arena_alloc" | "arena_str" | "slotmap_new" | "vec_new" | "map_new"
+                    )
                 {
                     return self.region_stack.last().is_some_and(|r| r.zero_on_free);
                 }
@@ -1953,10 +2018,16 @@ impl OwnershipVerifier {
             }
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Field { base, name } = &callee.kind {
-                    if name == "Get" {
+                    if matches!(name.as_str(), "Get" | "get") {
                         if matches!(
                             self.infer_expr_type(base),
-                            Some(Type::SlotMap(elem)) if !elem.can_hold_region_ref(&self.structs)
+                            Some(Type::SlotMap(elem)) | Some(Type::Vec(elem)) if !elem.can_hold_region_ref(&self.structs)
+                        ) {
+                            return None;
+                        }
+                        if matches!(
+                            self.infer_expr_type(base),
+                            Some(Type::Map { val, .. }) if !val.can_hold_region_ref(&self.structs)
                         ) {
                             return None;
                         }

@@ -12,6 +12,8 @@ mod lower;
 #[forbid(unsafe_code)]
 mod object;
 mod runtime;
+#[forbid(unsafe_code)]
+mod text_runtime;
 
 use std::path::Path;
 use vex_diag::{Diagnostic, Lang};

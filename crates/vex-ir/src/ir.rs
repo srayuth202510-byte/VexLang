@@ -167,7 +167,7 @@ impl IrType {
             Type::Slice(_) => Some(Self::Slice),
             // `SlotMap[T]`/`Handle[T]` และ `Result[T, E]` resolve ผ่าน ModuleLowerer
             Type::Handle(_) => Some(Self::U64),
-            Type::SlotMap(_) => Some(Self::Ptr),
+            Type::SlotMap(_) | Type::Vec(_) | Type::Map { .. } => Some(Self::Ptr),
             Type::TestingT => Some(Self::U64),
             Type::Result { .. } => None,
             Type::Struct(name) => struct_ids.get(name).copied().map(Self::Struct),
@@ -328,6 +328,26 @@ impl TraceEventKind {
             Self::Branch => "branch",
         }
     }
+}
+
+/// รายการ built-in stdlib calls ระดับ IR (`D-022`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdOp {
+    TextUtf8ByteLen,
+    TextUtf8CodepointCount,
+    TextUtf8GraphemeCount,
+    TextGraphemeNext,
+    TextNfc,
+    TextIsValidUtf8,
+    IoPrint,
+    IoPrintln,
+    IoEprint,
+    IoReadLine,
+    OsArgs,
+    OsGetenv,
+    OsExit,
+    ClockNowMs,
+    NetTcpConnect,
 }
 
 /// รายละเอียดคำสั่ง SSA แต่ละชนิด
@@ -570,6 +590,71 @@ pub enum IrInstKind {
         kind: TraceEventKind,
         func_id: FuncId,
         block_id: BlockId,
+    },
+    /// เรียก built-in standard library function (`D-022`)
+    StdCall {
+        op: StdOp,
+        args: Vec<ValueId>,
+        result_id: Option<ResultId>,
+    },
+    /// สร้าง `Vec[T]` ใหม่ (pointer handle)
+    VecNew {
+        cap: ValueId,
+        elem_size: u32,
+        elem_align: u32,
+    },
+    /// เพิ่มสมาชิกท้าย `Vec[T]`
+    VecPush {
+        vec: ValueId,
+        val: ValueId,
+        elem_ty: IrType,
+    },
+    /// อ่านสมาชิก `Vec[T]` คืน `Result[T, str]`
+    VecGet {
+        vec: ValueId,
+        index: ValueId,
+        result_id: ResultId,
+        elem_ty: IrType,
+    },
+    /// คืนความยาวของ `Vec[T]`
+    VecLen {
+        vec: ValueId,
+    },
+    /// คืนหน่วยความจำของ `Vec[T]`
+    VecFree {
+        vec: ValueId,
+    },
+    /// สร้าง `Map[K, V]` ใหม่ (pointer handle)
+    MapNew {
+        cap: ValueId,
+        key_is_str: bool,
+        key_size: u32,
+        val_size: u32,
+        val_align: u32,
+    },
+    /// แทรกหรือทับค่าใน `Map[K, V]`
+    MapInsert {
+        map: ValueId,
+        key: ValueId,
+        val: ValueId,
+        key_ty: IrType,
+        val_ty: IrType,
+    },
+    /// อ่านค่าจาก `Map[K, V]` คืน `Result[V, str]`
+    MapGet {
+        map: ValueId,
+        key: ValueId,
+        result_id: ResultId,
+        key_ty: IrType,
+        val_ty: IrType,
+    },
+    /// คืนจำนวนรายการใน `Map[K, V]`
+    MapLen {
+        map: ValueId,
+    },
+    /// คืนหน่วยความจำของ `Map[K, V]`
+    MapFree {
+        map: ValueId,
     },
 }
 

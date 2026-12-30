@@ -87,6 +87,55 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
         "__vex_trace_event",
         runtime::vex_trace_event_jit as *const u8,
     );
+    builder.symbol(
+        "__vex_text_byte_len",
+        runtime::vex_text_byte_len_jit as *const u8,
+    );
+    builder.symbol(
+        "__vex_text_cp_count",
+        runtime::vex_text_cp_count_jit as *const u8,
+    );
+    builder.symbol(
+        "__vex_text_grapheme_count",
+        runtime::vex_text_grapheme_count_jit as *const u8,
+    );
+    builder.symbol(
+        "__vex_text_grapheme_next",
+        runtime::vex_text_grapheme_next_jit as *const u8,
+    );
+    builder.symbol("__vex_text_nfc", runtime::vex_text_nfc_jit as *const u8);
+    builder.symbol(
+        "__vex_text_is_valid_utf8",
+        runtime::vex_text_is_valid_utf8_jit as *const u8,
+    );
+    builder.symbol("__vex_io_print", runtime::vex_io_print_jit as *const u8);
+    builder.symbol("__vex_io_println", runtime::vex_io_println_jit as *const u8);
+    builder.symbol("__vex_io_eprint", runtime::vex_io_eprint_jit as *const u8);
+    builder.symbol(
+        "__vex_io_read_line",
+        runtime::vex_io_read_line_jit as *const u8,
+    );
+    builder.symbol("__vex_os_args", runtime::vex_os_args_jit as *const u8);
+    builder.symbol("__vex_os_getenv", runtime::vex_os_getenv_jit as *const u8);
+    builder.symbol("__vex_os_exit", runtime::vex_os_exit_jit as *const u8);
+    builder.symbol(
+        "__vex_clock_now_ms",
+        runtime::vex_clock_now_ms_jit as *const u8,
+    );
+    builder.symbol(
+        "__vex_net_tcp_connect",
+        runtime::vex_net_tcp_connect_jit as *const u8,
+    );
+    builder.symbol("__vex_vec_new", runtime::vex_vec_new_jit as *const u8);
+    builder.symbol("__vex_vec_push", runtime::vex_vec_push_jit as *const u8);
+    builder.symbol("__vex_vec_get", runtime::vex_vec_get_jit as *const u8);
+    builder.symbol("__vex_vec_len", runtime::vex_vec_len_jit as *const u8);
+    builder.symbol("__vex_vec_free", runtime::vex_vec_free_jit as *const u8);
+    builder.symbol("__vex_map_new", runtime::vex_map_new_jit as *const u8);
+    builder.symbol("__vex_map_insert", runtime::vex_map_insert_jit as *const u8);
+    builder.symbol("__vex_map_get", runtime::vex_map_get_jit as *const u8);
+    builder.symbol("__vex_map_len", runtime::vex_map_len_jit as *const u8);
+    builder.symbol("__vex_map_free", runtime::vex_map_free_jit as *const u8);
 }
 
 fn new_jit_builder(ir: &IrModule<Verified>) -> Result<JITBuilder, Box<Diagnostic>> {
@@ -196,6 +245,7 @@ pub(crate) fn run_jit_test_fn_with_trace(
     runtime::clear_test_failure();
     runtime::clear_err_trace();
     runtime::clear_exec_trace();
+    runtime::set_virtual_clock(true);
     runtime::set_trace_arena(trace_arena);
     // SAFETY: `__vex_test_entry` มีลายเซ็น `() -> i32`, finalize สำเร็จแล้ว และ `module` ยังมีชีวิตอยู่
     let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
@@ -206,6 +256,8 @@ pub(crate) fn run_jit_test_fn_with_trace(
     } else {
         None
     };
+    runtime::set_virtual_clock(false);
+    runtime::cleanup_std_allocations();
     runtime::cleanup_leaked_slotmaps();
     runtime::cleanup_leaked_arenas();
     runtime::set_trace_arena(false);
@@ -306,6 +358,7 @@ pub(crate) fn run_jit_with_trace(
     runtime::clear_panic();
     runtime::clear_err_trace();
     runtime::clear_exec_trace();
+    runtime::set_virtual_clock(false);
     runtime::set_trace_arena(trace_arena);
     // SAFETY: `entry_cl_id` สร้างจาก `define_entry_wrapper` ที่มีลายเซ็น `() -> i32`
     // และ `module.finalize_definitions()` ผ่านสำเร็จแล้ว รวมถึง `module` ยังมีชีวิตตลอดการเรียก
@@ -317,6 +370,7 @@ pub(crate) fn run_jit_with_trace(
     } else {
         None
     };
+    runtime::cleanup_std_allocations();
     runtime::cleanup_leaked_slotmaps();
     runtime::cleanup_leaked_arenas();
     runtime::set_trace_arena(false);

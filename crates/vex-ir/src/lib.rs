@@ -11,8 +11,8 @@ mod verify;
 pub use ir::{
     BinOpKind, BlockId, CmpOp, EnumId, ExternId, FuncId, IrBlock, IrEnum, IrEnumVariant,
     IrExternFn, IrField, IrFunction, IrInst, IrInstKind, IrLocalSlot, IrParam, IrResult, IrStruct,
-    IrTerminator, IrType, OverflowMode, ResultId, SlotId, StringId, StructId, TraceEventKind,
-    ValueId,
+    IrTerminator, IrType, OverflowMode, ResultId, SlotId, StdOp, StringId, StructId,
+    TraceEventKind, ValueId,
 };
 
 use std::marker::PhantomData;

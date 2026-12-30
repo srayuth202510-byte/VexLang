@@ -489,6 +489,9 @@ struct ScopeCleanup {
     defers: Vec<DeferBody>,
     /// ช่อง stack ของตัวแปร `SlotMap[T]` ที่ scope นี้เป็นเจ้าของ (คืนหลัง `defer` และก่อน `ArenaExit`)
     slotmap_slots: Vec<(SlotId, Span)>,
+    /// ช่อง stack ของตัวแปร `Vec[T]` และ `Map[K, V]` ที่ scope นี้เป็นเจ้าของ (`D-022`)
+    vec_slots: Vec<(SlotId, Span)>,
+    map_slots: Vec<(SlotId, Span)>,
     arena: Option<ArenaScopeInfo>,
 }
 
@@ -632,6 +635,44 @@ impl<'m> FnLowerer<'m> {
             );
             self.emit_void(IrInstKind::SlotMapFree { map: map_ptr }, span.clone());
         }
+        for (slot, span) in scope.vec_slots.iter().rev() {
+            if self.is_terminated() {
+                break;
+            }
+            let addr = self.emit_val(
+                IrType::Ptr,
+                IrInstKind::SlotAddr { slot: *slot },
+                span.clone(),
+            );
+            let vec_ptr = self.emit_val(
+                IrType::Ptr,
+                IrInstKind::Load {
+                    ptr: addr,
+                    ty: IrType::Ptr,
+                },
+                span.clone(),
+            );
+            self.emit_void(IrInstKind::VecFree { vec: vec_ptr }, span.clone());
+        }
+        for (slot, span) in scope.map_slots.iter().rev() {
+            if self.is_terminated() {
+                break;
+            }
+            let addr = self.emit_val(
+                IrType::Ptr,
+                IrInstKind::SlotAddr { slot: *slot },
+                span.clone(),
+            );
+            let map_ptr = self.emit_val(
+                IrType::Ptr,
+                IrInstKind::Load {
+                    ptr: addr,
+                    ty: IrType::Ptr,
+                },
+                span.clone(),
+            );
+            self.emit_void(IrInstKind::MapFree { map: map_ptr }, span.clone());
+        }
         // ขั้นที่ 3: คืน/zero-wipe @arena ของ scope นี้
         if let Some(ref arena) = scope.arena
             && !self.is_terminated()
@@ -743,10 +784,13 @@ impl<'m> FnLowerer<'m> {
                         },
                         span.clone(),
                     );
-                    if matches!(sema_ty, Type::SlotMap(_))
-                        && let Some(top) = self.cleanup_scopes.last_mut()
-                    {
-                        top.slotmap_slots.push((slot, span.clone()));
+                    if let Some(top) = self.cleanup_scopes.last_mut() {
+                        match sema_ty {
+                            Type::SlotMap(_) => top.slotmap_slots.push((slot, span.clone())),
+                            Type::Vec(_) => top.vec_slots.push((slot, span.clone())),
+                            Type::Map { .. } => top.map_slots.push((slot, span.clone())),
+                            _ => {}
+                        }
                     }
                     self.bind_var(name.clone(), slot, sema_ty, ir_ty, false);
                 }
@@ -775,10 +819,13 @@ impl<'m> FnLowerer<'m> {
                         },
                         span.clone(),
                     );
-                    if matches!(sema_ty, Type::SlotMap(_))
-                        && let Some(top) = self.cleanup_scopes.last_mut()
-                    {
-                        top.slotmap_slots.push((slot, span.clone()));
+                    if let Some(top) = self.cleanup_scopes.last_mut() {
+                        match sema_ty {
+                            Type::SlotMap(_) => top.slotmap_slots.push((slot, span.clone())),
+                            Type::Vec(_) => top.vec_slots.push((slot, span.clone())),
+                            Type::Map { .. } => top.map_slots.push((slot, span.clone())),
+                            _ => {}
+                        }
                     }
                     self.bind_var(name.clone(), slot, sema_ty, ir_ty, false);
                 }
@@ -886,6 +933,8 @@ impl<'m> FnLowerer<'m> {
                 self.cleanup_scopes.push(ScopeCleanup {
                     defers: Vec::new(),
                     slotmap_slots: Vec::new(),
+                    vec_slots: Vec::new(),
+                    map_slots: Vec::new(),
                     arena: Some(ArenaScopeInfo {
                         handle,
                         region_id,
@@ -1137,6 +1186,19 @@ impl<'m> FnLowerer<'m> {
                 }
             }
             vex_parser::TypeKind::UserGeneric { name, args } => {
+                if name == "Vec" && args.len() == 1 {
+                    return self
+                        .resolve_ast_type(&args[0])
+                        .map(|t| Type::Vec(Box::new(t)));
+                }
+                if name == "Map" && args.len() == 2 {
+                    let k = self.resolve_ast_type(&args[0])?;
+                    let v = self.resolve_ast_type(&args[1])?;
+                    return Some(Type::Map {
+                        key: Box::new(k),
+                        val: Box::new(v),
+                    });
+                }
                 let mut parts = Vec::with_capacity(args.len());
                 for a in args {
                     parts.push(self.resolve_ast_type(a)?.display_name());
@@ -1982,12 +2044,28 @@ impl<'m> FnLowerer<'m> {
         span: &Span,
     ) -> Option<(ValueId, Type, IrType)> {
         if let ExprKind::Field { base, name } = &callee.kind {
+            if let ExprKind::Ident(alias) = &base.kind
+                && self.lookup_var(alias).is_none()
+                && matches!(
+                    alias.as_str(),
+                    "text" | "io" | "collections" | "os" | "net" | "clock"
+                )
+            {
+                return self.lower_std_call(alias, name, args, expected, span);
+            }
             return self.lower_slotmap_method(base, name, args, span);
         }
 
         let ExprKind::Ident(name) = &callee.kind else {
             return None;
         };
+
+        if name == "vec_new" {
+            return self.lower_vec_new(args, expected, span);
+        }
+        if name == "map_new" {
+            return self.lower_map_new(args, expected, span);
+        }
 
         // built-in `slotmap_new(cap)` สำหรับ `SlotMap[T]`
         if name == "slotmap_new" {
@@ -2170,9 +2248,9 @@ impl<'m> FnLowerer<'m> {
                     }
                 } else if let Some((v, arg_sema, _)) = self.lower_expr(&arg.expr, Some(expected_ty))
                 {
-                    // หลัง move `SlotMap` ให้ตั้งค่า slot ฝั่งผู้เรียกเป็น null กัน double-free ตอนออก scope
+                    // หลัง move owned container ให้ตั้งค่า slot ฝั่งผู้เรียกเป็น null กัน double-free ตอนออก scope
                     if mode == ParamMode::Move
-                        && matches!(arg_sema, Type::SlotMap(_))
+                        && matches!(arg_sema, Type::SlotMap(_) | Type::Vec(_) | Type::Map { .. })
                         && let ExprKind::Ident(var_name) = &arg.expr.kind
                         && let Some(var) = self.lookup_var(var_name).cloned()
                     {
@@ -2225,6 +2303,149 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
+    fn lower_vec_new(
+        &mut self,
+        args: &[CallArg],
+        expected: Option<&Type>,
+        span: &Span,
+    ) -> Option<(ValueId, Type, IrType)> {
+        let Some(exp @ Type::Vec(elem)) = expected else {
+            return None;
+        };
+        let elem_ir = self.module.sema_to_ir(elem, span)?;
+        let (elem_size, elem_align) = elem_ir.size_and_align_with(
+            &self.module.structs,
+            &self.module.results,
+            &self.module.enums,
+        );
+        let (cap_val, _, _) = self.lower_expr(&args.first()?.expr, Some(&Type::Usize))?;
+        let val = self.emit_val(
+            IrType::Ptr,
+            IrInstKind::VecNew {
+                cap: cap_val,
+                elem_size,
+                elem_align,
+            },
+            span.clone(),
+        );
+        Some((val, exp.clone(), IrType::Ptr))
+    }
+
+    fn lower_map_new(
+        &mut self,
+        args: &[CallArg],
+        expected: Option<&Type>,
+        span: &Span,
+    ) -> Option<(ValueId, Type, IrType)> {
+        let Some(exp @ Type::Map { key, val }) = expected else {
+            return None;
+        };
+        let key_ir = self.module.sema_to_ir(key, span)?;
+        let val_ir = self.module.sema_to_ir(val, span)?;
+        let (key_size, _) = key_ir.size_and_align_with(
+            &self.module.structs,
+            &self.module.results,
+            &self.module.enums,
+        );
+        let (val_size, val_align) = val_ir.size_and_align_with(
+            &self.module.structs,
+            &self.module.results,
+            &self.module.enums,
+        );
+        let (cap_val, _, _) = self.lower_expr(&args.first()?.expr, Some(&Type::Usize))?;
+        let ptr = self.emit_val(
+            IrType::Ptr,
+            IrInstKind::MapNew {
+                cap: cap_val,
+                key_is_str: key_ir == IrType::Str,
+                key_size,
+                val_size,
+                val_align,
+            },
+            span.clone(),
+        );
+        Some((ptr, exp.clone(), IrType::Ptr))
+    }
+
+    fn lower_std_call(
+        &mut self,
+        module: &str,
+        func: &str,
+        args: &[CallArg],
+        expected: Option<&Type>,
+        span: &Span,
+    ) -> Option<(ValueId, Type, IrType)> {
+        use crate::StdOp;
+        if module == "collections" {
+            return match func {
+                "vec_new" => self.lower_vec_new(args, expected, span),
+                "map_new" => self.lower_map_new(args, expected, span),
+                _ => None,
+            };
+        }
+        let (op, ret_sema, res_pair) = match (module, func) {
+            ("text", "utf8_byte_len") => (StdOp::TextUtf8ByteLen, Type::Usize, None),
+            ("text", "utf8_codepoint_count") => (StdOp::TextUtf8CodepointCount, Type::Usize, None),
+            ("text", "utf8_grapheme_count") => (StdOp::TextUtf8GraphemeCount, Type::Usize, None),
+            ("text", "grapheme_next") => (StdOp::TextGraphemeNext, Type::Usize, None),
+            ("text", "nfc") => (StdOp::TextNfc, Type::Str, None),
+            ("text", "is_valid_utf8") => (StdOp::TextIsValidUtf8, Type::Bool, None),
+            ("io", "print") => (StdOp::IoPrint, Type::Void, None),
+            ("io", "println") => (StdOp::IoPrintln, Type::Void, None),
+            ("io", "eprint") => (StdOp::IoEprint, Type::Void, None),
+            ("io", "read_line") => (
+                StdOp::IoReadLine,
+                Type::Result {
+                    ok: Box::new(Type::Str),
+                    err: Box::new(Type::Str),
+                },
+                Some((IrType::Str, IrType::Str)),
+            ),
+            ("os", "args") => (StdOp::OsArgs, Type::Slice(Box::new(Type::Str)), None),
+            ("os", "getenv") => (
+                StdOp::OsGetenv,
+                Type::Result {
+                    ok: Box::new(Type::Str),
+                    err: Box::new(Type::Str),
+                },
+                Some((IrType::Str, IrType::Str)),
+            ),
+            ("os", "exit") => (StdOp::OsExit, Type::Void, None),
+            ("clock", "now_ms") => (StdOp::ClockNowMs, Type::U64, None),
+            ("net", "tcp_connect") => (
+                StdOp::NetTcpConnect,
+                Type::Result {
+                    ok: Box::new(Type::I32),
+                    err: Box::new(Type::Str),
+                },
+                Some((IrType::I32, IrType::Str)),
+            ),
+            _ => return None,
+        };
+        let mut arg_vals = Vec::with_capacity(args.len());
+        for a in args {
+            let (v, _, _) = self.lower_expr(&a.expr, None)?;
+            arg_vals.push(v);
+        }
+        let result_id = res_pair.map(|(ok_ir, err_ir)| self.module.intern_result(ok_ir, err_ir));
+        let ret_ir = match result_id {
+            Some(rid) => IrType::Result(rid),
+            None => self.module.sema_to_ir(&ret_sema, span)?,
+        };
+        let kind = IrInstKind::StdCall {
+            op,
+            args: arg_vals,
+            result_id,
+        };
+        if ret_ir == IrType::Void {
+            self.emit_void(kind, span.clone());
+            None
+        } else {
+            let v = self.emit_val(ret_ir, kind, span.clone());
+            Some((v, ret_sema, ret_ir))
+        }
+    }
+
     fn lower_slotmap_method(
         &mut self,
         base: &Expr,
@@ -2246,8 +2467,219 @@ impl<'m> FnLowerer<'m> {
                     self.emit_void(IrInstKind::TestAssert { cond, msg }, span.clone());
                     return None;
                 }
+                "eq" => {
+                    let (lhs, lhs_sema, lhs_ir) = self.lower_expr(&args.first()?.expr, None)?;
+                    let (rhs, _, _) = self.lower_expr(&args.get(1)?.expr, Some(&lhs_sema))?;
+                    let cond = if lhs_ir == IrType::Str {
+                        self.emit_val(
+                            IrType::Bool,
+                            IrInstKind::Cmp {
+                                op: CmpOp::Eq,
+                                ty: IrType::Str,
+                                lhs,
+                                rhs,
+                            },
+                            span.clone(),
+                        )
+                    } else if let IrType::Enum(eid) = lhs_ir {
+                        let lt = self.emit_val(
+                            IrType::U32,
+                            IrInstKind::EnumTag {
+                                val: lhs,
+                                enum_id: eid,
+                            },
+                            span.clone(),
+                        );
+                        let rt = self.emit_val(
+                            IrType::U32,
+                            IrInstKind::EnumTag {
+                                val: rhs,
+                                enum_id: eid,
+                            },
+                            span.clone(),
+                        );
+                        self.emit_val(
+                            IrType::Bool,
+                            IrInstKind::Cmp {
+                                op: CmpOp::Eq,
+                                ty: IrType::U32,
+                                lhs: lt,
+                                rhs: rt,
+                            },
+                            span.clone(),
+                        )
+                    } else {
+                        self.emit_val(
+                            IrType::Bool,
+                            IrInstKind::Cmp {
+                                op: CmpOp::Eq,
+                                ty: lhs_ir,
+                                lhs,
+                                rhs,
+                            },
+                            span.clone(),
+                        )
+                    };
+                    let msg_id = self
+                        .module
+                        .intern_string("t.eq failed: values are not equal");
+                    let msg = self.emit_val(
+                        IrType::Str,
+                        IrInstKind::ConstStr { string_id: msg_id },
+                        span.clone(),
+                    );
+                    self.emit_void(IrInstKind::TestAssert { cond, msg }, span.clone());
+                    return None;
+                }
+                "must" => {
+                    let (res_val, res_sema, res_ir) = self.lower_expr(&args.first()?.expr, None)?;
+                    let (IrType::Result(rid), Type::Result { ok, .. }) = (res_ir, res_sema) else {
+                        return None;
+                    };
+                    let tag = self.emit_val(
+                        IrType::U8,
+                        IrInstKind::ResultTag {
+                            val: res_val,
+                            result_id: rid,
+                        },
+                        span.clone(),
+                    );
+                    let zero = self.emit_val(
+                        IrType::U8,
+                        IrInstKind::ConstInt {
+                            ty: IrType::U8,
+                            bits: 0,
+                        },
+                        span.clone(),
+                    );
+                    let is_ok = self.emit_val(
+                        IrType::Bool,
+                        IrInstKind::Cmp {
+                            op: CmpOp::Eq,
+                            ty: IrType::U8,
+                            lhs: tag,
+                            rhs: zero,
+                        },
+                        span.clone(),
+                    );
+                    let msg_id = self.module.intern_string("t.must failed: received Err");
+                    let msg = self.emit_val(
+                        IrType::Str,
+                        IrInstKind::ConstStr { string_id: msg_id },
+                        span.clone(),
+                    );
+                    self.emit_void(IrInstKind::TestAssert { cond: is_ok, msg }, span.clone());
+                    let ok_ir = self.module.sema_to_ir(&ok, span)?;
+                    if ok_ir == IrType::Void {
+                        return None;
+                    }
+                    let unwrapped = self.emit_val(
+                        ok_ir,
+                        IrInstKind::ResultUnwrapOk {
+                            val: res_val,
+                            result_id: rid,
+                        },
+                        span.clone(),
+                    );
+                    return Some((unwrapped, *ok, ok_ir));
+                }
                 _ => return None,
             }
+        }
+        if let Type::Vec(elem_sema) = map_sema {
+            let elem_ir = self.module.sema_to_ir(&elem_sema, span)?;
+            return match method {
+                "push" => {
+                    let (val, _, _) = self.lower_expr(&args.first()?.expr, Some(&elem_sema))?;
+                    self.emit_void(
+                        IrInstKind::VecPush {
+                            vec: map_val,
+                            val,
+                            elem_ty: elem_ir,
+                        },
+                        span.clone(),
+                    );
+                    None
+                }
+                "len" => {
+                    let n = self.emit_val(
+                        IrType::Usize,
+                        IrInstKind::VecLen { vec: map_val },
+                        span.clone(),
+                    );
+                    Some((n, Type::Usize, IrType::Usize))
+                }
+                "get" => {
+                    let (index, _, _) = self.lower_expr(&args.first()?.expr, Some(&Type::Usize))?;
+                    let res_id = self.module.intern_result(elem_ir, IrType::Str);
+                    let res_sema = Type::Result {
+                        ok: elem_sema,
+                        err: Box::new(Type::Str),
+                    };
+                    let res_val = self.emit_val(
+                        IrType::Result(res_id),
+                        IrInstKind::VecGet {
+                            vec: map_val,
+                            index,
+                            result_id: res_id,
+                            elem_ty: elem_ir,
+                        },
+                        span.clone(),
+                    );
+                    Some((res_val, res_sema, IrType::Result(res_id)))
+                }
+                _ => None,
+            };
+        }
+        if let Type::Map { key, val } = map_sema {
+            let key_ir = self.module.sema_to_ir(&key, span)?;
+            let val_ir = self.module.sema_to_ir(&val, span)?;
+            return match method {
+                "insert" => {
+                    let (k, _, _) = self.lower_expr(&args.first()?.expr, Some(&key))?;
+                    let (v, _, _) = self.lower_expr(&args.get(1)?.expr, Some(&val))?;
+                    self.emit_void(
+                        IrInstKind::MapInsert {
+                            map: map_val,
+                            key: k,
+                            val: v,
+                            key_ty: key_ir,
+                            val_ty: val_ir,
+                        },
+                        span.clone(),
+                    );
+                    None
+                }
+                "get" => {
+                    let (k, _, _) = self.lower_expr(&args.first()?.expr, Some(&key))?;
+                    let res_id = self.module.intern_result(val_ir, IrType::Str);
+                    let res_sema = Type::Result {
+                        ok: val,
+                        err: Box::new(Type::Str),
+                    };
+                    let res_val = self.emit_val(
+                        IrType::Result(res_id),
+                        IrInstKind::MapGet {
+                            map: map_val,
+                            key: k,
+                            result_id: res_id,
+                            key_ty: key_ir,
+                            val_ty: val_ir,
+                        },
+                        span.clone(),
+                    );
+                    Some((res_val, res_sema, IrType::Result(res_id)))
+                }
+                "len" => {
+                    let n = self.emit_val(
+                        IrType::Usize,
+                        IrInstKind::MapLen { map: map_val },
+                        span.clone(),
+                    );
+                    Some((n, Type::Usize, IrType::Usize))
+                }
+                _ => None,
+            };
         }
         let Type::SlotMap(elem_sema) = map_sema else {
             return None;

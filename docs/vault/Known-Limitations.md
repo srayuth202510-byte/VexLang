@@ -2,17 +2,19 @@
 
 บันทึกข้อจำกัดที่รับรู้แล้วในแต่ละ Phase เพื่อให้คนและ AI Agent วางแผนต่อยอดได้แม่นยำโดยไม่เดา
 
-## KL-001 — Phase 1 Unicode NFC Table Scope
-- **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-lexer/src/unicode.rs](../../crates/vex-lexer/src/unicode.rs)
-- **สิ่งที่รองรับแล้วใน Phase 1:**
+## KL-001 — Unicode NFC & Grapheme Table Scope (`std/text`)
+- **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-lexer/src/unicode.rs](../../crates/vex-lexer/src/unicode.rs), [crates/vex-backend-cranelift/src/text_runtime.rs](../../crates/vex-backend-cranelift/src/text_runtime.rs)
+- **สิ่งที่รองรับแล้วใน Phase 3 (`D-022`):**
+  - `std/text` ให้ `utf8_byte_len`, `utf8_codepoint_count`, `utf8_grapheme_count`, `grapheme_next`, `nfc`, `is_valid_utf8`
   - การจัดลำดับ Canonical Combining Class (CCC) ของภาษาไทย (`U+0E3A` พินทุ `ccc=9`, `U+0E38..U+0E39` สระอุ/อู `ccc=103`, `U+0E48..U+0E4B` วรรณยุกต์ไทย `ccc=107`) ทำให้ `ผ\u{0E39}\u{0E49}ใช้` และ `ผ\u{0E49}\u{0E39}ใช้` ถือเป็น identifier เดียวกัน
-  - การไม่แยก `U+0E33` (`ำ`) เพราะเป็นการแปลงแบบ NFKC ไม่ใช่ NFC
+  - การนับ/เลื่อนขอบเขต Grapheme Cluster สำหรับภาษาไทย/ลาว/ละติน โดยไม่แยก `U+0E33` (`ำ`) และรองรับ CRLF/ZWJ
   - คู่ base + combining mark ที่พบบ่อยในอักษรละติน (เช่น `caf\u{00E9}` vs `cafe\u{0301}`)
-- **ข้อจำกัดที่ยังไม่ครอบคลุมใน Phase 1:**
-  - ยังไม่ใช่ตาราง Unicode 16 NFC เต็มรูปแบบ (อักขระสคริปต์อื่นนอกช่วงภาษาไทยและละตินพื้นฐานยังไม่ได้ normalize ครบ)
+- **ข้อจำกัดที่ยังไม่ครอบคลุม:**
+  - ยังไม่ใช่ตาราง Unicode 16 multi-script decomposition/composition เต็มรูปแบบ (อักขระสคริปต์อื่นนอกช่วงภาษาไทย/ลาวและละตินพื้นฐานยังคืนผลตาม Canonical Ordering ที่รู้จักโดยไม่ทำข้อมูลเสียหาย)
+  - AOT C99 shim (`vex build`) สำหรับ `text.nfc` เป็น pass-through ใน Phase 3 (ฝั่ง JIT `vex run` / `vex test` ใช้ `text_runtime.rs` เต็มรูปแบบ)
   - การคำนวณ `span.col` ใน `--format=text` นับตาม Unicode scalar value (`char`) ยังไม่ได้คำนวณ display width แบบ Grapheme Cluster สำหรับการจัดแนว caret บน terminal ภาษาไทย
 - **แผนแก้ไข:**
-  - **Phase 3:** เสียบตาราง Unicode 16 NFC และ API `bytes` / `codepoints` / Grapheme Clusters เต็มรูปแบบผ่าน `std/text` (`D-008`)
+  - Phase 4 ขยายตาราง Unicode 16 เต็มรูปแบบและรวม `text_runtime` เข้ากับ static runtime library สำหรับ AOT
   - คง `span.col` และ `byte_start..byte_end` ใน JSON ตามสัญญา `P4` เพื่อไม่ให้ editor/agent เพี้ยน หากจะเพิ่ม `display_col` ให้เสนอเป็น decision ใหม่ก่อน
 
 ## KL-002 — `slotmap_new(cap)` flag `zero_on_free`
