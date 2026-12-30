@@ -85,7 +85,11 @@ impl Sources {
     /// คืน `true` เมื่อมีข้อมูลใหม่
     pub(crate) fn absorb(&mut self, other: &Self) -> bool {
         let before = self.0.len();
-        self.0.extend(other.0.iter().cloned());
+        for s in &other.0 {
+            if !self.0.contains(s) {
+                let _ = self.0.insert(s.clone());
+            }
+        }
         self.0.len() != before
     }
 
@@ -214,17 +218,14 @@ impl Sources {
         self.0.iter().map(|s| s.reach).min()
     }
 
-    /// `values` ถูกเขียนลงใน `memory` แล้ว: ถ้าค่านี้มองเห็นหน่วยความจำนั้น คืนสิ่งที่อ่านเจอเพิ่ม
-    pub(crate) fn after_store(&self, memory: &Self, values: &Self) -> Self {
-        let mut out = Self::default();
-        for seen in &self.0 {
-            for target in &memory.0 {
-                if let Some(levels) = seen.levels_to(target) {
-                    out.absorb(&values.clone().nested(levels));
-                }
-            }
-        }
-        out
+    /// `values` ถูกเขียนลงใน `memory` แล้ว: ค่านี้มองเห็น `values` ที่ความลึกใดบ้าง
+    ///
+    /// คืนแค่ความลึก เพราะมีได้ไม่กี่ค่า แม้ที่มาและสิ่งที่เก็บจะมีเป็นร้อย
+    pub(crate) fn levels_to(&self, memory: &Self) -> BTreeSet<usize> {
+        self.0
+            .iter()
+            .flat_map(|seen| memory.0.iter().filter_map(|m| seen.levels_to(m)))
+            .collect()
     }
 }
 

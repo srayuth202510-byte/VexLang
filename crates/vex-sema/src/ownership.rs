@@ -2755,8 +2755,13 @@ impl OwnershipVerifier {
         self.region_stack
             .last()
             .map_or_else(Sources::default, |region| {
-                let name = format!("#{}", call.span.byte_start);
                 let memory = ty != Some(Type::Str);
+                // เก็บอะไรลงใน `str` ไม่ได้ จึงแยกแค่อายุก็พอ ไม่ต้องจำว่ามาจากบรรทัดใด
+                let name = if memory {
+                    format!("#{}", call.span.byte_start)
+                } else {
+                    "#".to_string()
+                };
                 Sources::root(&name, ty, memory, region.scope_depth + 1)
             })
     }
@@ -2875,9 +2880,14 @@ impl OwnershipVerifier {
             }
             return;
         };
+        let mut stored: BTreeMap<usize, Sources> = BTreeMap::new();
         for var in self.scopes.iter_mut().flat_map(BTreeMap::values_mut) {
-            let seen = var.sources.after_store(memory, values);
-            var.sources.absorb(&seen);
+            for levels in var.sources.levels_to(memory) {
+                let seen = stored
+                    .entry(levels)
+                    .or_insert_with(|| values.clone().nested(levels));
+                var.sources.absorb(seen);
+            }
         }
         // `p := &x` แล้ว `*p = v` เปลี่ยนค่าของ `x` เอง
         for (depth, name) in memory.iter().filter_map(|m| m.variable()) {

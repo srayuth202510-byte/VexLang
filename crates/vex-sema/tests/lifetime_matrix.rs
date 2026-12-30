@@ -546,3 +546,27 @@ func main() i32 {{
     }
     assert_none(&failures);
 }
+
+/// เวลาตรวจต้องไม่พุ่งตามจำนวนการเรียก `inout` ในฟังก์ชันเดียว
+///
+/// เดิมเวลาโตราวกำลังสี่ของจำนวนครั้ง ขนาดนี้จึงใช้เวลาหลายนาที เพดานเผื่อไว้มากสำหรับเครื่องที่ช้า
+#[test]
+fn many_inout_calls_in_one_function_check_quickly() {
+    let mut body = String::new();
+    for i in 0..400 {
+        body.push_str(&format!(
+            "        c{i} := join(inout b, x, arena_str(\"v\"))\n        x = c{i}\n"
+        ));
+    }
+    let program = |last: &str| {
+        format!(
+            "package main\nfunc join(inout b []str, a str, c str) str {{\n    b[0] = a\n    return c\n}}\nfunc main() i32 {{\n    var out str = \"\"\n    @arena(65536) {{\n        var b []str = arena_alloc(4)\n        var x str = \"\"\n{body}{last}\n    }}\n    return 0\n}}\n"
+        )
+    };
+    let start = std::time::Instant::now();
+    assert_eq!(codes(&program("")), Vec::<&str>::new());
+    // ผ่านไปกี่ครั้งก็ยังจำได้ว่าค่าอยู่ใน `@arena`
+    assert_eq!(codes(&program("        out = b[0]")), ["E0209"]);
+    let took = start.elapsed();
+    assert!(took.as_secs() < 20, "took {took:?}");
+}
