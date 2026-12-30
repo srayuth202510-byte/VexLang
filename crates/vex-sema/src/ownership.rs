@@ -8,12 +8,12 @@
 use std::collections::BTreeMap;
 use vex_diag::{Diagnostic, Severity, Span, SuggestedEdit};
 use vex_parser::{
-    BinaryOp, Block, CallArg, DeferBody, ElseBranch, Expr, ExprKind, ForStmt, FuncDecl, IfStmt,
-    MatchStmt, ParamMode, Stmt, TopDecl, TypeExpr, TypeKind, UnaryOp,
+    BinaryOp, Block, CallArg, ContractKind, DeferBody, ElseBranch, Expr, ExprKind, ForStmt,
+    FuncDecl, IfStmt, MatchStmt, ParamMode, Stmt, TopDecl, TypeExpr, TypeKind, UnaryOp,
 };
 
 use crate::types::{FuncSig, StructInfo, Type, is_place_expr};
-use crate::{TypeCheckedAst, TypedAst};
+use crate::{BuildProfile, TypeCheckedAst, TypedAst};
 
 /// สถานะความเป็นเจ้าของของตัวแปรตาม Control-Flow Move Lattice
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +146,8 @@ pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<
         next_region_id: 0,
         region_stack: Vec::new(),
         match_sources: Vec::new(),
+        is_dev: checked.program.profile() == BuildProfile::Dev,
+        ensures: Vec::new(),
         diagnostics: Vec::new(),
     };
 
@@ -180,6 +182,9 @@ struct OwnershipVerifier {
     next_region_id: u32,
     region_stack: Vec<RegionTag>,
     match_sources: Vec<MatchSource>,
+    is_dev: bool,
+    /// เงื่อนไข `ensures` ของฟังก์ชันปัจจุบัน ซึ่ง `?` ต้องตรวจด้วย (ว่างเสมอใน `--release`)
+    ensures: Vec<Expr>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -274,6 +279,14 @@ impl OwnershipVerifier {
         self.loop_frames.clear();
         self.region_stack.clear();
         self.match_sources.clear();
+        self.ensures.clear();
+        if self.is_dev {
+            let ensures = func
+                .contracts
+                .iter()
+                .filter(|c| c.kind == ContractKind::Ensures);
+            self.ensures.extend(ensures.map(|c| c.expr.clone()));
+        }
         self.push_scope();
 
         let sig = self.functions.get(&func.name).cloned();
@@ -550,7 +563,7 @@ impl OwnershipVerifier {
             }
             Stmt::Unsafe { body, .. } => self.check_block(body, true),
             Stmt::ContractCheck { cond, .. } => {
-                self.check_expr(cond);
+                self.check_contract(cond);
                 false
             }
             Stmt::Arena {
@@ -889,6 +902,15 @@ impl OwnershipVerifier {
         if let Some(depth) = self.loop_frames.last().map(|f| f.scope_depth) {
             self.apply_defer_moves_down_to(depth);
         }
+    }
+
+    /// ตรวจเงื่อนไข contract โดยเห็นเฉพาะพารามิเตอร์ (คู่กับ `lower_contract`)
+    fn check_contract(&mut self, cond: &Expr) {
+        let mut inner_scopes = self.scopes.split_off(1.min(self.scopes.len()));
+        let ensures = std::mem::take(&mut self.ensures);
+        self.check_expr(cond);
+        self.ensures = ensures;
+        self.scopes.append(&mut inner_scopes);
     }
 
     fn check_if(&mut self, if_stmt: &IfStmt) -> bool {
@@ -1264,6 +1286,9 @@ impl OwnershipVerifier {
                 // `?` ย้าย payload ออกจาก `Result` ทั้งสองแขนง จึงใช้ `Result` ตัวเดิมซ้ำไม่ได้
                 if self.expr_owns_container(inner) {
                     self.consume_owned(inner);
+                }
+                for cond in self.ensures.clone() {
+                    self.check_contract(&cond);
                 }
                 // จุด `?` อาจ early-return จึงต้องตรวจตัวแปรใน `defer` ณ จุดนี้ด้วย
                 self.check_defer_reads_down_to(0);
@@ -1925,60 +1950,81 @@ impl OwnershipVerifier {
 
     fn collect_block_reads(block: &Block, out: &mut Vec<(String, Span)>) {
         for stmt in &block.stmts {
-            match stmt {
-                Stmt::ShortVarDecl { value, .. } => Self::collect_expr_reads(value, out),
-                Stmt::VarDecl { value: Some(v), .. } => Self::collect_expr_reads(v, out),
-                Stmt::Assign { target, value, .. } => {
-                    Self::collect_expr_reads(target, out);
-                    Self::collect_expr_reads(value, out);
+            Self::collect_stmt_reads(stmt, out);
+        }
+    }
+
+    fn collect_if_reads(if_stmt: &IfStmt, out: &mut Vec<(String, Span)>) {
+        Self::collect_expr_reads(&if_stmt.cond, out);
+        Self::collect_block_reads(&if_stmt.then_block, out);
+        match &if_stmt.else_branch {
+            Some(ElseBranch::If(nested)) => Self::collect_if_reads(nested, out),
+            Some(ElseBranch::Block(b)) => Self::collect_block_reads(b, out),
+            None => {}
+        }
+    }
+
+    /// ไม่ใช้ `_ =>` เพื่อให้คำสั่งชนิดใหม่ต้องถูกพิจารณาที่นี่เสมอ (`BUG-024`)
+    fn collect_stmt_reads(stmt: &Stmt, out: &mut Vec<(String, Span)>) {
+        match stmt {
+            Stmt::ShortVarDecl { value, .. } => Self::collect_expr_reads(value, out),
+            Stmt::VarDecl { value, .. } | Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    Self::collect_expr_reads(v, out);
                 }
-                Stmt::If(if_stmt) => {
-                    Self::collect_expr_reads(&if_stmt.cond, out);
-                    Self::collect_block_reads(&if_stmt.then_block, out);
-                    if let Some(eb) = &if_stmt.else_branch {
-                        match eb {
-                            ElseBranch::If(nested) => {
-                                Self::collect_expr_reads(&nested.cond, out);
-                                Self::collect_block_reads(&nested.then_block, out);
-                            }
-                            ElseBranch::Block(b) => Self::collect_block_reads(b, out),
-                        }
-                    }
+            }
+            Stmt::Assign { target, value, .. } => {
+                Self::collect_expr_reads(target, out);
+                Self::collect_expr_reads(value, out);
+            }
+            Stmt::If(if_stmt) => Self::collect_if_reads(if_stmt, out),
+            Stmt::Match(m) => {
+                Self::collect_expr_reads(&m.scrutinee, out);
+                for arm in &m.arms {
+                    let mut reads = Vec::new();
+                    Self::collect_block_reads(&arm.body, &mut reads);
+                    // ชื่อที่แขนนี้รับค่าเองไม่ใช่ตัวแปรภายนอก
+                    reads.retain(|(n, _)| arm.bindings.iter().all(|(b, _)| b != n));
+                    out.append(&mut reads);
                 }
-                Stmt::Match(m) => {
-                    Self::collect_expr_reads(&m.scrutinee, out);
-                    for arm in &m.arms {
-                        let mut reads = Vec::new();
-                        Self::collect_block_reads(&arm.body, &mut reads);
-                        // ชื่อที่แขนนี้รับค่าเองไม่ใช่ตัวแปรภายนอก
-                        reads.retain(|(n, _)| arm.bindings.iter().all(|(b, _)| b != n));
-                        out.append(&mut reads);
-                    }
-                    if let Some(b) = &m.else_block {
-                        Self::collect_block_reads(b, out);
-                    }
+                if let Some(b) = &m.else_block {
+                    Self::collect_block_reads(b, out);
                 }
-                Stmt::For(for_stmt) => match for_stmt {
-                    ForStmt::Infinite { body, .. } => Self::collect_block_reads(body, out),
-                    ForStmt::While { cond, body, .. } => {
-                        Self::collect_expr_reads(cond, out);
-                        Self::collect_block_reads(body, out);
-                    }
-                    ForStmt::Classic { cond, body, .. } => {
-                        if let Some(c) = cond {
-                            Self::collect_expr_reads(c, out);
-                        }
-                        Self::collect_block_reads(body, out);
-                    }
-                },
-                Stmt::Unsafe { body, .. } => Self::collect_block_reads(body, out),
-                Stmt::Arena { size, body, .. } => {
-                    Self::collect_expr_reads(size, out);
+            }
+            Stmt::For(for_stmt) => match for_stmt {
+                ForStmt::Infinite { body, .. } => Self::collect_block_reads(body, out),
+                ForStmt::While { cond, body, .. } => {
+                    Self::collect_expr_reads(cond, out);
                     Self::collect_block_reads(body, out);
                 }
-                Stmt::Expr { expr, .. } => Self::collect_expr_reads(expr, out),
-                _ => {}
+                ForStmt::Classic {
+                    init,
+                    cond,
+                    post,
+                    body,
+                    ..
+                } => {
+                    for s in [init, post].into_iter().flatten() {
+                        Self::collect_stmt_reads(s, out);
+                    }
+                    if let Some(c) = cond {
+                        Self::collect_expr_reads(c, out);
+                    }
+                    Self::collect_block_reads(body, out);
+                }
+            },
+            Stmt::Unsafe { body, .. } => Self::collect_block_reads(body, out),
+            Stmt::Arena { size, body, .. } => {
+                Self::collect_expr_reads(size, out);
+                Self::collect_block_reads(body, out);
             }
+            Stmt::Defer { body, .. } => match body {
+                DeferBody::Block(b) => Self::collect_block_reads(b, out),
+                DeferBody::Expr(e) => Self::collect_expr_reads(e, out),
+            },
+            Stmt::ContractCheck { cond, .. } => Self::collect_expr_reads(cond, out),
+            Stmt::Expr { expr, .. } => Self::collect_expr_reads(expr, out),
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
 

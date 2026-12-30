@@ -67,7 +67,7 @@ func ratio(x i64, d i64) i64
 }
 ```
 - วางหลัง return type ก่อน `{`; มีได้หลาย clause.
-- dev build ตรวจ `requires` ตอนเข้าและ `ensures` ก่อน `return` ทุกจุด; false → panic `E0214` พร้อม span.
+- dev build ตรวจ `requires` ตอนเข้าและ `ensures` ก่อน `return` ทุกจุด รวมท้ายฟังก์ชัน `void` และ `?` ที่คืน `Err`; false → panic `E0214` พร้อม span.
 - contract expression ต้องเป็น `bool` และมองเห็นพารามิเตอร์; `ensures` ที่อ้างตัวแปรท้องถิ่นให้รายงาน `E0201` (สัญญาอยู่ในขอบเขตพารามิเตอร์).
 - `vex inspect --json` แสดงข้อความ source ของ clause แต่ละรายการพร้อม span.
 - `--release` ไม่ instrument assertion แต่ยัง type-check expression.

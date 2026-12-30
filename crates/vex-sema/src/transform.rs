@@ -351,6 +351,8 @@ pub(crate) struct Rewrites {
     pub(crate) enum_units: Vec<(Span, String, String)>,
     /// tuple enum variant call `Shape.Circle(7)` -> `EnumVariant`
     pub(crate) enum_calls: Vec<(Span, String, String)>,
+    /// เงื่อนไข `ensures` ที่ต้องแทรกก่อน `return` ทุกจุด (ใช้เฉพาะใน `inject_contracts`)
+    ensures: Vec<Stmt>,
 }
 
 impl Rewrites {
@@ -360,6 +362,7 @@ impl Rewrites {
             literals: Vec::new(),
             enum_units: Vec::new(),
             enum_calls: Vec::new(),
+            ensures: Vec::new(),
         }
     }
 
@@ -522,12 +525,15 @@ fn rewrite_expr(expr: Expr, rw: &Rewrites) -> Expr {
 }
 
 fn rewrite_block(block: Block, rw: &Rewrites) -> Block {
+    let mut stmts = Vec::with_capacity(block.stmts.len());
+    for stmt in block.stmts {
+        if matches!(stmt, Stmt::Return { .. }) {
+            stmts.extend(rw.ensures.iter().cloned());
+        }
+        stmts.push(rewrite_stmt(stmt, rw));
+    }
     Block {
-        stmts: block
-            .stmts
-            .into_iter()
-            .map(|s| rewrite_stmt(s, rw))
-            .collect(),
+        stmts,
         span: block.span,
     }
 }
@@ -655,134 +661,36 @@ pub(crate) fn apply_rewrites(mut func: FuncDecl, rw: &Rewrites) -> FuncDecl {
 }
 
 /// ฝัง runtime contract assertions (`D-018`): `requires` ที่ต้นฟังก์ชัน และ `ensures` ก่อน `return` ทุกจุด
+///
+/// เดินผ่าน `rewrite_block` ตัวเดียวกับ rewrite อื่น เพื่อไม่ให้มีบล็อกซ้อนชั้นใดถูกข้าม (`BUG-024`)
 pub(crate) fn inject_contracts(func: &FuncDecl) -> FuncDecl {
     if func.contracts.is_empty() {
         return func.clone();
     }
-    let requires: Vec<(ContractKind, Expr, Span)> = func
-        .contracts
-        .iter()
-        .filter(|c| c.kind == ContractKind::Requires)
-        .map(|c| (c.kind, c.expr.clone(), c.span.clone()))
-        .collect();
-    let ensures: Vec<(ContractKind, Expr, Span)> = func
-        .contracts
-        .iter()
-        .filter(|c| c.kind == ContractKind::Ensures)
-        .map(|c| (c.kind, c.expr.clone(), c.span.clone()))
-        .collect();
-    let mut body = func.body.clone();
-    for (kind, cond, span) in &requires {
-        body.stmts.insert(
-            0,
-            Stmt::ContractCheck {
-                kind: *kind,
-                cond: cond.clone(),
-                span: span.clone(),
-            },
-        );
+    let checks = |kind: ContractKind| -> Vec<Stmt> {
+        func.contracts
+            .iter()
+            .filter(|c| c.kind == kind)
+            .map(|c| Stmt::ContractCheck {
+                kind: c.kind,
+                cond: c.expr.clone(),
+                span: c.span.clone(),
+            })
+            .collect()
+    };
+    let mut rw = Rewrites::new();
+    rw.ensures = checks(ContractKind::Ensures);
+    let mut body = rewrite_block(func.body.clone(), &rw);
+    body.stmts.splice(0..0, checks(ContractKind::Requires));
+    // ฟังก์ชัน `void` ที่จบโดยไม่เขียน `return` ก็ถือว่าคืนที่ท้ายฟังก์ชัน
+    let is_void = func
+        .return_type
+        .as_ref()
+        .is_none_or(|t| matches!(&t.kind, TypeKind::Named(n) if n == "void"));
+    if is_void {
+        body.stmts.append(&mut rw.ensures);
     }
-    body = inject_ensures_block(body, &ensures);
     let mut out = func.clone();
     out.body = body;
     out
-}
-
-fn inject_ensures_block(mut block: Block, ensures: &[(ContractKind, Expr, Span)]) -> Block {
-    let mut stmts = Vec::with_capacity(block.stmts.len());
-    for stmt in block.stmts {
-        match stmt {
-            Stmt::Return { value, span } => {
-                for (kind, cond, cspan) in ensures {
-                    stmts.push(Stmt::ContractCheck {
-                        kind: *kind,
-                        cond: cond.clone(),
-                        span: cspan.clone(),
-                    });
-                }
-                stmts.push(Stmt::Return { value, span });
-            }
-            Stmt::If(if_stmt) => {
-                stmts.push(Stmt::If(IfStmt {
-                    cond: if_stmt.cond,
-                    then_block: inject_ensures_block(if_stmt.then_block, ensures),
-                    else_branch: if_stmt.else_branch.map(|b| match b {
-                        ElseBranch::If(n) => ElseBranch::If(Box::new(IfStmt {
-                            cond: n.cond,
-                            then_block: inject_ensures_block(n.then_block, ensures),
-                            else_branch: n.else_branch.map(|eb| match eb {
-                                ElseBranch::If(nn) => ElseBranch::If(Box::new(IfStmt {
-                                    cond: nn.cond,
-                                    then_block: inject_ensures_block(nn.then_block, ensures),
-                                    else_branch: nn.else_branch,
-                                    span: nn.span,
-                                })),
-                                ElseBranch::Block(b) => {
-                                    ElseBranch::Block(inject_ensures_block(b, ensures))
-                                }
-                            }),
-                            span: n.span,
-                        })),
-                        ElseBranch::Block(b) => ElseBranch::Block(inject_ensures_block(b, ensures)),
-                    }),
-                    span: if_stmt.span,
-                }));
-            }
-            Stmt::Match(m) => stmts.push(Stmt::Match(map_match_blocks(m, |b| {
-                inject_ensures_block(b, ensures)
-            }))),
-            Stmt::For(for_stmt) => {
-                let transformed = match for_stmt {
-                    ForStmt::Infinite { body, span } => ForStmt::Infinite {
-                        body: inject_ensures_block(body, ensures),
-                        span,
-                    },
-                    ForStmt::While { cond, body, span } => ForStmt::While {
-                        cond,
-                        body: inject_ensures_block(body, ensures),
-                        span,
-                    },
-                    ForStmt::Classic {
-                        init,
-                        cond,
-                        post,
-                        body,
-                        span,
-                    } => ForStmt::Classic {
-                        init,
-                        cond,
-                        post,
-                        body: inject_ensures_block(body, ensures),
-                        span,
-                    },
-                };
-                stmts.push(Stmt::For(transformed));
-            }
-            Stmt::Unsafe { body, span } => stmts.push(Stmt::Unsafe {
-                body: inject_ensures_block(body, ensures),
-                span,
-            }),
-            Stmt::Arena {
-                size,
-                zero_on_free,
-                body,
-                span,
-            } => stmts.push(Stmt::Arena {
-                size,
-                zero_on_free,
-                body: inject_ensures_block(body, ensures),
-                span,
-            }),
-            Stmt::Defer { body, span } => stmts.push(Stmt::Defer {
-                body: match body {
-                    DeferBody::Block(b) => DeferBody::Block(inject_ensures_block(b, ensures)),
-                    DeferBody::Expr(e) => DeferBody::Expr(e),
-                },
-                span,
-            }),
-            other => stmts.push(other),
-        }
-    }
-    block.stmts = stmts;
-    block
 }

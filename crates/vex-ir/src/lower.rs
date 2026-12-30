@@ -6,10 +6,10 @@
 use std::collections::BTreeMap;
 use vex_diag::{Diagnostic, Severity, Span};
 use vex_parser::{
-    BinaryOp, Block, CallArg, DeferBody, ElseBranch, Expr, ExprKind, ForStmt, FuncDecl, IfStmt,
-    MatchArm, MatchStmt, ParamMode, Stmt, TopDecl, UnaryOp,
+    BinaryOp, Block, CallArg, ContractClause, ContractKind, DeferBody, ElseBranch, Expr, ExprKind,
+    ForStmt, FuncDecl, IfStmt, MatchArm, MatchStmt, ParamMode, Stmt, TopDecl, UnaryOp,
 };
-use vex_sema::{FuncSig, Type, TypedAst, is_place_expr};
+use vex_sema::{BuildProfile, FuncSig, Type, TypedAst, is_place_expr};
 
 use crate::ir::{
     BinOpKind, BlockId, CmpOp, EnumId, ExternId, FuncId, IrBlock, IrEnum, IrEnumVariant,
@@ -23,6 +23,7 @@ pub(crate) fn lower_typed_ast(
     ast: TypedAst,
 ) -> Result<(RawIrModule, Vec<IrEnum>), Vec<Diagnostic>> {
     let mut ctx = ModuleLowerer {
+        profile: ast.profile(),
         ast_structs: ast.structs().clone(),
         ast_enums: ast.enums().clone(),
         ast_funcs: ast.functions().clone(),
@@ -61,6 +62,7 @@ pub(crate) fn lower_typed_ast(
 }
 
 struct ModuleLowerer {
+    profile: BuildProfile,
     ast_structs: BTreeMap<String, vex_sema::StructInfo>,
     ast_enums: BTreeMap<String, vex_sema::EnumInfo>,
     ast_funcs: BTreeMap<String, FuncSig>,
@@ -368,6 +370,15 @@ impl ModuleLowerer {
             .sema_to_ir(&sig.ret, &func.span)
             .unwrap_or(IrType::Void);
 
+        let ensures = if self.profile == BuildProfile::Dev {
+            func.contracts
+                .iter()
+                .filter(|c| c.kind == ContractKind::Ensures)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut fl = FnLowerer {
             module: self,
             next_val: 0,
@@ -383,6 +394,7 @@ impl ModuleLowerer {
             temps: Vec::new(),
             ret_sema: sig.ret.clone(),
             ret_ir,
+            ensures,
         };
 
         let entry = fl.new_block();
@@ -535,6 +547,8 @@ struct FnLowerer<'m> {
     temps: Vec<(ValueId, Type, Span)>,
     ret_sema: Type,
     ret_ir: IrType,
+    /// เงื่อนไข `ensures` ที่ต้องตรวจเมื่อ `?` คืนค่าก่อนกำหนด (ว่างเสมอใน `--release`)
+    ensures: Vec<ContractClause>,
 }
 
 impl<'m> FnLowerer<'m> {
@@ -1561,34 +1575,43 @@ impl<'m> FnLowerer<'m> {
                     top.defers.push(body.clone());
                 }
             }
-            Stmt::ContractCheck { kind, cond, span } => {
-                let Some(cond_val) = self.lower_cond(cond) else {
-                    return;
-                };
-                let cont_bb = self.new_block();
-                let panic_bb = self.new_block();
-                self.terminate(IrTerminator::CondBr {
-                    cond: cond_val,
-                    then_bb: cont_bb,
-                    else_bb: panic_bb,
-                    span: span.clone(),
-                });
-                self.cur_bb = panic_bb;
-                let code = self.module.intern_string("E0214");
-                let msg = match kind {
-                    vex_parser::ContractKind::Requires => "function requires contract violated",
-                    vex_parser::ContractKind::Ensures => "function ensures contract violated",
-                };
-                let msg_id = self.module.intern_string(msg);
-                self.terminate(IrTerminator::Panic {
-                    code,
-                    msg: msg_id,
-                    span: span.clone(),
-                });
-                self.cur_bb = cont_bb;
-            }
+            Stmt::ContractCheck { kind, cond, span } => self.lower_contract(*kind, cond, span),
             Stmt::Expr { expr, span } => self.lower_discard(expr, None, span),
         }
+    }
+
+    /// ตรวจ contract โดยเห็นเฉพาะพารามิเตอร์ ไม่ใช่ตัวแปรชื่อซ้ำในบล็อกที่ครอบจุดตรวจอยู่ (`BUG-025`)
+    fn lower_contract(&mut self, kind: ContractKind, cond: &Expr, span: &Span) {
+        let mut inner_scopes = self.scopes.split_off(1.min(self.scopes.len()));
+        // `?` ภายในเงื่อนไขเองต้องไม่ตรวจ `ensures` ซ้อนไม่รู้จบ
+        let ensures = std::mem::take(&mut self.ensures);
+        let cond_val = self.lower_cond(cond);
+        self.ensures = ensures;
+        self.scopes.append(&mut inner_scopes);
+        let Some(cond_val) = cond_val else {
+            return;
+        };
+        let cont_bb = self.new_block();
+        let panic_bb = self.new_block();
+        self.terminate(IrTerminator::CondBr {
+            cond: cond_val,
+            then_bb: cont_bb,
+            else_bb: panic_bb,
+            span: span.clone(),
+        });
+        self.cur_bb = panic_bb;
+        let code = self.module.intern_string("E0214");
+        let msg = match kind {
+            ContractKind::Requires => "function requires contract violated",
+            ContractKind::Ensures => "function ensures contract violated",
+        };
+        let msg_id = self.module.intern_string(msg);
+        self.terminate(IrTerminator::Panic {
+            code,
+            msg: msg_id,
+            span: span.clone(),
+        });
+        self.cur_bb = cont_bb;
     }
 
     fn lower_if(&mut self, if_stmt: &IfStmt) {
@@ -2461,6 +2484,9 @@ impl<'m> FnLowerer<'m> {
                     IrInstKind::ErrTracePush { is_origin: false },
                     expr.span.clone(),
                 );
+                for clause in self.ensures.clone() {
+                    self.lower_contract(clause.kind, &clause.expr, &clause.span);
+                }
                 let err_ir = self.module.sema_to_ir(&err_sema, &expr.span)?;
                 let err_payload = if err_ir == IrType::Void {
                     None
