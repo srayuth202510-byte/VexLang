@@ -12,6 +12,8 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, DataId, FuncId as ClFuncId, Linkage, Module, ModuleError};
 use std::collections::{BTreeMap, BTreeSet};
+
+use crate::bounds::proven_checks;
 use vex_diag::{Diagnostic, Severity, Span};
 use vex_ir::{
     BinOpKind, BlockId, CmpOp, EnumId, ExternId, FuncId, IrEnum, IrFunction, IrInst, IrInstKind,
@@ -432,6 +434,7 @@ where
                 reg_locals: BTreeMap::new(),
                 values: BTreeMap::new(),
                 sret_ptr: None,
+                in_bounds: false,
             };
             fl.lower_body()?;
             fl.builder.finalize();
@@ -1025,7 +1028,7 @@ enum RegLocal {
 /// ผลของ `SlotAddr` ที่ใช้เป็นที่อยู่ของ `Load`/`Store` ชนิดเดียวกับตัวแปรเท่านั้น จับคู่กับตัวแปรของมัน
 ///
 /// ตัวแปรที่ถูกส่งที่อยู่ไปที่อื่น เช่น `inout` หรือ `&x` ต้องอยู่บน stack
-fn register_slots(func: &IrFunction) -> BTreeMap<ValueId, SlotId> {
+pub(crate) fn register_slots(func: &IrFunction) -> BTreeMap<ValueId, SlotId> {
     let types: BTreeMap<SlotId, IrType> = func.slots.iter().map(|s| (s.id, s.ty)).collect();
     let insts = || func.blocks.iter().flat_map(|b| &b.insts);
     let mut addrs: BTreeMap<ValueId, SlotId> = insts()
@@ -1078,6 +1081,8 @@ struct FnLowerer<'a, 'b, M: Module> {
     reg_locals: BTreeMap<ValueId, RegLocal>,
     values: BTreeMap<ValueId, LoweredVal>,
     sret_ptr: Option<ClValue>,
+    /// คำสั่งที่กำลังแปลงไม่ต้องตรวจขอบเขต
+    in_bounds: bool,
 }
 
 impl<M: Module> FnLowerer<'_, '_, M> {
@@ -1168,7 +1173,13 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             self.blocks.insert(blk.id, cl_bb);
         }
 
-        let in_regs = self.declare_reg_locals();
+        let addrs = register_slots(self.func);
+        // build แบบ dev ตรวจทุกครั้ง เพื่อไม่ให้การพิสูจน์ที่ผิดซ่อนอยู่ทั้งสองแบบ
+        let proven = match self.ir.profile() {
+            BuildProfile::Dev => BTreeSet::new(),
+            BuildProfile::Release => proven_checks(self.func, &addrs),
+        };
+        let in_regs = self.declare_reg_locals(addrs);
         // จอง stack slot สำหรับตัวแปรที่เหลือ
         for slot in &self.func.slots {
             if in_regs.contains(&slot.id) {
@@ -1222,7 +1233,8 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         for blk in &self.func.blocks {
             let cl_bb = self.get_block(blk.id, &self.func.span)?;
             self.builder.switch_to_block(cl_bb);
-            for inst in &blk.insts {
+            for (at, inst) in blk.insts.iter().enumerate() {
+                self.in_bounds = proven.contains(&(blk.id, at));
                 self.builder.set_srcloc(SourceLoc::new(inst.span.line));
                 self.lower_inst(inst)?;
             }
@@ -1245,8 +1257,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
     }
 
     /// ประกาศตัวแปรที่เก็บใน register ได้ แล้วคืน slot ที่ไม่ต้องจองบน stack
-    fn declare_reg_locals(&mut self) -> BTreeSet<SlotId> {
-        let addrs = register_slots(self.func);
+    fn declare_reg_locals(&mut self, addrs: BTreeMap<ValueId, SlotId>) -> BTreeSet<SlotId> {
         let used: BTreeSet<SlotId> = addrs.values().copied().collect();
         let mut locals: BTreeMap<SlotId, RegLocal> = BTreeMap::new();
         let mut next = 0;
@@ -1589,6 +1600,25 @@ impl<M: Module> FnLowerer<'_, '_, M> {
 
         self.builder.switch_to_block(done_bb);
         Ok(ptr)
+    }
+
+    /// ไม่ออกโค้ดเมื่อ `bounds` พิสูจน์แล้วว่าคำสั่งนี้ผ่านแน่
+    fn emit_index_check(
+        &mut self,
+        idx: ClValue,
+        len: ClValue,
+        msg_en: &str,
+        msg_th: &str,
+        span: &Span,
+    ) -> Result<(), Box<Diagnostic>> {
+        if self.in_bounds {
+            return Ok(());
+        }
+        let oob = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+        self.emit_check_or_continue(oob, msg_en, msg_th, span)
     }
 
     /// ห้ามตัด `str` กลางตัวอักษร UTF-8 (`D-032`); ผู้เรียกตรวจแล้วว่า `bound <= len`
@@ -2097,12 +2127,9 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             } => {
                 let (ptr, len) = self.str_pair(*slice, &inst.span)?;
                 let idx = self.scalar(*index, &inst.span)?;
-                let oob = self
-                    .builder
-                    .ins()
-                    .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
-                self.emit_check_or_continue(
-                    oob,
+                self.emit_index_check(
+                    idx,
+                    len,
                     "slice index out of bounds",
                     "ดัชนีของ slice เกินขอบเขต",
                     &inst.span,
@@ -2179,12 +2206,9 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             } => {
                 let (ptr, len) = self.str_pair(*slice, &inst.span)?;
                 let idx = self.scalar(*index, &inst.span)?;
-                let oob = self
-                    .builder
-                    .ins()
-                    .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
-                self.emit_check_or_continue(
-                    oob,
+                self.emit_index_check(
+                    idx,
+                    len,
                     "slice index out of bounds",
                     "ดัชนีของ slice เกินขอบเขต",
                     &inst.span,
@@ -2207,12 +2231,9 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             } => {
                 let (ptr, len) = self.str_pair(*slice, &inst.span)?;
                 let idx = self.scalar(*index, &inst.span)?;
-                let oob = self
-                    .builder
-                    .ins()
-                    .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
-                self.emit_check_or_continue(
-                    oob,
+                self.emit_index_check(
+                    idx,
+                    len,
                     "slice index out of bounds",
                     "ดัชนีของ slice เกินขอบเขต",
                     &inst.span,
@@ -2697,12 +2718,9 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             IrInstKind::StrByteAt { val, index } => {
                 let (ptr, len) = self.str_pair(*val, &inst.span)?;
                 let idx = self.scalar(*index, &inst.span)?;
-                let oob = self
-                    .builder
-                    .ins()
-                    .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
-                self.emit_check_or_continue(
-                    oob,
+                self.emit_index_check(
+                    idx,
+                    len,
                     "string index out of bounds",
                     "ดัชนีของสตริงเกินขอบเขต",
                     &inst.span,

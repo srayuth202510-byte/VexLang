@@ -5,6 +5,8 @@
 //! การเรียกฟังก์ชัน JIT และอ่าน pointer จาก rodata ถูกกักไว้เฉพาะใน `jit` และ `runtime` พร้อม `// SAFETY:` (`D-012`)
 
 #[forbid(unsafe_code)]
+mod bounds;
+#[forbid(unsafe_code)]
 mod dwarf;
 #[forbid(unsafe_code)]
 #[cfg(test)]
