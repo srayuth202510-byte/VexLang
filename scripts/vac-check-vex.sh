@@ -9,6 +9,8 @@ set -uo pipefail
 ROOT="${VEX_READY_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 VEX="${VEX_BIN:-$ROOT/target/debug/vex}"
 VAC="${VAC_CHECK:-/home/akhlys/เอกสาร/TesWayAiHa/target/debug/vac-check}"
+PODMAN="${PODMAN:-podman}"
+SANDBOX_IMAGE="vac-sandbox-rust:local"
 TMP="$(mktemp -d)" || exit 1
 trap 'rm -rf "$TMP"' EXIT
 die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
@@ -28,6 +30,74 @@ golden_repo() {
 golden_commit() {
     git -C "$1" add -A && git -C "$1" -c user.name=golden -c user.email=golden@example.invalid \
         -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m "$2"
+}
+
+# repo ที่เทสต์ผ่านเฉพาะเมื่อมองไม่เห็นไฟล์และการ์ดเครือข่ายของเครื่องนี้
+isolation_repo() {
+    local repo="$1" secret="$2" nic="$3"
+    mkdir -p "$repo"
+    git -C "$repo" init -q || return 1
+    printf 'package note\npub func one() i64 { return 1 }\n' >"$repo/note.vex"
+    cat >"$repo/box_test.vex" <<VEX
+package box_test
+
+import "std/testing"
+
+extern "C" {
+    func open(path *const u8, flags i32, ...) i32
+}
+
+func can_open(path str) bool {
+    @arena(4096) {
+        unsafe {
+            return open(arena_str(path).ptr, 0) >= 0
+        }
+    }
+}
+
+func TestControl(inout t testing.T) {
+    t.Assert(can_open("/proc/self/status"), "open itself must work")
+}
+
+func TestHostFileIsHidden(inout t testing.T) {
+    t.Assert(!can_open("$secret"), "host file is readable")
+}
+
+func TestHostNetworkIsHidden(inout t testing.T) {
+    t.Assert(!can_open("/sys/class/net/$nic"), "host network is visible")
+}
+VEX
+    golden_commit "$repo" base || return 1
+    printf 'pub func two() i64 { return 2 }\n' >>"$repo/note.vex"
+    golden_commit "$repo" head
+}
+
+check_sandbox() {
+    local nic path control name repo="$TMP/isolation"
+    if ! "$PODMAN" image exists "$SANDBOX_IMAGE" 2>/dev/null; then
+        echo "SKIP [sandbox] ไม่มี podman หรือ image $SANDBOX_IMAGE"
+        return 0
+    fi
+    for path in /sys/class/net/*; do
+        nic="${path##*/}"
+        [ "$nic" != lo ] && [ -e "$path" ] && break
+        nic=""
+    done
+    [ -n "$nic" ] || { echo "SKIP [sandbox] เครื่องนี้มีแต่ lo จึงพิสูจน์การปิดเน็ตไม่ได้"; return 0; }
+    echo secret >"$TMP/host-secret"
+    isolation_repo "$repo" "$TMP/host-secret" "$nic" || die "สร้าง isolation repo ไม่สำเร็จ"
+    # ตัวควบคุม: นอกกล่องต้องเห็นของเครื่องจริง ไม่งั้นผลเขียวในกล่องไม่มีความหมาย
+    # และต้องตกที่สองเทสต์นี้จริง ไม่ใช่ตกเพราะ fixture หรือเครื่องมือเสีย
+    if control="$("$VAC" --lang vex --vex "$VEX" --repo "$repo" --base HEAD~1 --head HEAD 2>&1)"; then
+        die "isolation fixture ผ่านนอก sandbox จึงใช้พิสูจน์การแยกไม่ได้"
+    fi
+    for name in TestHostFileIsHidden TestHostNetworkIsHidden; do
+        [[ "$control" == *"box_test.vex::$name"* ]] || die "ตัวควบคุมนอก sandbox ไม่ได้ตกที่ $name"
+    done
+    [[ "$control" != *TestControl* ]] || die "ตัวควบคุมนอก sandbox เปิดไฟล์ปกติไม่ได้"
+    "$VAC" --lang vex --vex "$VEX" --sandbox --repo "$repo" --base HEAD~1 --head HEAD \
+        || die "โค้ดใน sandbox เห็นของเครื่องจริง หรือรัน vex ในกล่องไม่ได้"
+    echo "OK   [sandbox] vac-check --lang vex --sandbox"
 }
 
 ready() {
@@ -55,6 +125,7 @@ ready() {
         golden_repo "$TMP/golden" || die "สร้าง golden repo ไม่สำเร็จ"
         "$VAC" --lang vex --vex "$VEX" --repo "$TMP/golden" --base HEAD~1 --head HEAD || die "golden fixture ไม่ผ่าน vac-check --lang vex"
         echo "OK   [golden] vac-check --lang vex"
+        check_sandbox
     fi
     echo "[PASS] vex readiness: $files ไฟล์, $total เทสต์รันจริงและผ่าน"
 }
@@ -62,8 +133,9 @@ ready() {
 self_test() {
     local good='{"ok":true,"tests_discovered":1,"tests_ran":1,"passed":1,"failed":0,"skipped":0,"cases":[]}'
     local bad=0 n=0 repo="$TMP/repo"
+    local control="box_test.vex::TestHostFileIsHidden, box_test.vex::TestHostNetworkIsHidden"
     fake() { printf '#!/bin/sh\n%s\n' "$2" >"$TMP/$1"; chmod +x "$TMP/$1"; }
-    attempt() { (ROOT="$1" VEX="$TMP/vex" VAC="$TMP/vac"; TMP="$(mktemp -d "$TMP/run.XXXX")"; ready) >/dev/null 2>&1; }
+    attempt() { (ROOT="$1" VEX="$TMP/vex" VAC="$TMP/vac" PODMAN="$TMP/podman"; TMP="$(mktemp -d "$TMP/run.XXXX")"; ready) >/dev/null 2>&1; }
     reject() { n=$((n + 1)); if attempt "$2"; then echo "self-test ผิด: ยอมรับ $1" >&2; bad=1; fi; }
 
     mkdir -p "$repo" "$TMP/empty" "$TMP/nongit"
@@ -78,13 +150,24 @@ self_test() {
     reject "golden ที่ vac-check ปฏิเสธ" "$repo"
     fake vac "echo '--lang <auto|vex>'"
     attempt "$repo" || { echo "self-test ผิด: ปฏิเสธ golden ที่ผ่าน" >&2; bad=1; }
+    fake podman "exit 0"
+    if [ -n "$(find /sys/class/net -mindepth 1 ! -name lo -print -quit)" ]; then
+        reject "fixture ที่ผ่านทั้งในและนอก sandbox" "$repo"
+        fake vac "case \"\$*\" in --help) echo '--lang <auto|vex>';; *--sandbox*) exit 2;; *isolation*) echo '$control'; exit 2;; esac"
+        reject "sandbox ที่กันไม่ได้" "$repo"
+        fake vac "case \"\$*\" in --help) echo '--lang <auto|vex>';; *--sandbox*) ;; *isolation*) exit 2;; esac"
+        reject "ตัวควบคุมที่ตกด้วยเหตุอื่น" "$repo"
+        fake vac "case \"\$*\" in --help) echo '--lang <auto|vex>';; *--sandbox*) ;; *isolation*) echo '$control'; exit 2;; esac"
+        attempt "$repo" || { echo "self-test ผิด: ปฏิเสธ sandbox ที่ผ่าน" >&2; bad=1; }
+    fi
+    rm -f "$TMP/podman"
     fake vex "exit 0"; reject "ผลว่าง" "$repo"
     fake vex "echo '$good'; exit 1"; reject "exit ไม่เป็นศูนย์" "$repo"
     fake vex "echo '${good/\"ok\":true/\"ok\":false}'"; reject "ok:false" "$repo"
     fake vex "echo '${good//:1/:0}'"; reject "รัน 0 เทสต์" "$repo"
     fake vex "echo '${good/\"failed\":0/\"failed\":1}'"; reject "มีเทสต์ตก" "$repo"
     [ "$bad" -eq 0 ] || exit 1
-    echo "[PASS] vac-check-vex self-test: ยอมรับเคสดี 2/2 และปฏิเสธเคสเสีย $n/$n"
+    echo "[PASS] vac-check-vex self-test: ยอมรับเคสดีครบ และปฏิเสธเคสเสีย $n/$n"
 }
 
 case "${1:-}" in

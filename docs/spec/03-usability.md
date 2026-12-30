@@ -117,5 +117,5 @@ dependency = "<name> <tree_sha256> <file_count>"
 - [x] `std/text` Thai grapheme/NFC, `std/io`, `std/testing`, `std/collections`, `std/os`, `std/clock` ผ่าน tests
 - [x] gdb/lldb pretty-printer scripts + self-test
 - [x] tools/vexctl (Vex) + benchmark LOC/sec ที่วัดจริง ([phase3.md](../benchmarks/phase3.md))
-- [x] `scripts/vac-check-vex.sh` ผ่าน รวม golden fixture กับ `vac-check --lang vex` (ต้องใช้ `vac-check` ที่มี `D-124` ของ TesWayAiHa; เครื่องที่ไม่มีเครื่องมือ เช่น CI จะขึ้น `SKIP`)
+- [x] `scripts/vac-check-vex.sh` ผ่าน รวม golden fixture กับ `vac-check --lang vex` และการพิสูจน์ว่า `--sandbox` แยกไฟล์/เน็ตของเครื่องจริง (ต้องใช้ `vac-check` ที่มี `D-125` ของ TesWayAiHa; เครื่องที่ไม่มีเครื่องมือ เช่น CI จะขึ้น `SKIP`)
 - [ ] `make verify` + `make vac-check` PASS ทุก milestone
