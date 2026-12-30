@@ -37,7 +37,7 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
         "__vex_err_trace_report",
         runtime::vex_err_trace_report_jit as *const u8,
     );
-    builder.symbol("__vex_str_eq", runtime::vex_str_eq as *const u8);
+    builder.symbol("__vex_str_eq", runtime::__vex_str_eq as *const u8);
     builder.symbol("__vex_dbg_i64", runtime::vex_dbg_i64 as *const u8);
     builder.symbol("__vex_dbg_u64", runtime::vex_dbg_u64 as *const u8);
     builder.symbol("__vex_dbg_f64", runtime::vex_dbg_f64 as *const u8);
@@ -93,28 +93,28 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
     );
     builder.symbol(
         "__vex_text_byte_len",
-        runtime::vex_text_byte_len_jit as *const u8,
+        runtime::__vex_text_byte_len as *const u8,
     );
     builder.symbol(
         "__vex_text_cp_count",
-        runtime::vex_text_cp_count_jit as *const u8,
+        runtime::__vex_text_cp_count as *const u8,
     );
     builder.symbol(
         "__vex_text_grapheme_count",
-        runtime::vex_text_grapheme_count_jit as *const u8,
+        runtime::__vex_text_grapheme_count as *const u8,
     );
     builder.symbol(
         "__vex_text_grapheme_next",
-        runtime::vex_text_grapheme_next_jit as *const u8,
+        runtime::__vex_text_grapheme_next as *const u8,
     );
-    builder.symbol("__vex_text_nfc", runtime::vex_text_nfc_jit as *const u8);
+    builder.symbol("__vex_text_nfc", runtime::__vex_text_nfc as *const u8);
     builder.symbol(
         "__vex_text_is_valid_utf8",
-        runtime::vex_text_is_valid_utf8_jit as *const u8,
+        runtime::__vex_text_is_valid_utf8 as *const u8,
     );
     builder.symbol(
         "__vex_text_from_utf8",
-        runtime::vex_text_from_utf8_jit as *const u8,
+        runtime::__vex_text_from_utf8 as *const u8,
     );
     builder.symbol(
         "__vex_io_print_scalar",
@@ -272,6 +272,8 @@ pub(crate) fn run_jit_test_fn_with_trace(
     };
     runtime::set_virtual_clock(false);
     runtime::cleanup_std_allocations();
+    // SAFETY: ฟังก์ชันของ Vex คืนค่าแล้ว จึงไม่มีโค้ด JIT ใช้หน่วยความจำนี้อยู่
+    unsafe { runtime::__vex_rt_cleanup() };
     runtime::cleanup_leaked_slotmaps();
     runtime::cleanup_leaked_arenas();
     runtime::set_trace_arena(false);
@@ -386,6 +388,8 @@ pub(crate) fn run_jit_with_trace(
         None
     };
     runtime::cleanup_std_allocations();
+    // SAFETY: ฟังก์ชันของ Vex คืนค่าแล้ว จึงไม่มีโค้ด JIT ใช้หน่วยความจำนี้อยู่
+    unsafe { runtime::__vex_rt_cleanup() };
     runtime::cleanup_leaked_slotmaps();
     runtime::cleanup_leaked_arenas();
     runtime::set_trace_arena(false);

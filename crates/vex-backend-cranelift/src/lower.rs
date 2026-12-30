@@ -2634,6 +2634,13 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                             .builder
                             .ins()
                             .load(self.ptr_ty, MemFlags::new(), base, 0);
+                        let is_null = self.builder.ins().icmp_imm(IntCC::Equal, out_p, 0);
+                        self.emit_check_or_continue(
+                            is_null,
+                            "out of memory",
+                            "หน่วยความจำไม่พอ",
+                            &inst.span,
+                        )?;
                         let out_l =
                             self.builder
                                 .ins()

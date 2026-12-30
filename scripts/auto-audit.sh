@@ -206,7 +206,8 @@ check_supply_chain() {
     fi
     local bad="" f build_hits="" proc_hits="" mk_out=""
     while IFS= read -r -d '' f; do
-        if [[ "$f" =~ ^crates/.*/build\.rs$ ]]; then
+        # ข้อยกเว้นเดียวที่อนุมัติแล้ว: คอมไพล์ runtime ภาษา Zig (D-039)
+        if [[ "$f" =~ ^crates/.*/build\.rs$ && "$f" != crates/vex-backend-cranelift/build.rs ]]; then
             build_hits+="$f"$'\n'
         fi
     done <"$FILE_LIST_PATH"
@@ -433,6 +434,13 @@ EOF
     ROOT="$tmp" run_all_checks
     assert_fail supply-chain "build.rs in crates/*"
     rm -f "$tmp/crates/demo/build.rs"
+
+    # 12b) ข้อยกเว้นของ D-039 ต้องเป็น path เดียวเท่านั้น
+    mkdir -p "$tmp/crates/vex-backend-cranelift/sub"
+    printf 'fn main() {}\n' >"$tmp/crates/vex-backend-cranelift/sub/build.rs"
+    ROOT="$tmp" run_all_checks
+    assert_fail supply-chain "build.rs in a subfolder of the approved crate"
+    rm -rf "$tmp/crates/vex-backend-cranelift"
 
     # 13) supply-chain: proc-macro = true in crates/*/Cargo.toml
     cat >"$tmp/crates/demo/Cargo.toml" <<'EOF'

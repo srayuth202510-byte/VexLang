@@ -1,4 +1,4 @@
-.PHONY: help toolchain-check toolchain-self-test fmt fmt-check lint check test audit audit-self-test vac-check vex-vac-check bench-compile scripts-self-test install-hooks verify
+.PHONY: help setup-zig toolchain-check toolchain-self-test fmt fmt-check lint check test audit audit-self-test vac-check vex-vac-check bench-compile scripts-self-test install-hooks verify
 
 VAC_CHECK ?= /home/akhlys/เอกสาร/TesWayAiHa/target/debug/vac-check
 VAC_BASE ?= HEAD~1
@@ -6,6 +6,7 @@ VAC_BASE ?= HEAD~1
 help:
 	@echo "VexLang Makefile targets:"
 	@echo "  make verify          Run full local gate (toolchain, fmt, clippy, test, audit)"
+	@echo "  make setup-zig       Install the pinned Zig used to build the runtime"
 	@echo "  make check           Run cargo check --workspace"
 	@echo "  make test            Run cargo test --workspace"
 	@echo "  make lint            Run cargo clippy --workspace --all-targets -- -D warnings"
@@ -17,6 +18,9 @@ help:
 	@echo "  make vex-vac-check   Check readiness for vac-check --lang vex"
 	@echo "  make bench-compile   Measure vex check throughput (LOC/sec)"
 	@echo "  make install-hooks   Configure git core.hooksPath=.githooks"
+
+setup-zig:
+	bash scripts/setup-zig.sh
 
 toolchain-check:
 	bash scripts/check-toolchain.sh
@@ -53,6 +57,7 @@ scripts-self-test:
 	bash scripts/vac-check-vex.sh --self-test
 	bash scripts/bench-compile.sh --self-test
 	bash scripts/ci-vac-check.sh --self-test
+	bash scripts/setup-zig.sh --self-test
 
 vex-vac-check:
 	cargo build --locked -p vex-cli

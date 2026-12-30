@@ -3,7 +3,7 @@
 บันทึกข้อจำกัดที่รับรู้แล้วในแต่ละ Phase เพื่อให้คนและ AI Agent วางแผนต่อยอดได้แม่นยำโดยไม่เดา
 
 ## KL-001 — Unicode NFC & Grapheme Table Scope (`std/text`)
-- **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-lexer/src/unicode.rs](../../crates/vex-lexer/src/unicode.rs), [crates/vex-backend-cranelift/src/text_runtime.rs](../../crates/vex-backend-cranelift/src/text_runtime.rs)
+- **ตำแหน่งที่เกี่ยวข้อง:** [crates/vex-lexer/src/unicode.rs](../../crates/vex-lexer/src/unicode.rs), [crates/vex-backend-cranelift/rt/vexrt.zig](../../crates/vex-backend-cranelift/rt/vexrt.zig)
 - **สิ่งที่รองรับแล้วใน Phase 3 (`D-022`):**
   - `std/text` ให้ `utf8_byte_len`, `utf8_codepoint_count`, `utf8_grapheme_count`, `grapheme_next`, `nfc`, `is_valid_utf8`
   - การจัดลำดับ Canonical Combining Class (CCC) ของภาษาไทย (`U+0E3A` พินทุ `ccc=9`, `U+0E38..U+0E39` สระอุ/อู `ccc=103`, `U+0E48..U+0E4B` วรรณยุกต์ไทย `ccc=107`) ทำให้ `ผ\u{0E39}\u{0E49}ใช้` และ `ผ\u{0E49}\u{0E39}ใช้` ถือเป็น identifier เดียวกัน
@@ -14,7 +14,7 @@
   - buffer ที่ `text.nfc` คืน (เช่นเดียวกับ `io.read_line`) ไม่มีเจ้าของในระบบชนิดเพราะ `str` เป็น view จึงคงอยู่จนจบโปรแกรมใน AOT
   - การคำนวณ `span.col` ใน `--format=text` นับตาม Unicode scalar value (`char`) ยังไม่ได้คำนวณ display width แบบ Grapheme Cluster สำหรับการจัดแนว caret บน terminal ภาษาไทย
 - **แผนแก้ไข:**
-  - Phase 4 ขยายตาราง Unicode 16 เต็มรูปแบบและรวม `text_runtime` เข้ากับ static runtime library สำหรับ AOT
+  - Phase 4 ขยายตาราง Unicode 16 เต็มรูปแบบ (รวม runtime เป็นไลบรารีเดียวแล้วใน `D-039`)
   - คง `span.col` และ `byte_start..byte_end` ใน JSON ตามสัญญา `P4` เพื่อไม่ให้ editor/agent เพี้ยน หากจะเพิ่ม `display_col` ให้เสนอเป็น decision ใหม่ก่อน
 
 ## KL-002 — `slotmap_new(cap)` flag `zero_on_free`

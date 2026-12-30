@@ -25,6 +25,7 @@ jobs:
           persist-credentials: false
       # ติดตั้งตาม rust-toolchain.toml ซึ่งเป็นแหล่งความจริงเดียวของเวอร์ชัน
       - run: rustup toolchain install
+      - run: make setup-zig
       - run: make verify
 
   vac-check:
@@ -43,6 +44,7 @@ jobs:
           # ต้องมีประวัติครบเพื่อหา base และรันเทสต์ของ base
           fetch-depth: 0
       - run: rustup toolchain install
+      - run: make setup-zig
       # ส่งค่าผ่าน env เท่านั้น เพราะชื่อ ref มาจากผู้ push
       - run: bash scripts/ci-vac-check.sh
         id: vac

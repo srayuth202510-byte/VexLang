@@ -1,4 +1,4 @@
-//! ตัวช่วย runtime สำหรับ `cranelift-jit` (`__vex_panic`, `__vex_panicked`, `__vex_dbg_*`, `__vex_str_eq`)
+//! ตัวช่วย runtime สำหรับ `cranelift-jit` (`__vex_panic`, `__vex_panicked`, `__vex_dbg_*`)
 //!
 //! เก็บสถานะ panic ไว้ใน `thread_local!` เพื่อไม่ให้ unwind ข้ามเฟรม JIT (ปราศจาก UB และปลอดภัยเมื่อรันเทสต์ขนาน)
 
@@ -483,28 +483,6 @@ pub(crate) extern "C" fn vex_panic_jit(
     });
 }
 
-/// เปรียบเทียบเนื้อหาไบต์ของ `str` สองค่า (`1` = เท่ากัน, `0` = ไม่เท่ากัน)
-pub(crate) extern "C" fn vex_str_eq(p1: *const u8, l1: u64, p2: *const u8, l2: u64) -> u8 {
-    if l1 != l2 {
-        return 0;
-    }
-    if l1 == 0 {
-        return 1;
-    }
-    if p1.is_null() || p2.is_null() {
-        return 0;
-    }
-    let len = usize::try_from(l1).unwrap_or(0);
-    // SAFETY: pointer และ length มาจาก `IrType::Str` ที่มีอายุอย่างน้อยตลอดการเปรียบเทียบนี้
-    let (b1, b2) = unsafe {
-        (
-            std::slice::from_raw_parts(p1, len),
-            std::slice::from_raw_parts(p2, len),
-        )
-    };
-    u8::from(b1 == b2)
-}
-
 /// ข้อมูลตำแหน่งซอร์สของจุดเรียก `dbg(...)` ที่ส่งจากโค้ด JIT
 struct DbgSite {
     file_ptr: *const u8,
@@ -902,6 +880,7 @@ pub(crate) extern "C" fn vex_arena_alloc_jit(
 }
 
 /// คัดลอก `str` ลง `@arena` (ไม่ log เนื้อหาสตริงตาม `INH-002`)
+#[unsafe(export_name = "__vex_arena_copy_str")]
 pub(crate) extern "C" fn vex_arena_copy_str_jit(
     handle: *mut u8,
     src_ptr: *const u8,
@@ -1448,115 +1427,34 @@ pub(crate) fn cleanup_std_allocations() {
     ALLOCATED_SLICE_BUFS.with(|pool| pool.borrow_mut().clear());
 }
 
-// --- std/text (`D-022`) ---
+// --- runtime ภาษา Zig (`rt/vexrt.zig`, `D-039`) ---
 
-pub(crate) extern "C" fn vex_text_byte_len_jit(ptr: *const u8, len: u64) -> u64 {
-    if len == 0 {
-        return 0;
-    }
-    // SAFETY: ptr/len มาจาก `str` ที่ยังมีชีวิตในโค้ด JIT
-    let s = unsafe { slice_str(ptr, len) };
-    crate::text_runtime::utf8_byte_len(s.as_bytes()) as u64
-}
+/// ไลบรารีที่ `build.rs` คอมไพล์ไว้
+pub(crate) const STATIC_LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libvexrt.a"));
 
-pub(crate) extern "C" fn vex_text_cp_count_jit(ptr: *const u8, len: u64) -> u64 {
-    // SAFETY: ptr/len มาจาก `str` ที่ยังมีชีวิตในโค้ด JIT
-    let s = unsafe { slice_str(ptr, len) };
-    crate::text_runtime::utf8_codepoint_count(s) as u64
-}
-
-pub(crate) extern "C" fn vex_text_grapheme_count_jit(ptr: *const u8, len: u64) -> u64 {
-    // SAFETY: ptr/len มาจาก `str` ที่ยังมีชีวิตในโค้ด JIT
-    let s = unsafe { slice_str(ptr, len) };
-    crate::text_runtime::utf8_grapheme_count(s) as u64
-}
-
-pub(crate) extern "C" fn vex_text_grapheme_next_jit(ptr: *const u8, len: u64, idx: u64) -> u64 {
-    // SAFETY: ptr/len มาจาก `str` ที่ยังมีชีวิตในโค้ด JIT
-    let s = unsafe { slice_str(ptr, len) };
-    let i = usize::try_from(idx).unwrap_or(s.len());
-    crate::text_runtime::grapheme_next(s, i) as u64
-}
-
-pub(crate) extern "C" fn vex_text_nfc_jit(
-    ptr: *const u8,
-    len: u64,
-    out_ptr: *mut *const u8,
-    out_len: *mut u64,
-) {
-    // SAFETY: ptr/len มาจาก `str` และ out_ptr/out_len ชี้ stack slot ที่เขียนได้
-    let s = unsafe { slice_str(ptr, len) };
-    let normalized = crate::text_runtime::normalize_nfc(s);
-    let (p, l) = leak_owned_str(normalized);
-    // SAFETY: caller ส่ง pointer ที่จัดแนวและเขียนได้
-    unsafe {
-        if !out_ptr.is_null() {
-            *out_ptr = p;
-        }
-        if !out_len.is_null() {
-            *out_len = l;
-        }
-    }
-}
-
-pub(crate) extern "C" fn vex_text_is_valid_utf8_jit(ptr: *const u8, len: u64) -> u8 {
-    if len == 0 {
-        return 1;
-    }
-    if ptr.is_null() {
-        return 0;
-    }
-    let Ok(n) = usize::try_from(len) else {
-        return 0;
-    };
-    // SAFETY: ptr/n มาจาก `str` ที่ยังมีชีวิตในโค้ด JIT
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, n) };
-    u8::from(crate::text_runtime::is_valid_utf8(bytes))
-}
-
-/// `text.from_utf8` (`D-029`): คืน 0 = `Ok`, 1 = `Err`, 2 = arena เต็ม; ตรวจทุกอย่างก่อนจองพื้นที่
-pub(crate) extern "C" fn vex_text_from_utf8_jit(
-    handle: *mut u8,
-    ptr: *const u8,
-    len: u64,
-    start: u64,
-    end: u64,
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-    out_ptr: *mut *const u8,
-    out_len: *mut u64,
-) -> u8 {
-    let (p, l, tag) = if start > end || end > len {
-        let msg = "byte range out of bounds";
-        (msg.as_ptr(), msg.len() as u64, 1)
-    } else {
-        let n = end - start;
-        let offset = usize::try_from(start).unwrap_or(0);
-        let src = if n == 0 {
-            std::ptr::null()
-        } else {
-            // SAFETY: `start < end <= len` จึงยังอยู่ใน `[]u8` ต้นทาง
-            unsafe { ptr.add(offset) }
-        };
-        if vex_text_is_valid_utf8_jit(src, n) == 0 {
-            let msg = "invalid utf-8";
-            (msg.as_ptr(), msg.len() as u64, 1)
-        } else {
-            let dst = vex_arena_copy_str_jit(handle, src, n, file_ptr, file_len, line, col);
-            if dst.is_null() {
-                return 2;
-            }
-            (dst.cast_const(), n, 0)
-        }
-    };
-    // SAFETY: caller ส่ง pointer ไปยัง payload ของ `Result[str, str]` บน stack ที่เขียนได้
-    unsafe {
-        *out_ptr = p;
-        *out_len = l;
-    }
-    tag
+unsafe extern "C" {
+    /// คืนหน่วยความจำที่มีอายุเท่าการรันหนึ่งครั้ง ต้องไม่มีโค้ด JIT ใช้อยู่แล้ว
+    pub(crate) fn __vex_rt_cleanup();
+    pub(crate) fn __vex_str_eq(a: *const u8, a_len: u64, b: *const u8, b_len: u64) -> u8;
+    pub(crate) fn __vex_text_byte_len(p: *const u8, len: u64) -> u64;
+    pub(crate) fn __vex_text_cp_count(p: *const u8, len: u64) -> u64;
+    pub(crate) fn __vex_text_grapheme_count(p: *const u8, len: u64) -> u64;
+    pub(crate) fn __vex_text_grapheme_next(p: *const u8, len: u64, idx: u64) -> u64;
+    pub(crate) fn __vex_text_nfc(p: *const u8, len: u64, out_p: *mut *const u8, out_l: *mut u64);
+    pub(crate) fn __vex_text_is_valid_utf8(p: *const u8, len: u64) -> u8;
+    pub(crate) fn __vex_text_from_utf8(
+        arena: *mut u8,
+        p: *const u8,
+        len: u64,
+        start: u64,
+        end: u64,
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+        out_p: *mut *const u8,
+        out_l: *mut u64,
+    ) -> u8;
 }
 
 // --- std/io (`D-022`) ---
@@ -1973,4 +1871,52 @@ pub(crate) extern "C" fn vex_map_free_jit(map_ptr: *mut u8) {
     });
     // SAFETY: ลบออกจาก `ACTIVE_MAPS` แล้ว
     let _ = unsafe { Box::from_raw(raw) };
+}
+
+/// ตัวเรียกแบบปลอดภัยสำหรับเทสต์ใน `text_runtime`
+#[cfg(test)]
+pub(crate) mod text {
+    use super::*;
+
+    pub(crate) fn str_eq(a: &str, b: &str) -> bool {
+        // SAFETY: ptr/len แต่ละคู่มาจาก `str` เดียวกัน
+        unsafe { __vex_str_eq(a.as_ptr(), a.len() as u64, b.as_ptr(), b.len() as u64) == 1 }
+    }
+
+    pub(crate) fn is_valid_utf8(s: &[u8]) -> bool {
+        // SAFETY: ptr/len มาจาก slice เดียวกัน
+        unsafe { __vex_text_is_valid_utf8(s.as_ptr(), s.len() as u64) == 1 }
+    }
+
+    pub(crate) fn utf8_byte_len(s: &[u8]) -> usize {
+        // SAFETY: ptr/len มาจาก slice เดียวกัน
+        unsafe { __vex_text_byte_len(s.as_ptr(), s.len() as u64) as usize }
+    }
+
+    pub(crate) fn utf8_codepoint_count(s: &str) -> usize {
+        // SAFETY: ptr/len มาจาก `str` เดียวกัน
+        unsafe { __vex_text_cp_count(s.as_ptr(), s.len() as u64) as usize }
+    }
+
+    pub(crate) fn utf8_grapheme_count(s: &str) -> usize {
+        // SAFETY: ptr/len มาจาก `str` เดียวกัน
+        unsafe { __vex_text_grapheme_count(s.as_ptr(), s.len() as u64) as usize }
+    }
+
+    pub(crate) fn grapheme_next(s: &str, byte_idx: usize) -> usize {
+        // SAFETY: ptr/len มาจาก `str` เดียวกัน
+        unsafe { __vex_text_grapheme_next(s.as_ptr(), s.len() as u64, byte_idx as u64) as usize }
+    }
+
+    pub(crate) fn normalize_nfc(s: &str) -> String {
+        let (mut p, mut l) = (std::ptr::null(), 0u64);
+        // SAFETY: ผลลัพธ์อ่านให้เสร็จก่อนคืนหน่วยความจำด้วย `__vex_rt_cleanup`
+        unsafe {
+            __vex_text_nfc(s.as_ptr(), s.len() as u64, &raw mut p, &raw mut l);
+            assert!(!p.is_null());
+            let out = std::slice::from_raw_parts(p, l as usize).to_vec();
+            __vex_rt_cleanup();
+            String::from_utf8(out).unwrap()
+        }
+    }
 }

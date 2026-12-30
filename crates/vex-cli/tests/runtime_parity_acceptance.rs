@@ -263,6 +263,13 @@ const TEXT: &[Case] = &[
         io.println(text.utf8_grapheme_count(""), text.grapheme_next("", 0))"#,
     ),
     case(
+        "text_lone_cr",
+        &["text_grapheme_count", "text_grapheme_next"],
+        r#"
+        s := "\rกำ \r\u{301}\u{301}\n"
+        io.println(text.utf8_grapheme_count(s), " ", text.grapheme_next(s, 0), " ", text.grapheme_next(s, 1))"#,
+    ),
+    case(
         "text_nfc",
         &["text_nfc"],
         r#"

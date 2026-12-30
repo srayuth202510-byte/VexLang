@@ -14,6 +14,7 @@ mod lower;
 mod object;
 mod runtime;
 #[forbid(unsafe_code)]
+#[cfg(test)]
 mod text_runtime;
 
 use std::path::Path;
@@ -94,7 +95,7 @@ pub fn compile_object(ir: &IrModule<Verified>) -> Result<Vec<u8>, Box<Diagnostic
 
 /// คอมไพล์ `IrModule<Verified>` และ link เป็น native executable ที่ `output_path`
 ///
-/// ใช้ `cc` link ไฟล์ `.o` ร่วมกับ C99 runtime shim สำหรับ `__vex_panic`, `__vex_dbg_*` และ `__vex_str_eq`
+/// ใช้ `cc` link ไฟล์ `.o` ร่วมกับ runtime ภาษา Zig (`D-039`) และ C99 shim ของส่วนที่ยังไม่ย้าย
 pub fn build_executable(
     ir: &IrModule<Verified>,
     output_path: &Path,

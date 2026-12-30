@@ -10,6 +10,8 @@
 3. **ปิดงาน:** `make verify` ต้องเขียวทั้งหมดก่อนรายงานว่าเสร็จ และหลัง commit แต่ละชิ้นงานต้องรัน `make vac-check` (หรือ `make vac-check VAC_BASE=<commit>`) เพื่อยืนยัน `PASS` จาก `vac-check --lang rust` (`D-011`)
 4. **เจอบั๊กใหม่ที่เกิดซ้ำได้:** บันทึกเป็น `BUG-NNN` ใน `docs/vault/Bug-Playbook.md`
 
+ครั้งแรกบนเครื่องใหม่ให้รัน `make setup-zig` ก่อน เพราะ runtime เขียนด้วย Zig (`D-039`)
+
 ## หลักการที่ห้ามละเมิด
 
 - **P1 Fail-Closed:** parse/sema/IR/IO error ใดๆ ต้องคืน *ไม่ผ่าน* (`Err` / `Severity::Error`) ห้ามมี default-allow, ห้าม `unwrap_or(true)`, ห้าม `#[derive(Default)]` ที่ค่าเริ่มต้นเป็นผ่าน

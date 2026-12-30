@@ -16,14 +16,13 @@ use vex_sema::BuildProfile;
 use crate::dwarf::{self, FuncLineInfo};
 use crate::lower::{backend_err, define_entry_wrapper, find_main_func, lower_module};
 
-/// C99 runtime shim สำหรับ native executable (`__vex_panic`, `__vex_dbg_*`, `__vex_str_eq`)
+/// C99 runtime shim สำหรับ native executable (`__vex_panic`, `__vex_dbg_*`)
 const C_RUNTIME_SHIM: &str = r#"#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include "vex_text_tables.h"
 
 #ifndef VEX_DEFAULT_LANG_TH
 #define VEX_DEFAULT_LANG_TH 0
@@ -178,13 +177,6 @@ void __vex_err_trace_report(void) {
             (unsigned)f.line, (unsigned)f.col, label);
     }
     fflush(stderr);
-}
-
-uint8_t __vex_str_eq(const uint8_t *p1, uint64_t l1, const uint8_t *p2, uint64_t l2) {
-    if (l1 != l2) return 0;
-    if (l1 == 0) return 1;
-    if (p1 == NULL || p2 == NULL) return 0;
-    return memcmp(p1, p2, (size_t)l1) == 0 ? 1 : 0;
 }
 
 static void vex_dbg_header(
@@ -723,163 +715,8 @@ void __vex_trace_event(
     (void)col;
 }
 
-uint64_t __vex_text_byte_len(const uint8_t *p, uint64_t len) { (void)p; return len; }
-uint64_t __vex_text_cp_count(const uint8_t *p, uint64_t len) {
-    uint64_t n = 0;
-    for (uint64_t i = 0; i < len; i++) { if ((p[i] & 0xC0) != 0x80) n++; }
-    return n;
-}
-static int vex_is_grapheme_ext(uint32_t cp) {
-    for (size_t i = 0; i < sizeof(VEX_GRAPHEME_EXT) / sizeof(VEX_GRAPHEME_EXT[0]); i++) {
-        if (cp >= VEX_GRAPHEME_EXT[i].lo && cp <= VEX_GRAPHEME_EXT[i].hi) return 1;
-    }
-    return 0;
-}
-static uint32_t vex_utf8_next(const uint8_t *p, uint64_t len, uint64_t *pos) {
-    uint64_t i = *pos;
-    if (i >= len) return 0;
-    uint8_t b0 = p[i];
-    if (b0 < 0x80) { *pos = i + 1; return b0; }
-    if ((b0 & 0xE0) == 0xC0 && i + 1 < len) { *pos = i + 2; return ((uint32_t)(b0 & 0x1F) << 6) | (p[i+1] & 0x3F); }
-    if ((b0 & 0xF0) == 0xE0 && i + 2 < len) { *pos = i + 3; return ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(p[i+1] & 0x3F) << 6) | (p[i+2] & 0x3F); }
-    if ((b0 & 0xF8) == 0xF0 && i + 3 < len) { *pos = i + 4; return ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(p[i+1] & 0x3F) << 12) | ((uint32_t)(p[i+2] & 0x3F) << 6) | (p[i+3] & 0x3F); }
-    *pos = i + 1; return 0xFFFD;
-}
-uint64_t __vex_text_grapheme_next(const uint8_t *p, uint64_t len, uint64_t idx) {
-    while (idx < len && (p[idx] & 0xC0) == 0x80) idx++;
-    if (idx >= len) return len;
-    uint64_t pos = idx;
-    uint32_t first = vex_utf8_next(p, len, &pos);
-    if (first == '\r' && pos < len && p[pos] == '\n') return pos + 1;
-    int pending_zwj = first == 0x200D;
-    while (pos < len) {
-        uint64_t next = pos;
-        uint32_t cp = vex_utf8_next(p, len, &next);
-        if (!pending_zwj && !vex_is_grapheme_ext(cp)) break;
-        pos = next;
-        pending_zwj = cp == 0x200D;
-    }
-    return pos;
-}
-uint64_t __vex_text_grapheme_count(const uint8_t *p, uint64_t len) {
-    uint64_t n = 0, i = 0;
-    while (i < len) { uint64_t nx = __vex_text_grapheme_next(p, len, i); if (nx <= i) break; n++; i = nx; }
-    return n;
-}
-static uint32_t vex_ccc(uint32_t cp) {
-    for (size_t i = 0; i < sizeof(VEX_CCC) / sizeof(VEX_CCC[0]); i++) {
-        if (cp >= VEX_CCC[i].lo && cp <= VEX_CCC[i].hi) return VEX_CCC[i].ccc;
-    }
-    return 0;
-}
-static uint32_t vex_compose(uint32_t base, uint32_t mark) {
-    for (size_t i = 0; i < sizeof(VEX_COMPOSE) / sizeof(VEX_COMPOSE[0]); i++) {
-        if (VEX_COMPOSE[i].base == base && VEX_COMPOSE[i].mark == mark) return VEX_COMPOSE[i].composed;
-    }
-    return 0;
-}
-static uint64_t vex_utf8_put(uint8_t *o, uint32_t cp) {
-    if (cp < 0x80) { o[0] = (uint8_t)cp; return 1; }
-    if (cp < 0x800) { o[0] = (uint8_t)(0xC0 | (cp >> 6)); o[1] = (uint8_t)(0x80 | (cp & 0x3F)); return 2; }
-    if (cp < 0x10000) {
-        o[0] = (uint8_t)(0xE0 | (cp >> 12)); o[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
-        o[2] = (uint8_t)(0x80 | (cp & 0x3F)); return 3;
-    }
-    o[0] = (uint8_t)(0xF0 | (cp >> 18)); o[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
-    o[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); o[3] = (uint8_t)(0x80 | (cp & 0x3F)); return 4;
-}
-/* Canonical Ordering + composition แบบเดียวกับ `text_runtime::normalize_nfc`; คืน buffer ใหม่เสมอ ไม่ alias input */
-void __vex_text_nfc(const uint8_t *p, uint64_t len, const uint8_t **out_p, uint64_t *out_l) {
-    uint32_t *cps = (uint32_t *)vex_xrealloc(NULL, len, sizeof(uint32_t));
-    uint64_t n = 0, pos = 0;
-    while (pos < len) cps[n++] = vex_utf8_next(p, len, &pos);
-    /* stable insertion sort ภายในช่วง combining mark ที่ติดกัน */
-    for (uint64_t i = 1; i < n; i++) {
-        uint32_t cp = cps[i], c = vex_ccc(cp);
-        uint64_t j = i;
-        while (c != 0 && j > 0 && vex_ccc(cps[j - 1]) > c) { cps[j] = cps[j - 1]; j--; }
-        cps[j] = cp;
-    }
-    uint64_t w = 0, i = 0;
-    while (i < n) {
-        uint64_t base = w++;
-        uint32_t last = 0;
-        int starter = vex_ccc(cps[i]) == 0;
-        cps[base] = cps[i++];
-        while (starter && i < n) {
-            uint32_t mark = cps[i], c = vex_ccc(mark), made;
-            if (c == 0) break;
-            i++;
-            made = last < c ? vex_compose(cps[base], mark) : 0;
-            if (made != 0) { cps[base] = made; } else { cps[w++] = mark; last = c; }
-        }
-    }
-    uint8_t *out = (uint8_t *)vex_xrealloc(NULL, w, 4);
-    uint64_t o = 0;
-    for (uint64_t k = 0; k < w; k++) o += vex_utf8_put(out + o, cps[k]);
-    free(cps);
-    if (out_p) *out_p = out;
-    if (out_l) *out_l = o;
-}
-uint8_t __vex_text_is_valid_utf8(const uint8_t *p, uint64_t len) {
-    uint64_t i = 0;
-    while (i < len) {
-        uint8_t b = p[i];
-        if (b <= 0x7F) {
-            i++;
-        } else if (b >= 0xC2 && b <= 0xDF) {
-            if (i + 1 >= len || (p[i+1] & 0xC0) != 0x80) return 0;
-            i += 2;
-        } else if (b == 0xE0) {
-            if (i + 2 >= len || p[i+1] < 0xA0 || p[i+1] > 0xBF || (p[i+2] & 0xC0) != 0x80) return 0;
-            i += 3;
-        } else if ((b >= 0xE1 && b <= 0xEC) || (b >= 0xEE && b <= 0xEF)) {
-            if (i + 2 >= len || (p[i+1] & 0xC0) != 0x80 || (p[i+2] & 0xC0) != 0x80) return 0;
-            i += 3;
-        } else if (b == 0xED) {
-            if (i + 2 >= len || p[i+1] < 0x80 || p[i+1] > 0x9F || (p[i+2] & 0xC0) != 0x80) return 0;
-            i += 3;
-        } else if (b == 0xF0) {
-            if (i + 3 >= len || p[i+1] < 0x90 || p[i+1] > 0xBF || (p[i+2] & 0xC0) != 0x80 || (p[i+3] & 0xC0) != 0x80) return 0;
-            i += 4;
-        } else if (b >= 0xF1 && b <= 0xF3) {
-            if (i + 3 >= len || (p[i+1] & 0xC0) != 0x80 || (p[i+2] & 0xC0) != 0x80 || (p[i+3] & 0xC0) != 0x80) return 0;
-            i += 4;
-        } else if (b == 0xF4) {
-            if (i + 3 >= len || p[i+1] < 0x80 || p[i+1] > 0x8F || (p[i+2] & 0xC0) != 0x80 || (p[i+3] & 0xC0) != 0x80) return 0;
-            i += 4;
-        } else {
-            return 0;
-        }
-    }
-    return 1;
-}
-/* คืน 0 = Ok, 1 = Err, 2 = arena เต็ม; ตรวจทุกอย่างก่อนจองพื้นที่ */
-uint8_t __vex_text_from_utf8(
-    void *handle, const uint8_t *p, uint64_t len, uint64_t start, uint64_t end,
-    const uint8_t *file_ptr, uint64_t file_len, uint32_t line, uint32_t col,
-    const uint8_t **out_p, uint64_t *out_l
-) {
-    static const char bad_range[] = "byte range out of bounds";
-    static const char bad_utf8[] = "invalid utf-8";
-    if (start > end || end > len) {
-        *out_p = (const uint8_t *)bad_range;
-        *out_l = sizeof(bad_range) - 1;
-        return 1;
-    }
-    uint64_t n = end - start;
-    const uint8_t *src = n == 0 ? NULL : p + start;
-    if (!__vex_text_is_valid_utf8(src, n)) {
-        *out_p = (const uint8_t *)bad_utf8;
-        *out_l = sizeof(bad_utf8) - 1;
-        return 1;
-    }
-    const uint8_t *dst = __vex_arena_copy_str(handle, src, n, file_ptr, file_len, line, col);
-    if (dst == NULL) return 2;
-    *out_p = dst;
-    *out_l = n;
-    return 0;
-}
+/* อยู่ใน rt/vexrt.zig */
+extern uint8_t __vex_text_is_valid_utf8(const uint8_t *p, uint64_t len);
 void __vex_io_print_scalar(uint64_t bits, uint8_t kind, uint8_t to_stderr) {
     FILE *out = to_stderr ? stderr : stdout;
     char text[VEX_SCALAR_MAX];
@@ -1253,6 +1090,7 @@ pub(crate) fn build_executable(
 
     let obj_path = tmp_dir.join("module.o");
     let rt_path = tmp_dir.join("vex_rt.c");
+    let lib_path = tmp_dir.join("libvexrt.a");
     std::fs::write(&obj_path, &obj_bytes).map_err(|e| {
         Box::new(Diagnostic {
             code: "E0402",
@@ -1264,22 +1102,19 @@ pub(crate) fn build_executable(
             suggested_edits: Vec::new(),
         })
     })?;
-    std::fs::write(
-        tmp_dir.join("vex_text_tables.h"),
-        crate::text_runtime::c_tables(),
-    )
-    .and_then(|()| std::fs::write(&rt_path, C_RUNTIME_SHIM))
-    .map_err(|e| {
-        Box::new(Diagnostic {
-            code: "E0402",
-            kind: "linker_failed",
-            severity: Severity::Error,
-            span: Some(ir.span().clone()),
-            message_en: format!("failed to write runtime shim: {e}"),
-            message_th: format!("เขียนไฟล์ runtime shim ไม่สำเร็จ: {e}"),
-            suggested_edits: Vec::new(),
-        })
-    })?;
+    std::fs::write(&lib_path, crate::runtime::STATIC_LIB)
+        .and_then(|()| std::fs::write(&rt_path, C_RUNTIME_SHIM))
+        .map_err(|e| {
+            Box::new(Diagnostic {
+                code: "E0402",
+                kind: "linker_failed",
+                severity: Severity::Error,
+                span: Some(ir.span().clone()),
+                message_en: format!("failed to write runtime shim: {e}"),
+                message_th: format!("เขียนไฟล์ runtime shim ไม่สำเร็จ: {e}"),
+                suggested_edits: Vec::new(),
+            })
+        })?;
 
     let default_th = if lang == Lang::Th { "1" } else { "0" };
     let output = Command::new("cc")
@@ -1288,6 +1123,7 @@ pub(crate) fn build_executable(
         .arg(format!("-DVEX_DEFAULT_LANG_TH={default_th}"))
         .arg(&obj_path)
         .arg(&rt_path)
+        .arg(&lib_path)
         .arg("-o")
         .arg(output_path)
         .output()
