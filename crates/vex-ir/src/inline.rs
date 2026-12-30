@@ -62,13 +62,10 @@ fn inline_calls(func: &mut IrFunction, small: &BTreeMap<FuncId, IrFunction>) -> 
         return false;
     }
 
-    let params = func.params.iter().map(|p| p.val.0);
-    let results = func.blocks.iter().flat_map(|b| &b.insts);
-    let results = results.filter_map(|i| i.result).map(|v| v.0);
     let mut out = Rewriter {
         blocks: Vec::with_capacity(func.blocks.len()),
         slots: std::mem::take(&mut func.slots),
-        next_value: params.chain(results).max().map_or(0, |v| v + 1),
+        next_value: func.next_value(),
     };
     // block ใหม่แทรกอยู่ตรงที่เรียก เพราะ backend ต้องเห็นนิยามก่อนจุดใช้ตามลำดับ block
     let mut starts: Vec<BlockId> = Vec::with_capacity(func.blocks.len());

@@ -1128,6 +1128,16 @@ pub struct IrFunction {
     pub span: Span,
 }
 
+impl IrFunction {
+    /// เลข [`ValueId`] แรกที่ยังไม่ถูกใช้
+    pub(crate) fn next_value(&self) -> u32 {
+        let params = self.params.iter().map(|p| p.val.0);
+        let insts = self.blocks.iter().flat_map(|b| &b.insts);
+        let results = insts.filter_map(|i| i.result).map(|v| v.0);
+        params.chain(results).max().map_or(0, |v| v + 1)
+    }
+}
+
 /// โครงสร้างภายในก่อนผ่าน `verify::verify_raw_module` (ห้าม expose ออกนอก crate โดยตรง)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RawIrModule {

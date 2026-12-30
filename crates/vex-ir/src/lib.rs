@@ -7,6 +7,7 @@
 mod inline;
 mod ir;
 mod lower;
+mod rotate;
 mod verify;
 
 pub use ir::{
@@ -234,6 +235,29 @@ pub fn inline_small_functions(
     if module.profile != BuildProfile::Release || !inline::run(&mut module.functions) {
         return Ok(module);
     }
+    reverify(module)
+}
+
+/// ย้ายการตรวจเงื่อนไขไปท้ายลูป พร้อม re-verify (`P8`)
+///
+/// ทำเฉพาะโปรไฟล์ `Release` และห้ามเรียกก่อน [`instrument_trace`] ซึ่งนับ event ตาม block เดิม
+pub fn rotate_loops(mut module: IrModule<Verified>) -> Result<IrModule<Verified>, Vec<Diagnostic>> {
+    if module.profile != BuildProfile::Release {
+        return Ok(module);
+    }
+    let mut changed = false;
+    for func in &mut module.functions {
+        changed |= rotate::run(func);
+    }
+    if changed {
+        reverify(module)
+    } else {
+        Ok(module)
+    }
+}
+
+/// ตรวจโมดูลที่ถูกแก้ใหม่ทั้งหมดก่อนส่งต่อ (fail-closed)
+fn reverify(module: IrModule<Verified>) -> Result<IrModule<Verified>, Vec<Diagnostic>> {
     let enums = module.enums;
     let raw = ir::RawIrModule {
         package: module.package,
@@ -465,6 +489,37 @@ func main() i32 {
         assert_eq!(calls(CheckOptions::dev(), "main"), ["min", "down", "min"]);
         assert_eq!(calls(CheckOptions::release(), "main"), ["down"]);
         assert_eq!(calls(CheckOptions::release(), "down"), ["down"]);
+    }
+
+    #[test]
+    fn loops_test_their_condition_at_the_end_only_in_release() {
+        let src = r#"package main
+func main() i32 {
+    var n i32 = 0
+    for n < 9 {
+        n += 1
+        if n == 3 { continue }
+        for var i i32 = 0; i < n && n != 5; i += 1 { n += 1 }
+    }
+    return n
+}
+"#;
+        // จำนวนการกระโดดกลับแบบไม่มีเงื่อนไข และจำนวนจุดที่ตรวจเงื่อนไข
+        let shape = |opts| {
+            let ir = rotate_loops(lower_src(src, opts).unwrap()).unwrap();
+            let mut shape = (0, 0);
+            for block in &ir.functions()[0].blocks {
+                match &block.terminator {
+                    Some(IrTerminator::Br { target, .. }) if *target <= block.id => shape.0 += 1,
+                    Some(IrTerminator::CondBr { .. }) => shape.1 += 1,
+                    _ => {}
+                }
+            }
+            shape
+        };
+        let (dev, release) = (shape(CheckOptions::dev()), shape(CheckOptions::release()));
+        assert_eq!(dev.0, 3);
+        assert_eq!(release, (0, dev.1 + 3));
     }
 
     #[test]
