@@ -691,7 +691,7 @@ fn declare_runtime_helpers<M: Module>(
     sm_new_sig.params.push(AbiParam::new(types::I64)); // cap
     sm_new_sig.params.push(AbiParam::new(types::I64)); // elem_size
     sm_new_sig.params.push(AbiParam::new(types::I64)); // elem_align
-    sm_new_sig.params.push(AbiParam::new(types::I8)); // zero_on_free
+    sm_new_sig.params.push(byte_param()); // zero_on_free
     sm_new_sig.returns.push(AbiParam::new(ptr_ty));
 
     let mut sm_insert_sig = module.make_signature();
@@ -716,7 +716,7 @@ fn declare_runtime_helpers<M: Module>(
     sm_get_sig.params.push(AbiParam::new(ptr_ty)); // map
     sm_get_sig.params.push(AbiParam::new(types::I64)); // handle
     sm_get_sig.params.push(AbiParam::new(ptr_ty)); // out_ptr
-    sm_get_sig.params.push(AbiParam::new(types::I8)); // is_dev
+    sm_get_sig.params.push(byte_param()); // is_dev
     sm_get_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
     sm_get_sig.params.push(AbiParam::new(types::I64)); // file_len
     sm_get_sig.params.push(AbiParam::new(types::I32)); // line
@@ -836,9 +836,10 @@ fn declare_runtime_helpers<M: Module>(
     vec_new_sig.params.push(AbiParam::new(types::I64));
     vec_new_sig.returns.push(AbiParam::new(ptr_ty));
 
-    let mut ptr_ptr_sig = module.make_signature();
-    ptr_ptr_sig.params.push(AbiParam::new(ptr_ty));
-    ptr_ptr_sig.params.push(AbiParam::new(ptr_ty));
+    let mut vec_push_sig = module.make_signature();
+    vec_push_sig.params.push(AbiParam::new(ptr_ty));
+    vec_push_sig.params.push(AbiParam::new(ptr_ty));
+    vec_push_sig.returns.push(AbiParam::new(types::I8));
 
     let mut vec_get_sig = module.make_signature();
     vec_get_sig.params.push(AbiParam::new(ptr_ty));
@@ -855,7 +856,7 @@ fn declare_runtime_helpers<M: Module>(
 
     let mut map_new_sig = module.make_signature();
     map_new_sig.params.push(AbiParam::new(types::I64));
-    map_new_sig.params.push(AbiParam::new(types::I8));
+    map_new_sig.params.push(byte_param());
     map_new_sig.params.push(AbiParam::new(types::I64));
     map_new_sig.params.push(AbiParam::new(types::I64));
     map_new_sig.params.push(AbiParam::new(types::I64));
@@ -865,6 +866,7 @@ fn declare_runtime_helpers<M: Module>(
     map_insert_sig.params.push(AbiParam::new(ptr_ty));
     map_insert_sig.params.push(AbiParam::new(ptr_ty));
     map_insert_sig.params.push(AbiParam::new(ptr_ty));
+    map_insert_sig.returns.push(AbiParam::new(types::I8));
 
     let mut map_get_sig = module.make_signature();
     map_get_sig.params.push(AbiParam::new(ptr_ty));
@@ -944,7 +946,7 @@ fn declare_runtime_helpers<M: Module>(
         clock_now_ms: decl(module, "__vex_clock_now_ms", &clock_sig)?,
         net_tcp_connect: decl(module, "__vex_net_tcp_connect", &str_out_pair_i32_sig)?,
         vec_new: decl(module, "__vex_vec_new", &vec_new_sig)?,
-        vec_push: decl(module, "__vex_vec_push", &ptr_ptr_sig)?,
+        vec_push: decl(module, "__vex_vec_push", &vec_push_sig)?,
         vec_get: decl(module, "__vex_vec_get", &vec_get_sig)?,
         vec_len: decl(module, "__vex_vec_len", &ptr_to_u64_sig)?,
         vec_free: decl(module, "__vex_vec_free", &ptr_void_sig)?,
@@ -2969,7 +2971,9 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 let f = self
                     .module
                     .declare_func_in_func(self.rt.vec_push, self.builder.func);
-                let _ = self.builder.ins().call(f, &[vptr, tmp_ptr]);
+                let call = self.builder.ins().call(f, &[vptr, tmp_ptr]);
+                let failed = self.builder.inst_results(call)[0];
+                self.emit_check_or_continue(failed, "out of memory", "หน่วยความจำไม่พอ", &inst.span)?;
                 LoweredVal::Void
             }
             IrInstKind::VecGet {
@@ -3104,7 +3108,9 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 let f = self
                     .module
                     .declare_func_in_func(self.rt.map_insert, self.builder.func);
-                let _ = self.builder.ins().call(f, &[mptr, kptr, vptr]);
+                let call = self.builder.ins().call(f, &[mptr, kptr, vptr]);
+                let failed = self.builder.inst_results(call)[0];
+                self.emit_check_or_continue(failed, "out of memory", "หน่วยความจำไม่พอ", &inst.span)?;
                 LoweredVal::Void
             }
             IrInstKind::MapGet {

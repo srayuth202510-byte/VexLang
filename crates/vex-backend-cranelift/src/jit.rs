@@ -62,29 +62,20 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
         runtime::vex_arena_copy_str_jit as *const u8,
     );
     builder.symbol("__vex_arena_exit", runtime::vex_arena_exit_jit as *const u8);
-    builder.symbol(
-        "__vex_slotmap_new",
-        runtime::vex_slotmap_new_jit as *const u8,
-    );
+    builder.symbol("__vex_slotmap_new", runtime::__vex_slotmap_new as *const u8);
     builder.symbol(
         "__vex_slotmap_insert",
-        runtime::vex_slotmap_insert_jit as *const u8,
+        runtime::__vex_slotmap_insert as *const u8,
     );
     builder.symbol(
         "__vex_slotmap_remove",
-        runtime::vex_slotmap_remove_jit as *const u8,
+        runtime::__vex_slotmap_remove as *const u8,
     );
-    builder.symbol(
-        "__vex_slotmap_get",
-        runtime::vex_slotmap_get_jit as *const u8,
-    );
-    builder.symbol(
-        "__vex_slotmap_len",
-        runtime::vex_slotmap_len_jit as *const u8,
-    );
+    builder.symbol("__vex_slotmap_get", runtime::__vex_slotmap_get as *const u8);
+    builder.symbol("__vex_slotmap_len", runtime::__vex_slotmap_len as *const u8);
     builder.symbol(
         "__vex_slotmap_free",
-        runtime::vex_slotmap_free_jit as *const u8,
+        runtime::__vex_slotmap_free as *const u8,
     );
     builder.symbol("__vex_test_fail", runtime::vex_test_fail_jit as *const u8);
     builder.symbol(
@@ -138,16 +129,16 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
         "__vex_net_tcp_connect",
         runtime::vex_net_tcp_connect_jit as *const u8,
     );
-    builder.symbol("__vex_vec_new", runtime::vex_vec_new_jit as *const u8);
-    builder.symbol("__vex_vec_push", runtime::vex_vec_push_jit as *const u8);
-    builder.symbol("__vex_vec_get", runtime::vex_vec_get_jit as *const u8);
-    builder.symbol("__vex_vec_len", runtime::vex_vec_len_jit as *const u8);
-    builder.symbol("__vex_vec_free", runtime::vex_vec_free_jit as *const u8);
-    builder.symbol("__vex_map_new", runtime::vex_map_new_jit as *const u8);
-    builder.symbol("__vex_map_insert", runtime::vex_map_insert_jit as *const u8);
-    builder.symbol("__vex_map_get", runtime::vex_map_get_jit as *const u8);
-    builder.symbol("__vex_map_len", runtime::vex_map_len_jit as *const u8);
-    builder.symbol("__vex_map_free", runtime::vex_map_free_jit as *const u8);
+    builder.symbol("__vex_vec_new", runtime::__vex_vec_new as *const u8);
+    builder.symbol("__vex_vec_push", runtime::__vex_vec_push as *const u8);
+    builder.symbol("__vex_vec_get", runtime::__vex_vec_get as *const u8);
+    builder.symbol("__vex_vec_len", runtime::__vex_vec_len as *const u8);
+    builder.symbol("__vex_vec_free", runtime::__vex_vec_free as *const u8);
+    builder.symbol("__vex_map_new", runtime::__vex_map_new as *const u8);
+    builder.symbol("__vex_map_insert", runtime::__vex_map_insert as *const u8);
+    builder.symbol("__vex_map_get", runtime::__vex_map_get as *const u8);
+    builder.symbol("__vex_map_len", runtime::__vex_map_len as *const u8);
+    builder.symbol("__vex_map_free", runtime::__vex_map_free as *const u8);
 }
 
 fn new_jit_builder(ir: &IrModule<Verified>) -> Result<JITBuilder, Box<Diagnostic>> {
@@ -274,7 +265,6 @@ pub(crate) fn run_jit_test_fn_with_trace(
     runtime::cleanup_std_allocations();
     // SAFETY: ฟังก์ชันของ Vex คืนค่าแล้ว จึงไม่มีโค้ด JIT ใช้หน่วยความจำนี้อยู่
     unsafe { runtime::__vex_rt_cleanup() };
-    runtime::cleanup_leaked_slotmaps();
     runtime::cleanup_leaked_arenas();
     runtime::set_trace_arena(false);
 
@@ -390,7 +380,6 @@ pub(crate) fn run_jit_with_trace(
     runtime::cleanup_std_allocations();
     // SAFETY: ฟังก์ชันของ Vex คืนค่าแล้ว จึงไม่มีโค้ด JIT ใช้หน่วยความจำนี้อยู่
     unsafe { runtime::__vex_rt_cleanup() };
-    runtime::cleanup_leaked_slotmaps();
     runtime::cleanup_leaked_arenas();
     runtime::set_trace_arena(false);
 

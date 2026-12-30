@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 extern fn realloc(ptr: ?*anyopaque, size: usize) ?*anyopaque;
+extern fn calloc(count: usize, size: usize) ?*anyopaque;
 extern fn free(ptr: ?*anyopaque) void;
 extern fn write(fd: c_int, ptr: [*]const u8, len: usize) isize;
 extern fn exit(code: c_int) noreturn;
@@ -15,6 +16,9 @@ const errno = @extern(*const fn () callconv(.c) *c_int, .{
 /// สองฟังก์ชันนี้ยังอยู่ใน `runtime.rs` และ C shim จนกว่าจะย้ายกลุ่ม arena
 extern fn __vex_arena_alloc(arena: ?*anyopaque, count: u64, size: u64, alignment: u64, file: ?[*]const u8, file_len: u64, line: u32, col: u32) ?[*]u8;
 extern fn __vex_arena_copy_str(arena: ?*anyopaque, p: ?[*]const u8, len: u64, file: ?[*]const u8, file_len: u64, line: u32, col: u32) ?[*]const u8;
+
+/// จุดที่สองทางต่างกัน: `vex run` จดไว้แล้วกลับมาให้ผู้เรียกหยุดเอง ส่วนโปรแกรมจาก `vex build` จบทันที
+extern fn __vex_panic(code: [*]const u8, code_len: u64, en: [*]const u8, en_len: u64, th: [*]const u8, th_len: u64, file: ?[*]const u8, file_len: u64, line: u32, col: u32, byte_start: u64, byte_end: u64) void;
 
 /// บั๊กใน runtime เอง (เกินขอบเขต, overflow) ต้องหยุดทันที (`P1`)
 pub const panic = std.debug.FullPanic(struct {
@@ -47,7 +51,26 @@ fn keep(ptr: *anyopaque) bool {
     return true;
 }
 
+/// container ที่ยังไม่ถูกคืน; panic ใน `vex run` ข้ามคำสั่งคืนได้ จึงต้องเก็บกวาดภายหลัง
+const Live = struct {
+    prev: ?*Live = null,
+    next: ?*Live = null,
+    destroy: *const fn (*Live) void,
+
+    fn link(node: *Live) void {
+        node.next = live;
+        if (live) |head| head.prev = node;
+        live = node;
+    }
+    fn unlink(node: *Live) void {
+        if (node.prev) |prev| prev.next = node.next else live = node.next;
+        if (node.next) |after| after.prev = node.prev;
+    }
+};
+threadlocal var live: ?*Live = null;
+
 export fn __vex_rt_cleanup() void {
+    while (live) |node| node.destroy(node);
     while (kept) |node| {
         kept = node.next;
         free(node.ptr);
@@ -499,3 +522,357 @@ export fn __vex_dbg_ptr(fp: ?[*]const u8, fl: u64, line: u32, col: u32, lp: ?[*]
 export fn __vex_dbg_struct(fp: ?[*]const u8, fl: u64, line: u32, col: u32, lp: ?[*]const u8, ll: u64, tp: ?[*]const u8, tl: u64) void {
     dbgLine(view(fp, fl), line, col, view(lp, ll), view(tp, tl), &.{"<struct>"});
 }
+
+// --- std/collections (`D-022`) และ `SlotMap` ---
+// ฟังก์ชันที่จองหน่วยความจำไม่ได้ต้องบอกผู้เรียก แล้วโค้ดที่คอมไพล์รายงาน `E0910` พร้อมตำแหน่ง (`BUG-033`)
+
+/// ขยายที่เก็บเป็น `count` ช่อง ช่องละ `size` ไบต์; คืน null เมื่อล้นหรือจองไม่ได้ โดยของเดิมยังอยู่
+fn grow(old: ?*anyopaque, count: usize, size: usize) ?*anyopaque {
+    return realloc(old, @max(std.math.mul(usize, count, size) catch return null, 1));
+}
+
+/// เขียน `Err(msg)` ลง payload ของ `Result[T, str]` ที่ผู้เรียกจองไว้; `msg` ต้องอยู่ตลอดโปรแกรม
+fn writeErr(out: [*]u8, comptime msg: []const u8) void {
+    @as(*align(1) [2]u64, @ptrCast(out)).* = .{ @intFromPtr(msg.ptr), msg.len };
+}
+
+const Vec = struct {
+    live: Live = .{ .destroy = destroy },
+    data: [*]u8,
+    len: usize = 0,
+    cap: usize,
+    size: usize,
+
+    fn at(v: *const Vec, i: usize) []u8 {
+        return v.data[i * v.size ..][0..v.size];
+    }
+    fn destroy(node: *Live) void {
+        const v: *Vec = @fieldParentPtr("live", node);
+        node.unlink();
+        free(v.data);
+        free(v);
+    }
+};
+
+export fn __vex_vec_new(cap: u64, size: u64, _: u64) ?*Vec {
+    const count = std.math.cast(usize, if (cap == 0) 4 else cap) orelse return null;
+    const elem: usize = @intCast(@max(size, 1));
+    const data = grow(null, count, elem) orelse return null;
+    const v = &(alloc(Vec, 1) orelse {
+        free(data);
+        return null;
+    })[0];
+    v.* = .{ .data = @ptrCast(data), .cap = count, .size = elem };
+    v.live.link();
+    return v;
+}
+/// คืน 1 เมื่อหน่วยความจำไม่พอ
+export fn __vex_vec_push(vec: ?*Vec, val: ?[*]const u8) u8 {
+    const v = vec orelse return 0;
+    const src = val orelse return 0;
+    if (v.len == v.cap) {
+        const cap = std.math.mul(usize, v.cap, 2) catch return 1;
+        v.data = @ptrCast(grow(v.data, cap, v.size) orelse return 1);
+        v.cap = cap;
+    }
+    v.len += 1;
+    @memcpy(v.at(v.len - 1), src);
+    return 0;
+}
+export fn __vex_vec_get(vec: ?*const Vec, idx: u64, out: ?[*]u8) u8 {
+    const dst = out orelse return 1;
+    if (vec) |v| if (idx < v.len) {
+        const src = v.at(@intCast(idx));
+        @memcpy(dst, src);
+        return 0;
+    };
+    writeErr(dst, "index out of bounds");
+    return 1;
+}
+export fn __vex_vec_len(vec: ?*const Vec) u64 {
+    return if (vec) |v| v.len else 0;
+}
+export fn __vex_vec_free(vec: ?*Vec) void {
+    if (vec) |v| Vec.destroy(&v.live);
+}
+
+const Map = struct {
+    live: Live = .{ .destroy = destroy },
+    entries: [*]Entry,
+    len: usize = 0,
+    cap: usize,
+    key_is_str: bool,
+    key_size: usize,
+    val_size: usize,
+
+    /// จองก้อนเดียว: ค่าอยู่ก่อน ตามด้วย key เพื่อให้ค่าเริ่มที่ขอบเขตเสมอ
+    const Entry = struct { ptr: [*]u8, key_len: usize };
+
+    fn value(m: *const Map, entry: Entry) []u8 {
+        return entry.ptr[0..m.val_size];
+    }
+    /// key แบบ `str` ส่งมาเป็นที่อยู่ของ `{ ptr, len }`
+    fn keyBytes(m: *const Map, key: [*]const u8) []const u8 {
+        if (!m.key_is_str) return key[0..m.key_size];
+        const pair = @as(*align(1) const [2]u64, @ptrCast(key)).*;
+        return view(@ptrFromInt(@as(usize, @intCast(pair[0]))), pair[1]);
+    }
+    fn find(m: *const Map, key: []const u8) ?[]u8 {
+        for (m.entries[0..m.len]) |entry| {
+            if (std.mem.eql(u8, entry.ptr[m.val_size..][0..entry.key_len], key)) return m.value(entry);
+        }
+        return null;
+    }
+    fn destroy(node: *Live) void {
+        const m: *Map = @fieldParentPtr("live", node);
+        node.unlink();
+        for (m.entries[0..m.len]) |entry| free(entry.ptr);
+        free(m.entries);
+        free(m);
+    }
+};
+
+export fn __vex_map_new(cap: u64, key_is_str: u8, key_size: u64, val_size: u64, _: u64) ?*Map {
+    const count = std.math.cast(usize, if (cap == 0) 4 else cap) orelse return null;
+    const entries = alloc(Map.Entry, count) orelse return null;
+    const m = &(alloc(Map, 1) orelse {
+        free(entries.ptr);
+        return null;
+    })[0];
+    m.* = .{
+        .entries = entries.ptr,
+        .cap = count,
+        .key_is_str = key_is_str != 0,
+        .key_size = @intCast(@max(key_size, 1)),
+        .val_size = @intCast(@max(val_size, 1)),
+    };
+    m.live.link();
+    return m;
+}
+/// คืน 1 เมื่อหน่วยความจำไม่พอ
+export fn __vex_map_insert(map: ?*Map, key_ptr: ?[*]const u8, val: ?[*]const u8) u8 {
+    const m = map orelse return 0;
+    const key = m.keyBytes(key_ptr orelse return 0);
+    const src = val orelse return 0;
+    if (m.find(key)) |old| {
+        @memcpy(old, src);
+        return 0;
+    }
+    if (m.len == m.cap) {
+        const cap = std.math.mul(usize, m.cap, 2) catch return 1;
+        m.entries = @ptrCast(@alignCast(grow(m.entries, cap, @sizeOf(Map.Entry)) orelse return 1));
+        m.cap = cap;
+    }
+    const size = std.math.add(usize, m.val_size, key.len) catch return 1;
+    const entry: Map.Entry = .{ .ptr = (alloc(u8, size) orelse return 1).ptr, .key_len = key.len };
+    @memcpy(m.value(entry), src);
+    @memcpy(entry.ptr[m.val_size..][0..key.len], key);
+    m.entries[m.len] = entry;
+    m.len += 1;
+    return 0;
+}
+export fn __vex_map_get(map: ?*const Map, key: ?[*]const u8, out: ?[*]u8) u8 {
+    const dst = out orelse return 1;
+    if (map) |m| if (key) |k| if (m.find(m.keyBytes(k))) |src| {
+        @memcpy(dst, src);
+        return 0;
+    };
+    writeErr(dst, "key not found");
+    return 1;
+}
+export fn __vex_map_len(map: ?*const Map) u64 {
+    return if (map) |m| m.len else 0;
+}
+export fn __vex_map_free(map: ?*Map) void {
+    if (map) |m| Map.destroy(&m.live);
+}
+
+/// ตำแหน่งในซอร์ส; ชื่อไฟล์ชี้ข้อมูลคงที่ของโปรแกรม
+const Origin = struct { file: []const u8 = "", line: u32 = 0, col: u32 = 0 };
+
+/// ที่เก็บขนาดคงที่ซึ่ง handle เก่าใช้ไม่ได้หลังลบ (`E0911`); ห้ามพิมพ์ค่าที่เก็บ (`INH-002`)
+const SlotMap = struct {
+    live: Live = .{ .destroy = destroy },
+    data: [*]u8,
+    slots: []Slot,
+    /// ช่องว่างเรียงแบบ stack; ใช้ได้ `slots.len - len` ตัวแรก
+    vacant: [*]u32,
+    len: usize = 0,
+    stride: usize,
+    size: usize,
+    zero_on_free: bool,
+
+    const Slot = struct {
+        occupied: bool = false,
+        generation: u32 = 1,
+        created: Origin = .{},
+        removed: Origin = .{},
+    };
+
+    fn at(sm: *const SlotMap, idx: usize) []u8 {
+        return sm.data[idx * sm.stride ..][0..sm.size];
+    }
+    /// ช่องที่ handle ชี้ เมื่อยังไม่ถูกลบ
+    fn get(sm: *const SlotMap, handle: Handle) ?*Slot {
+        if (handle.index >= sm.slots.len) return null;
+        const slot = &sm.slots[handle.index];
+        return if (slot.occupied and slot.generation == handle.generation) slot else null;
+    }
+    fn destroy(node: *Live) void {
+        const sm: *SlotMap = @fieldParentPtr("live", node);
+        node.unlink();
+        if (sm.zero_on_free) wipe(sm.data[0 .. sm.slots.len * sm.stride]);
+        free(sm.data);
+        free(sm.slots.ptr);
+        free(sm.vacant);
+        free(sm);
+    }
+};
+const Handle = packed struct(u64) { index: u32, generation: u32 };
+
+/// ล้างแบบที่คอมไพเลอร์ตัดทิ้งไม่ได้
+fn wipe(bytes: []u8) void {
+    @memset(@as([]volatile u8, bytes), 0);
+}
+
+export fn __vex_slotmap_new(cap: u64, size: u64, alignment: u64, zero_on_free: u8) ?*SlotMap {
+    const count = std.math.cast(u32, @max(cap, 1)) orelse return null;
+    const elem = std.math.cast(usize, size) orelse return null;
+    const unit: usize = @intCast(@max(alignment, 1));
+    const padded = std.math.add(usize, elem, (unit - elem % unit) % unit) catch return null;
+    const stride = @max(padded, 1);
+    const data = calloc(count, stride);
+    const slots = alloc(SlotMap.Slot, count);
+    const vacant = alloc(u32, count);
+    const box = alloc(SlotMap, 1);
+    if (data == null or slots == null or vacant == null or box == null) {
+        free(data);
+        if (slots) |p| free(p.ptr);
+        if (vacant) |p| free(p.ptr);
+        if (box) |p| free(p.ptr);
+        return null;
+    }
+    @memset(slots.?, .{});
+    for (vacant.?, 0..) |*idx, i| idx.* = @intCast(count - 1 - i);
+    const sm = &box.?[0];
+    sm.* = .{
+        .data = @ptrCast(data.?),
+        .slots = slots.?,
+        .vacant = vacant.?.ptr,
+        .stride = stride,
+        .size = elem,
+        .zero_on_free = zero_on_free != 0,
+    };
+    sm.live.link();
+    return sm;
+}
+/// คืน handle หรือ 0 เมื่อเต็ม (generation เริ่มที่ 1 จึงไม่ซ้ำกับ handle จริง)
+export fn __vex_slotmap_insert(map: ?*SlotMap, val: ?[*]const u8, file: ?[*]const u8, file_len: u64, line: u32, col: u32) u64 {
+    const sm = map orelse return 0;
+    if (sm.len == sm.slots.len) return 0;
+    const idx = sm.vacant[sm.slots.len - sm.len - 1];
+    sm.len += 1;
+    if (val) |src| @memcpy(sm.at(idx), src);
+    const slot = &sm.slots[idx];
+    slot.* = .{
+        .occupied = true,
+        .generation = slot.generation,
+        .created = .{ .file = view(file, file_len), .line = line, .col = col },
+    };
+    return @bitCast(Handle{ .index = idx, .generation = slot.generation });
+}
+export fn __vex_slotmap_remove(map: ?*SlotMap, handle: u64, file: ?[*]const u8, file_len: u64, line: u32, col: u32) u8 {
+    const sm = map orelse return 0;
+    const key: Handle = @bitCast(handle);
+    const slot = sm.get(key) orelse return 0;
+    if (sm.zero_on_free) wipe(sm.at(key.index));
+    slot.occupied = false;
+    slot.generation = @max(slot.generation +% 1, 1);
+    slot.removed = .{ .file = view(file, file_len), .line = line, .col = col };
+    sm.len -= 1;
+    sm.vacant[sm.slots.len - sm.len - 1] = key.index;
+    return 1;
+}
+/// คืน 1 เมื่อพบ, 0 เมื่อ handle ใช้ไม่ได้ในโหมด release, 2 เมื่อรายงาน `E0911` ในโหมด dev แล้ว
+export fn __vex_slotmap_get(
+    map: ?*const SlotMap,
+    handle: u64,
+    out: ?[*]u8,
+    is_dev: u8,
+    file: ?[*]const u8,
+    file_len: u64,
+    line: u32,
+    col: u32,
+    byte_start: u64,
+    byte_end: u64,
+) u8 {
+    const sm = map orelse return 0;
+    const key: Handle = @bitCast(handle);
+    if (sm.get(key) != null) {
+        if (out) |dst| @memcpy(dst, sm.at(key.index));
+        return 1;
+    }
+    if (is_dev == 0) return 0;
+
+    const slot: ?*const SlotMap.Slot = if (key.index < sm.slots.len) &sm.slots[key.index] else null;
+    // ส่วนที่ไม่ใช่ชื่อไฟล์ยาวไม่ถึง 400 ไบต์
+    const room = 400 + if (slot) |s| s.created.file.len + s.removed.file.len else 0;
+    const buf = alloc(u8, room * 2);
+    defer if (buf) |b| free(b.ptr);
+    var en: Message = .{ .buf = if (buf) |b| b[0..room] else &.{} };
+    var th: Message = .{ .buf = if (buf) |b| b[room..] else &.{} };
+    if (slot) |s| {
+        en.stale("stale SlotMap handle", key, s);
+        th.stale("เข้าถึง Handle ของ SlotMap ที่ถูกลบไปแล้ว", key, s);
+    } else {
+        en.outOfBounds("out-of-bounds SlotMap handle", key, sm.slots.len);
+        th.outOfBounds("Handle ของ SlotMap เกินขอบเขต", key, sm.slots.len);
+    }
+    __vex_panic("E0911", 5, en.buf.ptr, en.len, th.buf.ptr, th.len, file, file_len, line, col, byte_start, byte_end);
+    return 2;
+}
+export fn __vex_slotmap_len(map: ?*const SlotMap) u64 {
+    return if (map) |sm| sm.len else 0;
+}
+export fn __vex_slotmap_free(map: ?*SlotMap) void {
+    if (map) |sm| SlotMap.destroy(&sm.live);
+}
+
+/// ข้อความ `E0911`; ถ้าจองบัฟเฟอร์ไม่ได้จะว่าง แต่ยังรายงานรหัสและตำแหน่ง
+const Message = struct {
+    buf: []u8,
+    len: usize = 0,
+
+    fn put(msg: *Message, bytes: []const u8) void {
+        const n = @min(bytes.len, msg.buf.len - msg.len);
+        @memcpy(msg.buf[msg.len..][0..n], bytes[0..n]);
+        msg.len += n;
+    }
+    fn field(msg: *Message, name: []const u8, value: u64) void {
+        const number = formatScalar(value, 0);
+        msg.put(name);
+        msg.put(number.text());
+    }
+    fn origin(msg: *Message, name: []const u8, from: Origin) void {
+        msg.put(name);
+        if (from.file.len == 0) return msg.put("<unknown>");
+        msg.put(from.file);
+        msg.field(":", from.line);
+        msg.field(":", from.col);
+    }
+    fn stale(msg: *Message, head: []const u8, key: Handle, slot: *const SlotMap.Slot) void {
+        msg.put(head);
+        msg.field(" (index=", key.index);
+        msg.field(", handle_gen=", key.generation);
+        msg.field(", current_gen=", slot.generation);
+        msg.origin(", created_at ", slot.created);
+        msg.origin(", removed_at ", slot.removed);
+        msg.put(")");
+    }
+    fn outOfBounds(msg: *Message, head: []const u8, key: Handle, cap: usize) void {
+        msg.put(head);
+        msg.field(" (index=", key.index);
+        msg.field(", cap=", cap);
+        msg.put(")");
+    }
+};

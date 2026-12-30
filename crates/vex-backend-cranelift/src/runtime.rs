@@ -129,9 +129,6 @@ thread_local! {
     static EXEC_TRACE: RefCell<TraceRingBuffer> = const { RefCell::new(TraceRingBuffer::new()) };
     static TRACE_ARENA: Cell<bool> = const { Cell::new(false) };
     static ACTIVE_ARENAS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-    static ACTIVE_SLOTMAPS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-    static ACTIVE_VECS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-    static ACTIVE_MAPS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     static ALLOCATED_STRS: RefCell<Vec<Box<[u8]>>> = const { RefCell::new(Vec::new()) };
     static ALLOCATED_SLICE_BUFS: RefCell<Vec<Box<[u64]>>> = const { RefCell::new(Vec::new()) };
     static VIRTUAL_CLOCK_MODE: Cell<bool> = const { Cell::new(false) };
@@ -425,6 +422,7 @@ pub(crate) extern "C" fn vex_panicked() -> u8 {
 }
 
 /// บันทึก runtime panic พร้อม `Span` จริงจากซอร์สโค้ดลง `LAST_PANIC`
+#[unsafe(export_name = "__vex_panic")]
 pub(crate) extern "C" fn vex_panic_jit(
     code_ptr: *const u8,
     code_len: u64,
@@ -749,336 +747,6 @@ pub(crate) extern "C" fn vex_arena_exit_jit(
     });
 }
 
-#[derive(Clone)]
-struct SlotOrigin {
-    file: String,
-    line: u32,
-    col: u32,
-}
-
-impl SlotOrigin {
-    const fn empty() -> Self {
-        Self {
-            file: String::new(),
-            line: 0,
-            col: 0,
-        }
-    }
-
-    fn display(&self) -> String {
-        if self.file.is_empty() {
-            "<unknown>".to_string()
-        } else {
-            format!("{}:{}:{}", self.file, self.line, self.col)
-        }
-    }
-}
-
-struct SlotMeta {
-    occupied: bool,
-    generation: u32,
-    created_at: SlotOrigin,
-    removed_at: SlotOrigin,
-}
-
-/// โครงสร้าง `SlotMap[T]` ฝั่ง JIT พร้อม generational index และ origin metadata (`E0911`)
-///
-/// ห้ามเก็บหรือพิมพ์ค่า payload `T` ลง diagnostic เมื่อเกิด stale handle (`INH-002`)
-struct JitSlotMap {
-    data: Vec<u8>,
-    slots: Vec<SlotMeta>,
-    free_list: Vec<u32>,
-    cap: u32,
-    len: u64,
-    stride: usize,
-    elem_size: usize,
-    zero_on_free: bool,
-}
-
-/// ล้างและคืน `SlotMap` ที่ยังค้างอยู่กรณี runtime panic ข้าม `SlotMapFree`
-pub(crate) fn cleanup_leaked_slotmaps() {
-    let pending: Vec<usize> = ACTIVE_SLOTMAPS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-    for raw in pending {
-        // SAFETY: pointer มาจาก `Box::into_raw(Box::new(JitSlotMap { ... }))` และยังไม่ถูกคืน
-        let mut sm = unsafe { Box::from_raw(raw as *mut JitSlotMap) };
-        if sm.zero_on_free {
-            let len = sm.data.len();
-            volatile_zero_wipe(&mut sm.data, len);
-        }
-    }
-}
-
-fn next_generation(cur: u32) -> u32 {
-    let next = cur.wrapping_add(1);
-    if next == 0 { 1 } else { next }
-}
-
-/// สร้าง `SlotMap[T]` ใหม่ฝั่ง JIT
-pub(crate) extern "C" fn vex_slotmap_new_jit(
-    cap: u64,
-    elem_size: u64,
-    elem_align: u64,
-    zero_on_free: u8,
-) -> *mut u8 {
-    let Ok(cap_u32) = u32::try_from(cap.max(1)) else {
-        return std::ptr::null_mut();
-    };
-    let esz = usize::try_from(elem_size).unwrap_or(0);
-    let eal = usize::try_from(elem_align.max(1)).unwrap_or(1);
-    let rem = esz % eal;
-    let Some(stride) = (if rem == 0 {
-        Some(esz)
-    } else {
-        esz.checked_add(eal - rem)
-    }) else {
-        return std::ptr::null_mut();
-    };
-    let stride = stride.max(1);
-    let Some(total_bytes) = (cap_u32 as usize).checked_mul(stride) else {
-        return std::ptr::null_mut();
-    };
-
-    let mut data = Vec::new();
-    if data.try_reserve_exact(total_bytes).is_err() {
-        return std::ptr::null_mut();
-    }
-    data.resize(total_bytes, 0);
-
-    let mut slots = Vec::with_capacity(cap_u32 as usize);
-    let mut free_list = Vec::with_capacity(cap_u32 as usize);
-    for idx in (0..cap_u32).rev() {
-        free_list.push(idx);
-    }
-    for _ in 0..cap_u32 {
-        slots.push(SlotMeta {
-            occupied: false,
-            generation: 1,
-            created_at: SlotOrigin::empty(),
-            removed_at: SlotOrigin::empty(),
-        });
-    }
-
-    let sm = Box::new(JitSlotMap {
-        data,
-        slots,
-        free_list,
-        cap: cap_u32,
-        len: 0,
-        stride,
-        elem_size: esz,
-        zero_on_free: zero_on_free != 0,
-    });
-    let raw = Box::into_raw(sm);
-    ACTIVE_SLOTMAPS.with(|slot| slot.borrow_mut().push(raw as usize));
-    raw.cast::<u8>()
-}
-
-/// แทรกค่าลง `SlotMap[T]` และคืน generational handle (`0` เมื่อเต็ม)
-pub(crate) extern "C" fn vex_slotmap_insert_jit(
-    map: *mut u8,
-    val_ptr: *const u8,
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-) -> u64 {
-    if map.is_null() {
-        return 0;
-    }
-    // SAFETY: `map` มาจาก `vex_slotmap_new_jit` ที่ยังไม่ถูก free
-    let sm = unsafe { &mut *map.cast::<JitSlotMap>() };
-    let Some(idx) = sm.free_list.pop() else {
-        return 0;
-    };
-    let offset = (idx as usize).saturating_mul(sm.stride);
-    if sm.elem_size > 0 && !val_ptr.is_null() {
-        // SAFETY: `offset + elem_size <= sm.data.len()` ตามการคำนวณใน `vex_slotmap_new_jit`
-        unsafe {
-            std::ptr::copy_nonoverlapping(val_ptr, sm.data.as_mut_ptr().add(offset), sm.elem_size);
-        }
-    }
-    // SAFETY: `file_ptr`/`file_len` มาจาก static rodata ที่โมดูล JIT ยังมีชีวิตอยู่
-    let file = unsafe { slice_str(file_ptr, file_len) };
-    let meta = &mut sm.slots[idx as usize];
-    meta.occupied = true;
-    meta.created_at = SlotOrigin {
-        file: file.to_string(),
-        line,
-        col,
-    };
-    meta.removed_at = SlotOrigin::empty();
-    let slot_gen = meta.generation;
-    sm.len = sm.len.saturating_add(1);
-    (u64::from(slot_gen) << 32) | u64::from(idx)
-}
-
-/// ลบสมาชิกจาก `SlotMap[T]` พร้อมเพิ่ม generation และ volatile wipe เมื่อ `zero_on_free`
-pub(crate) extern "C" fn vex_slotmap_remove_jit(
-    map: *mut u8,
-    handle: u64,
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-) -> u8 {
-    if map.is_null() {
-        return 0;
-    }
-    // SAFETY: `map` มาจาก `vex_slotmap_new_jit` ที่ยังไม่ถูก free
-    let sm = unsafe { &mut *map.cast::<JitSlotMap>() };
-    let idx = (handle & 0xffff_ffff) as u32;
-    let handle_gen = (handle >> 32) as u32;
-    if idx >= sm.cap {
-        return 0;
-    }
-    let meta = &mut sm.slots[idx as usize];
-    if !meta.occupied || meta.generation != handle_gen {
-        return 0;
-    }
-    if sm.zero_on_free && sm.elem_size > 0 {
-        let offset = (idx as usize).saturating_mul(sm.stride);
-        let end = offset.saturating_add(sm.elem_size).min(sm.data.len());
-        volatile_zero_wipe(&mut sm.data[offset..end], end - offset);
-    }
-    // SAFETY: `file_ptr`/`file_len` มาจาก static rodata ที่โมดูล JIT ยังมีชีวิตอยู่
-    let file = unsafe { slice_str(file_ptr, file_len) };
-    meta.occupied = false;
-    meta.generation = next_generation(meta.generation);
-    meta.removed_at = SlotOrigin {
-        file: file.to_string(),
-        line,
-        col,
-    };
-    sm.free_list.push(idx);
-    sm.len = sm.len.saturating_sub(1);
-    1
-}
-
-/// อ่านสมาชิกจาก `SlotMap[T]`
-///
-/// คืน `1` เมื่อสำเร็จ, `2` เมื่อ stale ในโหมด dev (ตั้งค่า `E0911` ใน `LAST_PANIC` แล้ว), หรือ `0` เมื่อ stale ในโหมด release
-pub(crate) extern "C" fn vex_slotmap_get_jit(
-    map: *mut u8,
-    handle: u64,
-    out_ptr: *mut u8,
-    is_dev: u8,
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-    byte_start: u64,
-    byte_end: u64,
-) -> u8 {
-    if map.is_null() {
-        return 0;
-    }
-    // SAFETY: `map` มาจาก `vex_slotmap_new_jit` ที่ยังไม่ถูก free
-    let sm = unsafe { &*map.cast::<JitSlotMap>() };
-    let idx = (handle & 0xffff_ffff) as u32;
-    let handle_gen = (handle >> 32) as u32;
-
-    if idx < sm.cap {
-        let meta = &sm.slots[idx as usize];
-        if meta.occupied && meta.generation == handle_gen {
-            if sm.elem_size > 0 && !out_ptr.is_null() {
-                let offset = (idx as usize).saturating_mul(sm.stride);
-                // SAFETY: `out_ptr` ชี้ไปยัง stack slot ที่ขนาดพอสำหรับ `elem_size` และไม่ซ้อนกับ `sm.data`
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        sm.data.as_ptr().add(offset),
-                        out_ptr,
-                        sm.elem_size,
-                    );
-                }
-            }
-            return 1;
-        }
-    }
-
-    if is_dev == 0 {
-        return 0;
-    }
-
-    // SAFETY: `file_ptr`/`file_len` มาจาก static rodata ที่โมดูล JIT ยังมีชีวิตอยู่
-    let file = unsafe { slice_str(file_ptr, file_len) };
-    let (msg_en, msg_th) = if idx < sm.cap {
-        let meta = &sm.slots[idx as usize];
-        let created = meta.created_at.display();
-        let removed = meta.removed_at.display();
-        (
-            format!(
-                "stale SlotMap handle (index={idx}, handle_gen={handle_gen}, current_gen={}, created_at {created}, removed_at {removed})",
-                meta.generation
-            ),
-            format!(
-                "เข้าถึง Handle ของ SlotMap ที่ถูกลบไปแล้ว (index={idx}, handle_gen={handle_gen}, current_gen={}, created_at {created}, removed_at {removed})",
-                meta.generation
-            ),
-        )
-    } else {
-        (
-            format!("out-of-bounds SlotMap handle (index={idx}, cap={})", sm.cap),
-            format!("Handle ของ SlotMap เกินขอบเขต (index={idx}, cap={})", sm.cap),
-        )
-    };
-    let diag = Diagnostic {
-        code: "E0911",
-        kind: "stale_slotmap_handle",
-        severity: Severity::Error,
-        span: Some(Span {
-            file: file.to_string(),
-            line,
-            col,
-            byte_start: usize::try_from(byte_start).unwrap_or(0),
-            byte_end: usize::try_from(byte_end).unwrap_or(0),
-        }),
-        message_en: msg_en,
-        message_th: msg_th,
-        suggested_edits: Vec::new(),
-    };
-    LAST_PANIC.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if let Some(existing) = guard.as_mut() {
-            if existing.kind == "forbidden_os_exit_in_test" && existing.span.is_none() {
-                existing.span = diag.span;
-            }
-        } else {
-            *guard = Some(diag);
-        }
-    });
-    2
-}
-
-/// คืนจำนวนสมาชิกที่ยังใช้งานอยู่ใน `SlotMap[T]`
-pub(crate) extern "C" fn vex_slotmap_len_jit(map: *mut u8) -> u64 {
-    if map.is_null() {
-        return 0;
-    }
-    // SAFETY: `map` มาจาก `vex_slotmap_new_jit` ที่ยังไม่ถูก free
-    let sm = unsafe { &*map.cast::<JitSlotMap>() };
-    sm.len
-}
-
-/// คืนหน่วยความจำของ `SlotMap[T]` พร้อม volatile zero-wipe เมื่อ `zero_on_free`
-pub(crate) extern "C" fn vex_slotmap_free_jit(map: *mut u8) {
-    if map.is_null() {
-        return;
-    }
-    let raw = map.cast::<JitSlotMap>();
-    ACTIVE_SLOTMAPS.with(|slot| {
-        let mut list = slot.borrow_mut();
-        if let Some(pos) = list.iter().position(|&p| p == raw as usize) {
-            let _ = list.swap_remove(pos);
-        }
-    });
-    // SAFETY: ลบออกจาก `ACTIVE_SLOTMAPS` แล้วและ `map` มาจาก `Box::into_raw`
-    let mut sm = unsafe { Box::from_raw(raw) };
-    if sm.zero_on_free {
-        let len = sm.data.len();
-        volatile_zero_wipe(&mut sm.data, len);
-    }
-}
-
 /// ตั้งโหมด virtual clock สำหรับ `std/clock` ใน test runner (`D-022`)
 pub(crate) fn set_virtual_clock(enabled: bool) {
     VIRTUAL_CLOCK_MODE.with(|c| c.set(enabled));
@@ -1099,33 +767,8 @@ fn leak_owned_str(s: String) -> (*const u8, u64) {
     (ptr, len)
 }
 
-/// เขียนข้อความ `Err` ลง payload ของ `Result[T, str]` ที่ผู้เรียกจองไว้
-fn write_err_payload(out_ptr: *mut u8, msg: &str) {
-    let (ep, el) = leak_owned_str(msg.to_string());
-    let slot = out_ptr.cast::<u64>();
-    // SAFETY: out_ptr ไม่เป็น null และมีพื้นที่ payload >= 16 ไบต์ตาม layout ของ `Result[T, str]`
-    unsafe {
-        slot.write_unaligned(ep as usize as u64);
-        slot.add(1).write_unaligned(el);
-    }
-}
-
-/// ล้าง `Vec`, `Map`, และ buffer สตริง/slice ของ stdlib หลังจบการรัน JIT
+/// ล้าง buffer สตริง/slice ของ stdlib หลังจบการรัน JIT
 pub(crate) fn cleanup_std_allocations() {
-    let pending_vecs: Vec<usize> = ACTIVE_VECS.with(|s| std::mem::take(&mut *s.borrow_mut()));
-    for ptr in pending_vecs {
-        if ptr != 0 {
-            // SAFETY: ptr มาจาก `Box::into_raw` ใน `vex_vec_new_jit` และถูกนำออกจาก `ACTIVE_VECS` แล้ว
-            let _ = unsafe { Box::from_raw(ptr as *mut JitVec) };
-        }
-    }
-    let pending_maps: Vec<usize> = ACTIVE_MAPS.with(|s| std::mem::take(&mut *s.borrow_mut()));
-    for ptr in pending_maps {
-        if ptr != 0 {
-            // SAFETY: ptr มาจาก `Box::into_raw` ใน `vex_map_new_jit` และถูกนำออกจาก `ACTIVE_MAPS` แล้ว
-            let _ = unsafe { Box::from_raw(ptr as *mut JitMap) };
-        }
-    }
     ALLOCATED_STRS.with(|pool| pool.borrow_mut().clear());
     ALLOCATED_SLICE_BUFS.with(|pool| pool.borrow_mut().clear());
 }
@@ -1158,6 +801,53 @@ unsafe extern "C" {
         out_p: *mut *const u8,
         out_l: *mut u64,
     ) -> u8;
+    pub(crate) fn __vex_vec_new(cap: u64, size: u64, align: u64) -> *mut u8;
+    pub(crate) fn __vex_vec_push(vec: *mut u8, val: *const u8) -> u8;
+    pub(crate) fn __vex_vec_get(vec: *const u8, idx: u64, out: *mut u8) -> u8;
+    pub(crate) fn __vex_vec_len(vec: *const u8) -> u64;
+    pub(crate) fn __vex_vec_free(vec: *mut u8);
+    pub(crate) fn __vex_map_new(
+        cap: u64,
+        key_is_str: u8,
+        key_size: u64,
+        val_size: u64,
+        val_align: u64,
+    ) -> *mut u8;
+    pub(crate) fn __vex_map_insert(map: *mut u8, key: *const u8, val: *const u8) -> u8;
+    pub(crate) fn __vex_map_get(map: *const u8, key: *const u8, out: *mut u8) -> u8;
+    pub(crate) fn __vex_map_len(map: *const u8) -> u64;
+    pub(crate) fn __vex_map_free(map: *mut u8);
+    pub(crate) fn __vex_slotmap_new(cap: u64, size: u64, align: u64, zero_on_free: u8) -> *mut u8;
+    pub(crate) fn __vex_slotmap_insert(
+        map: *mut u8,
+        val: *const u8,
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+    ) -> u64;
+    pub(crate) fn __vex_slotmap_remove(
+        map: *mut u8,
+        handle: u64,
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+    ) -> u8;
+    pub(crate) fn __vex_slotmap_get(
+        map: *const u8,
+        handle: u64,
+        out: *mut u8,
+        is_dev: u8,
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+        byte_start: u64,
+        byte_end: u64,
+    ) -> u8;
+    pub(crate) fn __vex_slotmap_len(map: *const u8) -> u64;
+    pub(crate) fn __vex_slotmap_free(map: *mut u8);
     pub(crate) fn __vex_io_print_scalar(bits: u64, kind: u8, to_stderr: u8);
     pub(crate) fn __vex_io_print(p: *const u8, len: u64);
     pub(crate) fn __vex_io_println(p: *const u8, len: u64);
@@ -1386,7 +1076,8 @@ pub(crate) extern "C" fn vex_os_exit_jit(code: i32) {
         return;
     }
     cleanup_std_allocations();
-    cleanup_leaked_slotmaps();
+    // SAFETY: โปรเซสกำลังจบ จึงไม่กลับไปรันโค้ด JIT ที่ใช้หน่วยความจำนี้อีก
+    unsafe { __vex_rt_cleanup() };
     cleanup_leaked_arenas();
     std::process::exit(code);
 }
@@ -1423,208 +1114,6 @@ pub(crate) extern "C" fn vex_net_tcp_connect_jit(
         }
     }
     -1
-}
-
-// --- std/collections: Vec[T] (`D-022`) ---
-
-struct JitVec {
-    data: Vec<u8>,
-    len: usize,
-    elem_size: usize,
-}
-
-/// สร้าง `Vec[T]` ฝั่ง JIT (คืน null เมื่อจองไม่ได้)
-pub(crate) extern "C" fn vex_vec_new_jit(cap: u64, elem_size: u64, _elem_align: u64) -> *mut u8 {
-    let es = usize::try_from(elem_size).unwrap_or(8).max(1);
-    let c = usize::try_from(cap).unwrap_or(usize::MAX);
-    let mut data = Vec::new();
-    // ผลคูณที่ล้นกลายเป็น `usize::MAX` ซึ่งจองไม่ได้เสมอ
-    if data.try_reserve_exact(c.saturating_mul(es)).is_err() {
-        return std::ptr::null_mut();
-    }
-    let raw = Box::into_raw(Box::new(JitVec {
-        data,
-        len: 0,
-        elem_size: es,
-    }));
-    ACTIVE_VECS.with(|s| s.borrow_mut().push(raw as usize));
-    raw.cast::<u8>()
-}
-
-pub(crate) extern "C" fn vex_vec_push_jit(vec_ptr: *mut u8, val_ptr: *const u8) {
-    if vec_ptr.is_null() || val_ptr.is_null() {
-        return;
-    }
-    // SAFETY: vec_ptr มาจาก `vex_vec_new_jit` ที่ยังไม่ถูก free และ val_ptr มีขนาด `elem_size`
-    unsafe {
-        let v = &mut *vec_ptr.cast::<JitVec>();
-        let src = std::slice::from_raw_parts(val_ptr, v.elem_size);
-        v.data.extend_from_slice(src);
-        v.len += 1;
-    }
-}
-
-pub(crate) extern "C" fn vex_vec_get_jit(vec_ptr: *mut u8, idx: u64, out_ptr: *mut u8) -> u8 {
-    if out_ptr.is_null() {
-        return 1;
-    }
-    if vec_ptr.is_null() {
-        write_err_payload(out_ptr, "index out of bounds");
-        return 1;
-    }
-    // SAFETY: vec_ptr มาจาก `vex_vec_new_jit` และ out_ptr มีพื้นที่ >= max(elem_size, 16)
-    unsafe {
-        let v = &*vec_ptr.cast::<JitVec>();
-        let i = usize::try_from(idx).unwrap_or(usize::MAX);
-        if i >= v.len {
-            write_err_payload(out_ptr, "index out of bounds");
-            return 1;
-        }
-        let off = i * v.elem_size;
-        std::ptr::copy_nonoverlapping(v.data.as_ptr().add(off), out_ptr, v.elem_size);
-        0
-    }
-}
-
-pub(crate) extern "C" fn vex_vec_len_jit(vec_ptr: *mut u8) -> u64 {
-    if vec_ptr.is_null() {
-        return 0;
-    }
-    // SAFETY: vec_ptr มาจาก `vex_vec_new_jit`
-    let v = unsafe { &*vec_ptr.cast::<JitVec>() };
-    v.len as u64
-}
-
-pub(crate) extern "C" fn vex_vec_free_jit(vec_ptr: *mut u8) {
-    if vec_ptr.is_null() {
-        return;
-    }
-    let raw = vec_ptr.cast::<JitVec>();
-    ACTIVE_VECS.with(|s| {
-        let mut list = s.borrow_mut();
-        if let Some(pos) = list.iter().position(|&p| p == raw as usize) {
-            let _ = list.swap_remove(pos);
-        }
-    });
-    // SAFETY: ลบออกจาก `ACTIVE_VECS` แล้ว
-    let _ = unsafe { Box::from_raw(raw) };
-}
-
-// --- std/collections: Map[K, V] (`D-022`) ---
-
-struct JitMap {
-    key_is_str: bool,
-    key_size: usize,
-    val_size: usize,
-    entries: Vec<(Vec<u8>, Vec<u8>)>,
-}
-
-/// สร้าง `Map[K, V]` ฝั่ง JIT (คืน null เมื่อจองไม่ได้)
-pub(crate) extern "C" fn vex_map_new_jit(
-    cap: u64,
-    key_is_str: u8,
-    key_size: u64,
-    val_size: u64,
-    _val_align: u64,
-) -> *mut u8 {
-    let mut entries = Vec::new();
-    let c = usize::try_from(cap).unwrap_or(usize::MAX);
-    if entries.try_reserve_exact(c).is_err() {
-        return std::ptr::null_mut();
-    }
-    let raw = Box::into_raw(Box::new(JitMap {
-        key_is_str: key_is_str != 0,
-        key_size: usize::try_from(key_size).unwrap_or(8).max(1),
-        val_size: usize::try_from(val_size).unwrap_or(8).max(1),
-        entries,
-    }));
-    ACTIVE_MAPS.with(|s| s.borrow_mut().push(raw as usize));
-    raw.cast::<u8>()
-}
-
-fn read_map_key_bytes(m: &JitMap, key_ptr: *const u8) -> Vec<u8> {
-    if m.key_is_str {
-        // SAFETY: key_ptr ชี้ไปยัง `{ ptr: u64, len: u64 }` บน stack ของผู้เรียก
-        unsafe {
-            let kp = key_ptr.cast::<u64>().read_unaligned() as *const u8;
-            let kl = key_ptr.cast::<u64>().add(1).read_unaligned();
-            slice_str(kp, kl).as_bytes().to_vec()
-        }
-    } else {
-        // SAFETY: key_ptr ชี้ไปยัง scalar key ขนาด `m.key_size`
-        unsafe { std::slice::from_raw_parts(key_ptr, m.key_size).to_vec() }
-    }
-}
-
-pub(crate) extern "C" fn vex_map_insert_jit(
-    map_ptr: *mut u8,
-    key_ptr: *const u8,
-    val_ptr: *const u8,
-) {
-    if map_ptr.is_null() || key_ptr.is_null() || val_ptr.is_null() {
-        return;
-    }
-    // SAFETY: map_ptr มาจาก `vex_map_new_jit`, key/val มีขนาดตามสัญญา
-    unsafe {
-        let m = &mut *map_ptr.cast::<JitMap>();
-        let key_bytes = read_map_key_bytes(m, key_ptr);
-        let val_bytes = std::slice::from_raw_parts(val_ptr, m.val_size).to_vec();
-        if let Some(existing) = m.entries.iter_mut().find(|(k, _)| *k == key_bytes) {
-            existing.1 = val_bytes;
-        } else {
-            m.entries.push((key_bytes, val_bytes));
-        }
-    }
-}
-
-pub(crate) extern "C" fn vex_map_get_jit(
-    map_ptr: *mut u8,
-    key_ptr: *const u8,
-    out_ptr: *mut u8,
-) -> u8 {
-    if out_ptr.is_null() {
-        return 1;
-    }
-    if map_ptr.is_null() || key_ptr.is_null() {
-        write_err_payload(out_ptr, "key not found");
-        return 1;
-    }
-    // SAFETY: map_ptr มาจาก `vex_map_new_jit`, out_ptr มีพื้นที่ >= max(val_size, 16)
-    unsafe {
-        let m = &*map_ptr.cast::<JitMap>();
-        let key_bytes = read_map_key_bytes(m, key_ptr);
-        if let Some((_, val_bytes)) = m.entries.iter().find(|(k, _)| *k == key_bytes) {
-            std::ptr::copy_nonoverlapping(val_bytes.as_ptr(), out_ptr, m.val_size);
-            0
-        } else {
-            write_err_payload(out_ptr, "key not found");
-            1
-        }
-    }
-}
-
-pub(crate) extern "C" fn vex_map_len_jit(map_ptr: *mut u8) -> u64 {
-    if map_ptr.is_null() {
-        return 0;
-    }
-    // SAFETY: map_ptr มาจาก `vex_map_new_jit`
-    let m = unsafe { &*map_ptr.cast::<JitMap>() };
-    m.entries.len() as u64
-}
-
-pub(crate) extern "C" fn vex_map_free_jit(map_ptr: *mut u8) {
-    if map_ptr.is_null() {
-        return;
-    }
-    let raw = map_ptr.cast::<JitMap>();
-    ACTIVE_MAPS.with(|s| {
-        let mut list = s.borrow_mut();
-        if let Some(pos) = list.iter().position(|&p| p == raw as usize) {
-            let _ = list.swap_remove(pos);
-        }
-    });
-    // SAFETY: ลบออกจาก `ACTIVE_MAPS` แล้ว
-    let _ = unsafe { Box::from_raw(raw) };
 }
 
 /// ตัวเรียกแบบปลอดภัยสำหรับเทสต์ใน `text_runtime`

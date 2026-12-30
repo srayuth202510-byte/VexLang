@@ -224,10 +224,6 @@ fn check(group: &str, cases: &[Case]) {
 
 /// กรณีที่สองทางยังต่างกันจริง (`BUG-033`); เมื่อแก้แล้วเทสต์จะเตือนให้ลบแถวออก
 const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
-    (
-        "slotmap_reused",
-        "`run` บอกที่ลบเป็น `<unknown>` แต่ `build` บอก `:0:0`",
-    ),
     ("read_final_cr", "`run` ไม่ตัด `\\r` ท้ายไฟล์ที่ไม่มี `\\n`"),
     ("read_invalid", "ข้อความ error คนละแบบ"),
     ("getenv_missing", "ข้อความ error คนละแบบ"),
@@ -492,6 +488,66 @@ const COLLECTIONS: &[Case] = &[
         }"#,
     ),
     case(
+        "slotmap_removed_thai",
+        &["slotmap_get", "slotmap_remove"],
+        r#"
+        var m SlotMap[P] = slotmap_new(2)
+        a := m.Insert(P { n: 1, s: "a" })
+        io.println(m.Remove(a), m.Remove(a))
+        match m.Get(a) {
+            Ok(p) { io.println(p.n) }
+            Err(e) { io.println(e) }
+        }"#,
+    )
+    .thai(),
+    case(
+        "slotmap_reused_thai",
+        &["slotmap_get", "slotmap_insert"],
+        r#"
+        var m SlotMap[P] = slotmap_new(1)
+        a := m.Insert(P { n: 1, s: "a" })
+        _ = m.Remove(a)
+        _ = m.Insert(P { n: 2, s: "b" })
+        match m.Get(a) {
+            Ok(p) { io.println(p.n) }
+            Err(e) { io.println(e) }
+        }"#,
+    )
+    .thai(),
+    case(
+        "slotmap_foreign_handle",
+        &["slotmap_get", "slotmap_remove"],
+        r#"
+        var big SlotMap[i32] = slotmap_new(8)
+        var small SlotMap[i32] = slotmap_new(1)
+        for var i i32 = 0; i < 3; i += 1 {
+            _ = big.Insert(i)
+        }
+        h := big.Insert(3)
+        io.println(small.Remove(h))
+        match small.Get(h) {
+            Ok(n) { io.println(n) }
+            Err(e) { io.println(e) }
+        }"#,
+    ),
+    case(
+        "slotmap_foreign_handle_thai",
+        &["slotmap_get", "slotmap_remove"],
+        r#"
+        var big SlotMap[i32] = slotmap_new(8)
+        var small SlotMap[i32] = slotmap_new(1)
+        for var i i32 = 0; i < 3; i += 1 {
+            _ = big.Insert(i)
+        }
+        h := big.Insert(3)
+        io.println(small.Remove(h))
+        match small.Get(h) {
+            Ok(n) { io.println(n) }
+            Err(e) { io.println(e) }
+        }"#,
+    )
+    .thai(),
+    case(
         "slotmap_full",
         &["slotmap_insert"],
         r#"
@@ -751,6 +807,72 @@ fn huge_capacity_reports_where_it_failed() {
                 assert!(run.stderr.contains("--> huge.vex:6:"), "{run:?}");
             }
         }
+    }
+}
+
+/// ขยายไม่ได้ระหว่างทางต้องจบด้วย `E0910` ที่ชี้บรรทัดเช่นกัน (`BUG-033`)
+#[cfg(target_os = "linux")]
+#[test]
+fn growing_past_memory_reports_where_it_failed() {
+    let programs = [
+        (
+            "vec",
+            "    var v Vec[i64] = collections.vec_new(0)
+    for var i i32 = 0; i < 200000000; i += 1 {
+        v.push(1)
+    }
+",
+        ),
+        (
+            // ค่าใหญ่ทำให้เต็มก่อนที่การค้นแบบเรียงลำดับจะช้า
+            "map",
+            "    @arena(2097152) {
+        var b []u8 = arena_alloc(1000000)
+        match text.from_utf8(b, 0, b.len) {
+            Ok(s) {
+                var m Map[str, i32] = collections.map_new(0)
+                for var i usize = 0; i < 2000; i += 1 {
+                    m.insert(s[i:], 1)
+                }
+            }
+            Err(e) { io.println(e) }
+        }
+    }
+",
+        ),
+    ];
+    let dir = TempDir::new("grow");
+    for (name, body) in programs {
+        let file = format!("{name}.vex");
+        let src = format!(
+            "package main\nuse std/collections\nuse std/io\nuse std/text\nfunc main() i32 {{\n{body}    return 0\n}}\n"
+        );
+        must(std::fs::write(dir.0.join(&file), src), "write");
+        let vex = env!("CARGO_BIN_EXE_vex");
+        let built = must(
+            Command::new(vex)
+                .args(["build", "--lang=en", &file, "-o", name])
+                .current_dir(&dir.0)
+                .output(),
+            "vex build",
+        );
+        assert!(built.status.success(), "{built:?}");
+        let limited = |program: &str, args: &[&str]| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "ulimit -v 600000 && exec \"$0\" \"$@\"", program])
+                .args(args)
+                .current_dir(&dir.0);
+            observe(&mut cmd, b"")
+        };
+        let run = limited(vex, &["run", "--lang=en", &file]);
+        let native = limited(&format!("./{name}"), &[]);
+        assert_eq!(run, native, "{name}");
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert!(
+            run.stderr.starts_with("error[E0910]: out of memory\n"),
+            "{run:?}"
+        );
+        assert!(run.stderr.contains(&format!("--> {file}:")), "{run:?}");
     }
 }
 
