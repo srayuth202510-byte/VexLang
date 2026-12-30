@@ -245,4 +245,4 @@
 ## BUG-034 — `Map` ช้าลงเป็นกำลังสองของจำนวน key
 - **อาการ:** ใส่และค้น `Map[i64, i64]` 40,000 key ใช้ 4.5 วินาที และ 1 ล้าน key ไม่จบใน 60 วินาที พบตอนลองเขียน Two Sum
 - **สาเหตุ:** `insert` และ `get` ไล่เทียบ key ทีละตัว ตั้งแต่ runtime ภาษา Rust และ C ชุดเดิม
-- **การแก้ไข:** `Map` ใน `rt/vexrt.zig` มีตารางแฮช (Wyhash, open addressing) ชี้ไปยังรายการเดิม ผลที่โปรแกรมเห็นไม่เปลี่ยน เทสต์คือ `big_maps_find_every_key_quickly`
+- **การแก้ไข:** `Map` ใน `rt/vexrt.zig` มีตารางแฮช (Wyhash, open addressing) ชี้ไปยังรายการที่เก็บค่าและ key ติดกัน (key แบบ `str` เก็บตัวชี้กับแฮช) ผลที่โปรแกรมเห็นไม่เปลี่ยน เทสต์คือ `big_maps_find_every_key_quickly` และ `maps_keep_keys_and_values_of_every_size`

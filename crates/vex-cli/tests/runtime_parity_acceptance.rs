@@ -880,6 +880,67 @@ fn printing_keeps_order_with_c_functions() {
     assert_eq!(run.stdout, "1\n2\n3\n4\n5\n6\nfirst\n65\nsecond\n7\n");
 }
 
+/// key และค่าทุกขนาดต้องกลับมาครบหลังขยายตาราง โดยไม่ทับรายการข้างกัน
+#[test]
+fn maps_keep_keys_and_values_of_every_size() {
+    let dir = TempDir::new("map_sizes");
+    let file = Path::new("sizes.vex");
+    let src = r#"package main
+use std/collections
+use std/io
+type P struct {
+    a i64
+    s str
+    b u8
+}
+func main() Result[void, str] {
+    var bytes Map[u8, P] = collections.map_new(1)
+    for var i i64 = 0; i < 256; i += 1 {
+        bytes.insert(u8(i), P { a: i * 1000, s: "ข้อความ", b: u8(255 - i) })
+    }
+    var wrong i64 = 0
+    for var i i64 = 0; i < 256; i += 1 {
+        p := bytes.get(u8(i))?
+        if p.a != i * 1000 || p.s != "ข้อความ" || p.b != u8(255 - i) { wrong += 1 }
+    }
+    io.println("u8 ", bytes.len(), " ", wrong)
+
+    var ints Map[i32, bool] = collections.map_new(0)
+    for var i i32 = -500; i < 500; i += 1 { ints.insert(i, i % 3 == 0) }
+    wrong = 0
+    for var i i32 = -500; i < 500; i += 1 {
+        if ints.get(i)? != (i % 3 == 0) { wrong += 1 }
+    }
+    io.println("i32 ", ints.len(), " ", wrong, " ", ints.get(500).is_err)
+
+    @arena(256KB) {
+        var words Map[str, str] = collections.map_new(2)
+        for var i i64 = 0; i < 1000; i += 1 {
+            words.insert(arena_str("คำ", i), arena_str(i, "!"))
+        }
+        for var i i64 = 0; i < 1000; i += 3 { words.insert(arena_str("คำ", i), "ใหม่") }
+        // 8 ไบต์เท่ากับ `i64` แต่เป็นข้อความ
+        words.insert("12345678", "แปด")
+        wrong = 0
+        for var i i64 = 0; i < 1000; i += 1 {
+            var want str = arena_str(i, "!")
+            if i % 3 == 0 { want = "ใหม่" }
+            if words.get(arena_str("คำ", i))? != want { wrong += 1 }
+        }
+        io.println("str ", words.len(), " ", wrong, " ", words.get("12345678")?, words.get("12345679").is_err)
+    }
+    return Ok()
+}
+"#;
+    must(std::fs::write(dir.0.join(file), src), "write");
+    let (run, native) = both(&dir.0, file, case("sizes", &[], ""));
+    assert_eq!(run, native);
+    assert_eq!(
+        run.stdout, "u8 256 0\ni32 1000 0 true\nstr 1001 0 แปดtrue\n",
+        "{run:?}"
+    );
+}
+
 /// ค่าของตัวแปรต้องถูกหลังผ่านลูป, สาขา, `defer`, `inout` และชื่อซ้ำ ไม่ว่าอยู่ใน register หรือบน stack
 #[test]
 fn locals_keep_their_values_across_control_flow() {

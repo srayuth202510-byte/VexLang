@@ -1010,19 +1010,19 @@ export fn __vex_vec_free(vec: ?*Vec) void {
 
 const Map = struct {
     live: Live = .{ .destroy = destroy },
-    /// เรียงตามลำดับที่ใส่ครั้งแรก
-    entries: [*]Entry,
+    /// รายการติดกันตามลำดับที่ใส่ครั้งแรก แต่ละรายการคือค่าตามด้วย key เพื่อให้ค้นเจอโดยไม่ต้องตามตัวชี้
+    data: [*]u8,
     len: usize = 0,
     cap: usize,
-    /// ตารางแฮชแบบ open addressing ชี้ไปยัง `entries`; ยาวเป็นกำลังของ 2 และว่างอย่างน้อยครึ่งหนึ่งเสมอ
+    /// ตารางแฮชแบบ open addressing ชี้ไปยัง `data`; ยาวเป็นกำลังของ 2 และว่างอย่างน้อยครึ่งหนึ่งเสมอ
     slots: []Slot,
     key_is_str: bool,
     key_size: usize,
     val_size: usize,
 
-    /// จองก้อนเดียว: ค่าอยู่ก่อน ตามด้วย key เพื่อให้ค่าเริ่มที่ขอบเขตเสมอ
-    const Entry = struct { ptr: [*]u8, key_len: usize, hash: u64 };
-    /// `pos` คือตำแหน่งใน `entries` บวก 1 และ 0 คือว่าง; `tag` คือครึ่งบนของแฮช ใช้ข้าม key อื่นโดยไม่ต้องอ่าน `entries`
+    /// key แบบ `str` ที่คัดลอกไว้; เก็บแฮชเพื่อให้ขยายตารางได้โดยไม่ต้องอ่านข้อความซ้ำ
+    const StrKey = extern struct { ptr: u64, len: u64, hash: u64 };
+    /// `pos` คือลำดับใน `data` บวก 1 และ 0 คือว่าง; `tag` คือครึ่งบนของแฮช ใช้ข้าม key อื่นโดยไม่ต้องอ่าน `data`
     const Slot = extern struct { pos: u32, tag: u32 };
 
     fn newSlots(cap: usize) ?[]Slot {
@@ -1033,11 +1033,35 @@ const Map = struct {
     }
     /// ใช้ที่อยู่ของ map เป็น seed เพื่อให้เดา key ที่ชนกันล่วงหน้าได้ยากขึ้น
     fn hashOf(m: *const Map, key: []const u8) u64 {
-        return std.hash.Wyhash.hash(@intFromPtr(m), key);
+        const seed = @intFromPtr(m);
+        // ความยาวที่รู้ล่วงหน้าทำให้ key ขนาด `i64` ซึ่งใช้บ่อยไม่ต้องผ่านทางสำหรับข้อความ
+        if (key.len == 8) return std.hash.Wyhash.hash(seed, key[0..8]);
+        return std.hash.Wyhash.hash(seed, key);
     }
 
-    fn value(m: *const Map, entry: Entry) []u8 {
-        return entry.ptr[0..m.val_size];
+    fn stride(m: *const Map) usize {
+        return m.val_size + m.key_size;
+    }
+    fn value(m: *const Map, pos: usize) []u8 {
+        return m.data[pos * m.stride() ..][0..m.val_size];
+    }
+    fn storedKey(m: *const Map, pos: usize) []u8 {
+        return m.data[pos * m.stride() + m.val_size ..][0..m.key_size];
+    }
+    fn strKey(m: *const Map, pos: usize) *align(1) StrKey {
+        return @ptrCast(m.storedKey(pos));
+    }
+    fn hasKey(m: *const Map, pos: usize, key: []const u8) bool {
+        if (!m.key_is_str) {
+            const stored = m.storedKey(pos);
+            if (key.len == 8) return std.mem.eql(u8, stored[0..8], key[0..8]);
+            return std.mem.eql(u8, stored, key);
+        }
+        const stored = m.strKey(pos).*;
+        return std.mem.eql(u8, view(@ptrFromInt(@as(usize, @intCast(stored.ptr))), stored.len), key);
+    }
+    fn storedHash(m: *const Map, pos: usize) u64 {
+        return if (m.key_is_str) m.strKey(pos).hash else m.hashOf(m.storedKey(pos));
     }
     /// key แบบ `str` ส่งมาเป็นที่อยู่ของ `{ ptr, len }`
     fn keyBytes(m: *const Map, key: [*]const u8) []const u8 {
@@ -1053,35 +1077,37 @@ const Map = struct {
             const slot = &m.slots[i];
             if (slot.pos == 0) return slot;
             if (slot.tag != hash >> 32) continue;
-            const entry = m.entries[slot.pos - 1];
-            if (std.mem.eql(u8, entry.ptr[m.val_size..][0..entry.key_len], key)) return slot;
+            if (m.hasKey(slot.pos - 1, key)) return slot;
         }
     }
     /// ขยายเป็นสองเท่า; เมื่อจองไม่ได้ map เดิมยังใช้ได้
     fn expand(m: *Map) bool {
         const cap = std.math.mul(usize, m.cap, 2) catch return false;
         const slots = newSlots(cap) orelse return false;
-        m.entries = @ptrCast(@alignCast(grow(m.entries, cap, @sizeOf(Entry)) orelse {
+        m.data = @ptrCast(grow(m.data, cap, m.stride()) orelse {
             free(slots.ptr);
             return false;
-        }));
+        });
         m.cap = cap;
         free(m.slots.ptr);
         m.slots = slots;
         const mask = slots.len - 1;
-        for (m.entries[0..m.len], 1..) |entry, pos| {
+        for (0..m.len) |pos| {
+            const hash = m.storedHash(pos);
             // key ไม่ซ้ำกันแล้ว จึงหาแค่ช่องว่าง
-            var i = @as(usize, @truncate(entry.hash)) & mask;
+            var i = @as(usize, @truncate(hash)) & mask;
             while (slots[i].pos != 0) i = (i + 1) & mask;
-            slots[i] = .{ .pos = @intCast(pos), .tag = @truncate(entry.hash >> 32) };
+            slots[i] = .{ .pos = @intCast(pos + 1), .tag = @truncate(hash >> 32) };
         }
         return true;
     }
     fn destroy(node: *Live) void {
         const m: *Map = @fieldParentPtr("live", node);
         node.unlink();
-        for (m.entries[0..m.len]) |entry| free(entry.ptr);
-        free(m.entries);
+        if (m.key_is_str) {
+            for (0..m.len) |pos| free(@ptrFromInt(@as(usize, @intCast(m.strKey(pos).ptr))));
+        }
+        free(m.data);
         free(m.slots.ptr);
         free(m);
     }
@@ -1089,23 +1115,26 @@ const Map = struct {
 
 export fn __vex_map_new(cap: u64, key_is_str: u8, key_size: u64, val_size: u64, _: u64) ?*Map {
     const count = std.math.cast(usize, if (cap == 0) 4 else cap) orelse return null;
-    const entries = alloc(Map.Entry, count) orelse return null;
+    const val_bytes: usize = @intCast(@max(val_size, 1));
+    const key_bytes: usize = if (key_is_str != 0) @sizeOf(Map.StrKey) else @intCast(@max(key_size, 1));
+    const stride = std.math.add(usize, val_bytes, key_bytes) catch return null;
+    const data = grow(null, count, stride) orelse return null;
     const slots = Map.newSlots(count) orelse {
-        free(entries.ptr);
+        free(data);
         return null;
     };
     const m = &(alloc(Map, 1) orelse {
-        free(entries.ptr);
+        free(data);
         free(slots.ptr);
         return null;
     })[0];
     m.* = .{
-        .entries = entries.ptr,
+        .data = @ptrCast(data),
         .cap = count,
         .slots = slots,
         .key_is_str = key_is_str != 0,
-        .key_size = @intCast(@max(key_size, 1)),
-        .val_size = @intCast(@max(val_size, 1)),
+        .key_size = key_bytes,
+        .val_size = val_bytes,
     };
     m.live.link();
     return m;
@@ -1118,7 +1147,7 @@ export fn __vex_map_insert(map: ?*Map, key_ptr: ?[*]const u8, val: ?[*]const u8)
     const hash = m.hashOf(key);
     var slot = m.slotOf(key, hash);
     if (slot.pos != 0) {
-        @memcpy(m.value(m.entries[slot.pos - 1]), src);
+        @memcpy(m.value(slot.pos - 1), src);
         return 0;
     }
     // `Slot.pos` เป็น `u32`
@@ -1127,11 +1156,14 @@ export fn __vex_map_insert(map: ?*Map, key_ptr: ?[*]const u8, val: ?[*]const u8)
         if (!m.expand()) return 1;
         slot = m.slotOf(key, hash);
     }
-    const size = std.math.add(usize, m.val_size, key.len) catch return 1;
-    const entry: Map.Entry = .{ .ptr = (alloc(u8, size) orelse return 1).ptr, .key_len = key.len, .hash = hash };
-    @memcpy(m.value(entry), src);
-    @memcpy(entry.ptr[m.val_size..][0..key.len], key);
-    m.entries[m.len] = entry;
+    if (m.key_is_str) {
+        const copy = alloc(u8, key.len) orelse return 1;
+        @memcpy(copy, key);
+        m.strKey(m.len).* = .{ .ptr = @intFromPtr(copy.ptr), .len = key.len, .hash = hash };
+    } else {
+        @memcpy(m.storedKey(m.len), key);
+    }
+    @memcpy(m.value(m.len), src);
     m.len += 1;
     slot.* = .{ .pos = @intCast(m.len), .tag = @truncate(hash >> 32) };
     return 0;
@@ -1142,7 +1174,7 @@ export fn __vex_map_get(map: ?*const Map, key: ?[*]const u8, out: ?[*]u8) u8 {
         const bytes = m.keyBytes(k);
         const slot = m.slotOf(bytes, m.hashOf(bytes));
         if (slot.pos != 0) {
-            @memcpy(dst, m.value(m.entries[slot.pos - 1]));
+            @memcpy(dst, m.value(slot.pos - 1));
             return 0;
         }
     };
