@@ -1,8 +1,8 @@
-//! ฝั่ง Rust ของ runtime สำหรับ `cranelift-jit`: รับรายงานจาก `rt/vexrt.zig` และส่วนที่ยังไม่ย้าย (`D-039`)
+//! ฝั่ง Rust ของ runtime สำหรับ `cranelift-jit`: เริ่มรอบและรับรายงานจาก `rt/vexrt.zig` (`D-039`)
 //!
 //! เก็บรายงานไว้ใน `thread_local!` แล้วให้โค้ด JIT return ออกมาเอง จึงไม่ unwind ข้ามเฟรม JIT
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ffi::c_void;
 use vex_diag::{Diagnostic, Severity, Span};
 
@@ -30,11 +30,6 @@ pub struct ExecutionTrace {
 thread_local! {
     static LAST_PANIC: RefCell<Option<Diagnostic>> = const { RefCell::new(None) };
     static LAST_TEST_FAILURE: RefCell<Option<TestFailure>> = const { RefCell::new(None) };
-    static ALLOCATED_STRS: RefCell<Vec<Box<[u8]>>> = const { RefCell::new(Vec::new()) };
-    static ALLOCATED_SLICE_BUFS: RefCell<Vec<Box<[u64]>>> = const { RefCell::new(Vec::new()) };
-    static VIRTUAL_CLOCK_MODE: Cell<bool> = const { Cell::new(false) };
-    static VIRTUAL_CLOCK_MS: Cell<u64> = const { Cell::new(0) };
-    static IN_TEST_RUNNER: Cell<bool> = const { Cell::new(false) };
 }
 
 /// ข้อมูลความล้มเหลวของเทสต์จาก `t.Fail(msg)` หรือ `t.Assert(cond, msg)`
@@ -51,12 +46,53 @@ pub(crate) fn take_test_failure() -> Option<TestFailure> {
 }
 
 /// เริ่มรอบใหม่: ล้างรายงานและ trace ของรอบก่อน แล้วให้ `vexrt.zig` ส่งรายงานมาที่เธรดนี้
-pub(crate) fn begin_run(trace_arena: bool) {
+///
+/// `testing` ใช้นาฬิกาจำลองและห้าม `os.exit`
+pub(crate) fn begin_run(trace_arena: bool, testing: bool) {
     LAST_PANIC.with(|slot| *slot.borrow_mut() = None);
     LAST_TEST_FAILURE.with(|slot| *slot.borrow_mut() = None);
     // SAFETY: เปลี่ยนเฉพาะสถานะของเธรดนี้ และ `receive_report` อยู่ตลอดโปรแกรม
     // ภาษาไม่มีผลเพราะตัวรับได้ข้อความทั้งสองภาษา
-    unsafe { __vex_rt_begin(Some(receive_report), 0, u8::from(trace_arena)) };
+    unsafe {
+        __vex_rt_begin(
+            Some(receive_report),
+            0,
+            u8::from(trace_arena),
+            u8::from(testing),
+        )
+    };
+}
+
+/// ค่าของ `os.args()` ในรอบนี้; ต้องอยู่จนกว่าจะเรียก `end_run`
+pub(crate) struct ProgramArgs<'a> {
+    list: Vec<Str>,
+    text: std::marker::PhantomData<&'a str>,
+}
+
+impl<'a> ProgramArgs<'a> {
+    pub(crate) fn new(args: impl Iterator<Item = &'a str>) -> Self {
+        let list = args
+            .map(|arg| Str {
+                ptr: arg.as_ptr(),
+                len: arg.len() as u64,
+            })
+            .collect();
+        Self {
+            list,
+            text: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn install(&mut self) {
+        // SAFETY: ผู้เรียกเก็บ `self` ไว้จน `end_run` ล้างตัวชี้นี้
+        unsafe { __vex_rt_set_args(self.list.as_mut_ptr(), self.list.len() as u64) };
+    }
+}
+
+/// คืนหน่วยความจำของรอบนี้; เรียกหลังฟังก์ชันของ Vex คืนค่าแล้วเท่านั้น
+pub(crate) fn end_run() {
+    // SAFETY: ไม่มีโค้ด JIT ใช้หน่วยความจำนี้อยู่แล้ว
+    unsafe { __vex_rt_cleanup() };
 }
 
 /// จดรายงานแรกของรอบไว้; รายงานหลังจากนั้นเป็นผลพวงของรายงานแรก
@@ -77,16 +113,16 @@ extern "C" fn receive_report(report: *const Report) {
         });
         return;
     }
-    let unhandled = r.kind == REPORT_UNHANDLED_ERR;
     let (code, kind) = match code {
-        _ if unhandled => ("E0910", "unhandled_result_err"),
+        _ if r.kind == REPORT_UNHANDLED_ERR => ("E0910", "unhandled_result_err"),
+        _ if r.kind == REPORT_FORBIDDEN_EXIT => ("E0910", "forbidden_os_exit_in_test"),
         "E0911" => ("E0911", "stale_slotmap_handle"),
         "E0214" => ("E0214", "contract_violation"),
         "E0912" => ("E0912", "slice_bounds"),
         "E0913" => ("E0913", "division_by_zero"),
         _ => ("E0910", "runtime_panic"),
     };
-    let span = (!unhandled).then(|| Span {
+    let span = (r.kind == REPORT_PANIC).then(|| Span {
         file: file.to_string(),
         line: r.line,
         col: r.col,
@@ -174,32 +210,6 @@ unsafe fn slice_str<'a>(ptr: *const u8, len: u64) -> &'a str {
     std::str::from_utf8(bytes).unwrap_or("<invalid-utf8>")
 }
 
-/// ตั้งโหมด virtual clock สำหรับ `std/clock` ใน test runner (`D-022`)
-pub(crate) fn set_virtual_clock(enabled: bool) {
-    VIRTUAL_CLOCK_MODE.with(|c| c.set(enabled));
-    VIRTUAL_CLOCK_MS.with(|c| c.set(0));
-}
-
-/// ตั้งโหมด test runner เพื่อบล็อก `os.exit` ไม่ให้ปิดกระบวนการ `vex test` (`BUG-009`)
-pub(crate) fn set_test_runner_mode(enabled: bool) {
-    IN_TEST_RUNNER.with(|c| c.set(enabled));
-}
-
-/// เก็บ buffer สตริง owned ที่สร้างจาก stdlib (`text.nfc`, `io.read_line`, `os.getenv`, `os.args`)
-fn leak_owned_str(s: String) -> (*const u8, u64) {
-    let boxed: Box<[u8]> = s.into_bytes().into_boxed_slice();
-    let ptr = boxed.as_ptr();
-    let len = boxed.len() as u64;
-    ALLOCATED_STRS.with(|pool| pool.borrow_mut().push(boxed));
-    (ptr, len)
-}
-
-/// ล้าง buffer สตริง/slice ของ stdlib หลังจบการรัน JIT
-pub(crate) fn cleanup_std_allocations() {
-    ALLOCATED_STRS.with(|pool| pool.borrow_mut().clear());
-    ALLOCATED_SLICE_BUFS.with(|pool| pool.borrow_mut().clear());
-}
-
 // --- runtime ภาษา Zig (`rt/vexrt.zig`, `D-039`) ---
 
 /// ไลบรารีที่ `build.rs` คอมไพล์ไว้
@@ -221,7 +231,7 @@ impl Str {
     }
 }
 
-/// ตรงกับ `Report` ใน `vexrt.zig`; `kind` 0 คือ panic
+/// ตรงกับ `Report` ใน `vexrt.zig`
 #[repr(C)]
 pub(crate) struct Report {
     code: Str,
@@ -234,8 +244,10 @@ pub(crate) struct Report {
     col: u32,
     kind: u32,
 }
+const REPORT_PANIC: u32 = 0;
 const REPORT_UNHANDLED_ERR: u32 = 1;
 const REPORT_TEST_FAILURE: u32 = 2;
+const REPORT_FORBIDDEN_EXIT: u32 = 3;
 
 /// ตรงกับ `TraceEvent` ใน `vexrt.zig`
 #[repr(C)]
@@ -254,9 +266,9 @@ unsafe extern "C" {
         on_report: Option<extern "C" fn(*const Report)>,
         use_thai: u8,
         trace_arena: u8,
+        testing: u8,
     );
-    /// ให้โค้ด JIT หยุดโดยไม่มีรายงานจาก `vexrt.zig`
-    fn __vex_rt_stop();
+    fn __vex_rt_set_args(args: *mut Str, len: u64);
     fn __vex_rt_err_trace(out: *mut c_void, emit: extern "C" fn(*mut c_void, *const u8, u64));
     fn __vex_rt_trace_at(i: u64) -> *const TraceEvent;
     fn __vex_rt_trace_dropped() -> u64;
@@ -324,6 +336,22 @@ unsafe extern "C" {
         out_p: *mut *const u8,
         out_l: *mut u64,
     ) -> u8;
+    pub(crate) fn __vex_io_read_line(out_p: *mut *const u8, out_l: *mut u64) -> u8;
+    pub(crate) fn __vex_os_args(out_p: *mut *mut Str, out_l: *mut u64) -> u8;
+    pub(crate) fn __vex_os_getenv(
+        key: *const u8,
+        key_len: u64,
+        out_p: *mut *const u8,
+        out_l: *mut u64,
+    ) -> u8;
+    pub(crate) fn __vex_os_exit(code: i32);
+    pub(crate) fn __vex_clock_now_ms() -> u64;
+    pub(crate) fn __vex_net_tcp_connect(
+        addr: *const u8,
+        addr_len: u64,
+        out_p: *mut *const u8,
+        out_l: *mut u64,
+    ) -> i32;
     pub(crate) fn __vex_vec_new(cap: u64, size: u64, align: u64) -> *mut u8;
     pub(crate) fn __vex_vec_push(vec: *mut u8, val: *const u8) -> u8;
     pub(crate) fn __vex_vec_get(vec: *const u8, idx: u64, out: *mut u8) -> u8;
@@ -499,182 +527,6 @@ unsafe extern "C" {
         ty: *const u8,
         ty_len: u64,
     );
-}
-
-// --- std/io (`D-022`) ---
-
-pub(crate) extern "C" fn vex_io_read_line_jit(out_ptr: *mut *const u8, out_len: *mut u64) -> u8 {
-    let mut buf = String::new();
-    match std::io::stdin().read_line(&mut buf) {
-        Ok(0) => {
-            let (p, l) = leak_owned_str("eof".to_string());
-            // SAFETY: caller ส่ง out pointers ที่เขียนได้
-            unsafe {
-                if !out_ptr.is_null() {
-                    *out_ptr = p;
-                }
-                if !out_len.is_null() {
-                    *out_len = l;
-                }
-            }
-            1
-        }
-        Ok(_) => {
-            if buf.ends_with('\n') {
-                let _ = buf.pop();
-                if buf.ends_with('\r') {
-                    let _ = buf.pop();
-                }
-            }
-            let (p, l) = leak_owned_str(buf);
-            // SAFETY: caller ส่ง out pointers ที่เขียนได้
-            unsafe {
-                if !out_ptr.is_null() {
-                    *out_ptr = p;
-                }
-                if !out_len.is_null() {
-                    *out_len = l;
-                }
-            }
-            0
-        }
-        Err(err) => {
-            let (p, l) = leak_owned_str(format!("io error: {err}"));
-            // SAFETY: caller ส่ง out pointers ที่เขียนได้
-            unsafe {
-                if !out_ptr.is_null() {
-                    *out_ptr = p;
-                }
-                if !out_len.is_null() {
-                    *out_len = l;
-                }
-            }
-            1
-        }
-    }
-}
-
-// --- std/os, std/clock, std/net (`D-022`) ---
-
-pub(crate) extern "C" fn vex_os_args_jit(out_ptr: *mut *const u8, out_len: *mut u64) {
-    let args: Vec<String> = std::env::args().collect();
-    let mut raw_pairs: Vec<u64> = Vec::with_capacity(args.len() * 2);
-    for a in args {
-        let (p, l) = leak_owned_str(a);
-        raw_pairs.push(p as usize as u64);
-        raw_pairs.push(l);
-    }
-    let count = (raw_pairs.len() / 2) as u64;
-    let boxed = raw_pairs.into_boxed_slice();
-    let ptr = boxed.as_ptr().cast::<u8>();
-    ALLOCATED_SLICE_BUFS.with(|pool| pool.borrow_mut().push(boxed));
-    // SAFETY: caller ส่ง out pointers ที่เขียนได้
-    unsafe {
-        if !out_ptr.is_null() {
-            *out_ptr = ptr;
-        }
-        if !out_len.is_null() {
-            *out_len = count;
-        }
-    }
-}
-
-pub(crate) extern "C" fn vex_os_getenv_jit(
-    key_ptr: *const u8,
-    key_len: u64,
-    out_ptr: *mut *const u8,
-    out_len: *mut u64,
-) -> u8 {
-    // SAFETY: key_ptr/key_len มาจาก `str` ที่ยังมีชีวิตในโค้ด JIT
-    let key = unsafe { slice_str(key_ptr, key_len) };
-    match std::env::var(key) {
-        Ok(val) => {
-            let (p, l) = leak_owned_str(val);
-            // SAFETY: caller ส่ง out pointers ที่เขียนได้
-            unsafe {
-                if !out_ptr.is_null() {
-                    *out_ptr = p;
-                }
-                if !out_len.is_null() {
-                    *out_len = l;
-                }
-            }
-            0
-        }
-        Err(_) => {
-            let (p, l) = leak_owned_str(format!("env var `{key}` not set"));
-            // SAFETY: caller ส่ง out pointers ที่เขียนได้
-            unsafe {
-                if !out_ptr.is_null() {
-                    *out_ptr = p;
-                }
-                if !out_len.is_null() {
-                    *out_len = l;
-                }
-            }
-            1
-        }
-    }
-}
-
-pub(crate) extern "C" fn vex_os_exit_jit(code: i32) {
-    if IN_TEST_RUNNER.with(Cell::get) {
-        LAST_PANIC.with(|slot| {
-            let mut guard = slot.borrow_mut();
-            if guard.is_none() {
-                *guard = Some(Diagnostic {
-                    code: "E0910",
-                    kind: "forbidden_os_exit_in_test",
-                    severity: Severity::Error,
-                    span: None,
-                    message_en: format!("`os.exit({code})` is forbidden inside `vex test`"),
-                    message_th: format!("ไม่อนุญาตให้เรียก `os.exit({code})` ภายใน `vex test`"),
-                    suggested_edits: Vec::new(),
-                });
-            }
-        });
-        // SAFETY: เปลี่ยนเฉพาะสถานะของเธรดนี้
-        unsafe { __vex_rt_stop() };
-        return;
-    }
-    cleanup_std_allocations();
-    // SAFETY: โปรเซสกำลังจบ จึงไม่กลับไปรันโค้ด JIT ที่ใช้หน่วยความจำนี้อีก
-    unsafe { __vex_rt_cleanup() };
-    std::process::exit(code);
-}
-
-pub(crate) extern "C" fn vex_clock_now_ms_jit() -> u64 {
-    if VIRTUAL_CLOCK_MODE.with(Cell::get) {
-        return VIRTUAL_CLOCK_MS.with(|c| {
-            let cur = c.get();
-            c.set(cur.saturating_add(1));
-            cur
-        });
-    }
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
-pub(crate) extern "C" fn vex_net_tcp_connect_jit(
-    _addr_ptr: *const u8,
-    _addr_len: u64,
-    out_err_ptr: *mut *const u8,
-    out_err_len: *mut u64,
-) -> i32 {
-    // fail-closed: เปิด capability `net` แล้วแต่ runtime ไม่อนุญาต outbound socket ใน Phase 3 (`D-022`)
-    let (p, l) = leak_owned_str("network disabled in safe runtime".to_string());
-    // SAFETY: caller ส่ง out pointers ที่เขียนได้
-    unsafe {
-        if !out_err_ptr.is_null() {
-            *out_err_ptr = p;
-        }
-        if !out_err_len.is_null() {
-            *out_err_len = l;
-        }
-    }
-    -1
 }
 
 /// ตัวเรียกแบบปลอดภัยสำหรับเทสต์ใน `text_runtime`

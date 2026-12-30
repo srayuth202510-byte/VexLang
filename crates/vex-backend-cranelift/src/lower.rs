@@ -806,10 +806,6 @@ fn declare_runtime_helpers<M: Module>(
     out_pair_ret_u8_sig.params.push(AbiParam::new(ptr_ty));
     out_pair_ret_u8_sig.returns.push(AbiParam::new(types::I8));
 
-    let mut out_pair_void_sig = module.make_signature();
-    out_pair_void_sig.params.push(AbiParam::new(ptr_ty));
-    out_pair_void_sig.params.push(AbiParam::new(ptr_ty));
-
     let mut str_out_pair_u8_sig = module.make_signature();
     str_out_pair_u8_sig.params.push(AbiParam::new(ptr_ty));
     str_out_pair_u8_sig.params.push(AbiParam::new(types::I64));
@@ -940,7 +936,7 @@ fn declare_runtime_helpers<M: Module>(
         io_println: decl(module, "__vex_io_println", &str_void)?,
         io_eprint: decl(module, "__vex_io_eprint", &str_void)?,
         io_read_line: decl(module, "__vex_io_read_line", &out_pair_ret_u8_sig)?,
-        os_args: decl(module, "__vex_os_args", &out_pair_void_sig)?,
+        os_args: decl(module, "__vex_os_args", &out_pair_ret_u8_sig)?,
         os_getenv: decl(module, "__vex_os_getenv", &str_out_pair_u8_sig)?,
         os_exit: decl(module, "__vex_os_exit", &exit_sig)?,
         clock_now_ms: decl(module, "__vex_clock_now_ms", &clock_sig)?,
@@ -2801,7 +2797,22 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                         let f = self
                             .module
                             .declare_func_in_func(self.rt.os_args, self.builder.func);
-                        let _ = self.builder.ins().call(f, &[base, len_ptr]);
+                        let call = self.builder.ins().call(f, &[base, len_ptr]);
+                        let status = self.builder.inst_results(call)[0];
+                        let no_memory = self.builder.ins().icmp_imm(IntCC::Equal, status, 1);
+                        self.emit_check_or_continue(
+                            no_memory,
+                            "out of memory",
+                            "หน่วยความจำไม่พอ",
+                            &inst.span,
+                        )?;
+                        let bad_text = self.builder.ins().icmp_imm(IntCC::Equal, status, 2);
+                        self.emit_check_or_continue(
+                            bad_text,
+                            "command-line argument is not valid UTF-8",
+                            "อาร์กิวเมนต์ของโปรแกรมไม่ใช่ UTF-8 ที่ถูกต้อง",
+                            &inst.span,
+                        )?;
                         let out_p = self
                             .builder
                             .ins()

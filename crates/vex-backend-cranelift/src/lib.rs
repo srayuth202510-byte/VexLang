@@ -61,6 +61,16 @@ pub fn run_jit_with_trace(
     jit::run_jit_with_trace(ir, trace_arena, collect_trace)
 }
 
+/// เหมือน `run_jit_with_trace` โดย `os.args()` คือไฟล์ต้นทางตามด้วย `program_args`
+pub fn run_jit_with_args(
+    ir: &IrModule<Verified>,
+    program_args: &[String],
+    trace_arena: bool,
+    collect_trace: bool,
+) -> Result<(i32, Option<ExecutionTrace>), Box<Diagnostic>> {
+    jit::run_jit_with_args(ir, program_args, trace_arena, collect_trace)
+}
+
 /// คอมไพล์ `IrModule<Verified>` ในหน่วยความจำด้วย `cranelift-jit` พร้อมตัวเลือก `--trace-arena`
 ///
 /// เมื่อ `trace_arena` เป็น `true` จะพิมพ์เฉพาะ metadata JSON ของ `@arena` ออก `stderr` (ห้าม log payload ตาม `INH-002`)
@@ -97,7 +107,7 @@ pub fn compile_object(ir: &IrModule<Verified>) -> Result<Vec<u8>, Box<Diagnostic
 
 /// คอมไพล์ `IrModule<Verified>` และ link เป็น native executable ที่ `output_path`
 ///
-/// ใช้ `cc` link ไฟล์ `.o` ร่วมกับ runtime ภาษา Zig (`D-039`) และ C99 shim ของส่วนที่ยังไม่ย้าย
+/// ใช้ `cc` link ไฟล์ `.o` ร่วมกับ runtime ภาษา Zig (`D-039`) และ `main` ภาษา C
 pub fn build_executable(
     ir: &IrModule<Verified>,
     output_path: &Path,

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 use vex_backend_cranelift::{
-    ExecutionTrace, build_executable, run_jit_test_fn_with_trace, run_jit_with_trace,
+    ExecutionTrace, build_executable, run_jit_test_fn_with_trace, run_jit_with_args,
 };
 use vex_diag::{
     Diagnostic, DiagnosticsReport, Lang, Severity, escape_json_str, explain_code,
@@ -69,6 +69,8 @@ impl Command {
 struct CliArgs {
     command: Command,
     inputs: Vec<String>,
+    /// สิ่งที่อยู่หลัง `--` ของ `vex run`
+    program_args: Vec<String>,
     output: Option<String>,
     filter: Option<String>,
     release: bool,
@@ -94,7 +96,7 @@ fn usage_text() -> &'static str {
      Commands:\n\
        check <file>      Type-check and verify IR\n\
        build <file>      Build a native binary (cranelift-object + cc; skips *_test.vex)\n\
-       run <file>        Execute via cranelift-jit\n\
+       run <file>        Execute via cranelift-jit; `-- <args>` go to the program\n\
        test [path]       Run *_test.vex suites with Positive Evidence (E0920 on 0 ran)\n\
        guide [topic]     Show built-in Vex language guide (en/th, text/json)\n\
        explain <code>    Explain a Vex error code with examples (en/th)\n\
@@ -140,6 +142,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
         return Ok(CliArgs {
             command: Command::Help,
             inputs: Vec::new(),
+            program_args: Vec::new(),
             output: None,
             filter: None,
             release: false,
@@ -156,6 +159,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
 
     let mut command: Option<Command> = None;
     let mut inputs: Vec<String> = Vec::new();
+    let mut program_args: Vec<String> = Vec::new();
     let mut output: Option<String> = None;
     let mut filter: Option<String> = None;
     let mut release = false;
@@ -174,6 +178,10 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
+            "--" if command == Some(Command::Run) => {
+                program_args = args[i + 1..].to_vec();
+                break;
+            }
             "-h" | "--help" => show_help = true,
             "-V" | "--version" => show_version = true,
             "--release" => release = true,
@@ -316,6 +324,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
     Ok(CliArgs {
         command: resolved,
         inputs,
+        program_args,
         output,
         filter,
         release,
@@ -519,7 +528,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     }
                 };
             }
-            match run_jit_with_trace(&ir, parsed.trace_arena, parsed.trace) {
+            match run_jit_with_args(&ir, &parsed.program_args, parsed.trace_arena, parsed.trace) {
                 Ok((code, trace_opt)) => {
                     if let Some(ref tr) = trace_opt {
                         eprintln!("{{\"trace\":{}}}", format_exec_trace_json(tr));

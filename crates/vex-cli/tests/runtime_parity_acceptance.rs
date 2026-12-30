@@ -1,6 +1,6 @@
 //! `D-039` ข้อ 4: `vex run` กับโปรแกรมจาก `vex build` ต้องให้ stdout, stderr และ exit code ตรงกันทุกไบต์
 //!
-//! runtime ยังมีสองชุดจนกว่าจะย้ายไป Zig ครบ เทสต์นี้จึงเป็นด่านที่บอกว่าชุดไหนเพี้ยน
+//! ทั้งสองทางใช้ `rt/vexrt.zig` ชุดเดียว เทสต์นี้กันไม่ให้โค้ดที่คอมไพล์หรือตัวรับรายงานทำให้ผลเพี้ยนอีก
 //! ทุกฟังก์ชันที่ `lower.rs` ประกาศต้องอยู่ใน `calls` ของกรณีใดกรณีหนึ่ง หรืออยู่ใน `NOT_COMPARED` พร้อมเหตุผล
 
 use std::collections::BTreeSet;
@@ -222,13 +222,8 @@ fn check(group: &str, cases: &[Case]) {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// กรณีที่สองทางยังต่างกันจริง (`BUG-033`); เมื่อแก้แล้วเทสต์จะเตือนให้ลบแถวออก
-const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
-    ("read_final_cr", "`run` ไม่ตัด `\\r` ท้ายไฟล์ที่ไม่มี `\\n`"),
-    ("read_invalid", "ข้อความ error คนละแบบ"),
-    ("getenv_missing", "ข้อความ error คนละแบบ"),
-    ("args", "`run` ได้อาร์กิวเมนต์ของคำสั่ง `vex` เอง"),
-];
+/// กรณีที่สองทางยังต่างกันจริง พร้อมเหตุผล; เมื่อแก้แล้วเทสต์จะเตือนให้ลบแถวออก
+const KNOWN_DIFFERENCES: &[(&str, &str)] = &[];
 
 /// ฟังก์ชันที่เทียบกันไม่ได้ พร้อมเหตุผล
 const NOT_COMPARED: &[(&str, &str)] = &[
@@ -721,6 +716,11 @@ const SYSTEM: &[Case] = &[
         &["os_getenv"],
         "show(os.getenv(\"VEX_PARITY_MISSING\"))",
     ),
+    case(
+        "getenv_odd_names",
+        &["os_getenv"],
+        "show(os.getenv(\"\"))\nshow(os.getenv(\"VEX_PARITY_SET\\0x\"))\nshow(os.getenv(\"VEX_PARITY_SET=\"))",
+    ),
     case("exit", &["os_exit"], "io.print(\"bye\")\nos.exit(7)"),
     case("exit_wraps", &["os_exit"], "os.exit(-1)"),
     case("args", &["os_args"], "io.println(os.args().len)"),
@@ -793,6 +793,91 @@ fn thai_spec_programs_match() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(traces >= 2, "expected several error traces, saw {traces}");
+}
+
+/// เทียบบรรทัดหลังชื่อโปรแกรมของ `os.args()`
+#[test]
+fn program_arguments_match() {
+    let dir = TempDir::new("args");
+    let src = "package main\nuse std/io\nuse std/os\nfunc main() i32 {\n    a := os.args()\n    for var i usize = 0; i < a.len; i += 1 {\n        io.println(a[i])\n    }\n    a[0] = \"changed\"\n    io.println(os.args()[0])\n    return 0\n}\n";
+    must(std::fs::write(dir.0.join("args.vex"), src), "write");
+    let vex = env!("CARGO_BIN_EXE_vex");
+    let built = must(
+        Command::new(vex)
+            .args(["build", "args.vex", "-o", "args"])
+            .current_dir(&dir.0)
+            .output(),
+        "vex build",
+    );
+    assert!(built.status.success(), "{built:?}");
+
+    let args = ["สวัสดี", "two words", "", "--lang=th", "--", "-h"];
+    let tail = "สวัสดี\ntwo words\n\n--lang=th\n--\n-h\nchanged\n";
+    let run = observe(
+        Command::new(vex)
+            .args(["run", "args.vex", "--"])
+            .args(args)
+            .current_dir(&dir.0),
+        b"",
+    );
+    let native = observe(Command::new("./args").args(args).current_dir(&dir.0), b"");
+    for (seen, program) in [(&run, "args.vex\n"), (&native, "./args\n")] {
+        assert_eq!(seen.stdout, format!("{program}{tail}"), "{seen:?}");
+        assert_eq!((seen.stderr.as_str(), seen.code), ("", Some(0)));
+    }
+
+    // ไม่มี `--` ยังเป็นอาร์กิวเมนต์เกิน และคำสั่งอื่นไม่รับ `--`
+    for wrong in [["run", "args.vex", "extra"], ["check", "args.vex", "--"]] {
+        let out = observe(Command::new(vex).args(wrong).current_dir(&dir.0), b"");
+        assert_eq!(out.code, Some(64), "{out:?}");
+        assert!(out.stderr.contains("E0001"), "{out:?}");
+    }
+}
+
+/// ข้อมูลที่ไม่ใช่ UTF-8 จากระบบห้ามกลายเป็น `str`
+#[cfg(unix)]
+#[test]
+fn invalid_utf8_from_the_system_is_rejected() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let bad = OsStr::from_bytes(b"\xFF");
+    let dir = TempDir::new("invalid");
+    let file = Path::new("system.vex");
+    let body = "if os.args().len > 0 {\nshow(os.getenv(\"VEX_PARITY_BAD\"))\n}";
+    let src = format!("{PRELUDE}\nfunc main() i32 {{\n{body}\nreturn 0\n}}\n");
+    must(std::fs::write(dir.0.join(file), src), "write");
+    let (run, native) = both(&dir.0, file, case("system", &[], ""));
+    assert_eq!(run, native);
+
+    let mut cmd = Command::new("./system.bin");
+    let seen = observe(cmd.current_dir(&dir.0).env("VEX_PARITY_BAD", bad), b"");
+    assert_eq!(seen.stdout, "err <invalid utf-8>\n");
+    let mut cmd = Command::new("./system.bin");
+    let seen = observe(cmd.current_dir(&dir.0).arg(bad), b"");
+    assert_eq!(seen.code, Some(1));
+    assert!(
+        seen.stderr.starts_with(
+            "error[E0910]: command-line argument is not valid UTF-8\n  --> system.vex:"
+        ),
+        "{seen:?}"
+    );
+}
+
+/// `std/io` ใช้ stdin/stdout ร่วมกับฟังก์ชันของ C ที่เรียกผ่าน `extern "C"`
+#[test]
+fn printing_keeps_order_with_c_functions() {
+    let dir = TempDir::new("c_order");
+    let file = Path::new("order.vex");
+    let src = "package main\nuse std/io\nextern \"C\" {\n    func puts(s *const u8) i32\n    func getchar() i32\n}\nfunc c_puts(s str) {\n    unsafe {\n        _ = puts(s.ptr)\n    }\n}\nfunc main() i32 {\n    c_puts(\"1\")\n    io.println(\"2\")\n    c_puts(\"3\")\n    io.print(\"4\\n\")\n    c_puts(\"5\")\n    io.print(6, \"\\n\")\n    match io.read_line() {\n        Ok(s) { io.println(s) }\n        Err(e) { io.println(e) }\n    }\n    unsafe {\n        io.println(getchar())\n    }\n    match io.read_line() {\n        Ok(s) { io.println(s) }\n        Err(e) { io.println(e) }\n    }\n    c_puts(\"7\")\n    return 0\n}\n";
+    must(std::fs::write(dir.0.join(file), src), "write");
+    let (run, native) = both(
+        &dir.0,
+        file,
+        case("order", &[], "").stdin(b"first\nAsecond\n"),
+    );
+    assert_eq!(run, native);
+    assert_eq!(run.stdout, "1\n2\n3\n4\n5\n6\nfirst\n65\nsecond\n7\n");
 }
 
 /// จองไม่ได้ต้องจบด้วย `E0910` ที่ชี้บรรทัด ไม่ใช่ panic ภายในของ Rust (`BUG-033`)

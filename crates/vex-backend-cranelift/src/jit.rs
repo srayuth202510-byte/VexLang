@@ -107,18 +107,18 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
     builder.symbol("__vex_io_eprint", runtime::__vex_io_eprint as *const u8);
     builder.symbol(
         "__vex_io_read_line",
-        runtime::vex_io_read_line_jit as *const u8,
+        runtime::__vex_io_read_line as *const u8,
     );
-    builder.symbol("__vex_os_args", runtime::vex_os_args_jit as *const u8);
-    builder.symbol("__vex_os_getenv", runtime::vex_os_getenv_jit as *const u8);
-    builder.symbol("__vex_os_exit", runtime::vex_os_exit_jit as *const u8);
+    builder.symbol("__vex_os_args", runtime::__vex_os_args as *const u8);
+    builder.symbol("__vex_os_getenv", runtime::__vex_os_getenv as *const u8);
+    builder.symbol("__vex_os_exit", runtime::__vex_os_exit as *const u8);
     builder.symbol(
         "__vex_clock_now_ms",
-        runtime::vex_clock_now_ms_jit as *const u8,
+        runtime::__vex_clock_now_ms as *const u8,
     );
     builder.symbol(
         "__vex_net_tcp_connect",
-        runtime::vex_net_tcp_connect_jit as *const u8,
+        runtime::__vex_net_tcp_connect as *const u8,
     );
     builder.symbol("__vex_vec_new", runtime::__vex_vec_new as *const u8);
     builder.symbol("__vex_vec_push", runtime::__vex_vec_push as *const u8);
@@ -235,23 +235,20 @@ pub(crate) fn run_jit_test_fn_with_trace(
     })?;
 
     let code_ptr = module.get_finalized_function(entry_cl_id);
-    runtime::begin_run(trace_arena);
-    runtime::set_virtual_clock(true);
-    runtime::set_test_runner_mode(true);
+    runtime::begin_run(trace_arena, true);
+    let mut args = runtime::ProgramArgs::new(std::iter::once(ir.span().file.as_str()));
+    args.install();
     // SAFETY: `__vex_test_entry` มีลายเซ็น `() -> i32`, finalize สำเร็จแล้ว และ `module` ยังมีชีวิตอยู่
     let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
     let exit_code = entry();
-    runtime::set_test_runner_mode(false);
     // SAFETY invariant: ต้อง snapshot trace ก่อน `module` ถูก drop เพื่อให้ rodata pointers ยังมีชีวิต
     let trace = if collect_trace {
         Some(runtime::snapshot_exec_trace())
     } else {
         None
     };
-    runtime::set_virtual_clock(false);
-    runtime::cleanup_std_allocations();
-    // SAFETY: ฟังก์ชันของ Vex คืนค่าแล้ว จึงไม่มีโค้ด JIT ใช้หน่วยความจำนี้อยู่
-    unsafe { runtime::__vex_rt_cleanup() };
+    runtime::end_run();
+    drop(args);
 
     if let Some(panic_diag) = runtime::take_panic() {
         return Ok(TestRunOutcome {
@@ -337,18 +334,21 @@ pub(crate) fn compile_jit_verify(ir: &IrModule<Verified>) -> Result<(), Box<Diag
     Ok(())
 }
 
-/// คอมไพล์และเรียก `main` ด้วย `cranelift-jit` พร้อมตัวเลือก `--trace-arena` และ `--trace`
-pub(crate) fn run_jit_with_trace(
+/// คอมไพล์และเรียก `main` โดย `os.args()` คือไฟล์ต้นทางตามด้วย `program_args`
+pub(crate) fn run_jit_with_args(
     ir: &IrModule<Verified>,
+    program_args: &[String],
     trace_arena: bool,
     collect_trace: bool,
 ) -> Result<(i32, Option<runtime::ExecutionTrace>), Box<Diagnostic>> {
     let (module, entry_cl_id) = build_jit_module(ir)?;
     let code_ptr = module.get_finalized_function(entry_cl_id);
 
-    runtime::begin_run(trace_arena);
-    runtime::set_virtual_clock(false);
-    runtime::set_test_runner_mode(false);
+    runtime::begin_run(trace_arena, false);
+    let mut args = runtime::ProgramArgs::new(
+        std::iter::once(ir.span().file.as_str()).chain(program_args.iter().map(String::as_str)),
+    );
+    args.install();
     // SAFETY: `entry_cl_id` สร้างจาก `define_entry_wrapper` ที่มีลายเซ็น `() -> i32`
     // และ `module.finalize_definitions()` ผ่านสำเร็จแล้ว รวมถึง `module` ยังมีชีวิตตลอดการเรียก
     let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
@@ -359,14 +359,22 @@ pub(crate) fn run_jit_with_trace(
     } else {
         None
     };
-    runtime::cleanup_std_allocations();
-    // SAFETY: ฟังก์ชันของ Vex คืนค่าแล้ว จึงไม่มีโค้ด JIT ใช้หน่วยความจำนี้อยู่
-    unsafe { runtime::__vex_rt_cleanup() };
+    runtime::end_run();
+    drop(args);
 
     if let Some(panic_diag) = runtime::take_panic() {
         return Err(Box::new(panic_diag));
     }
     Ok((exit_code, trace))
+}
+
+/// คอมไพล์และเรียก `main` ด้วย `cranelift-jit` พร้อมตัวเลือก `--trace-arena` และ `--trace`
+pub(crate) fn run_jit_with_trace(
+    ir: &IrModule<Verified>,
+    trace_arena: bool,
+    collect_trace: bool,
+) -> Result<(i32, Option<runtime::ExecutionTrace>), Box<Diagnostic>> {
+    run_jit_with_args(ir, &[], trace_arena, collect_trace)
 }
 
 /// คอมไพล์และเรียก `main` ด้วย `cranelift-jit` พร้อมตัวเลือก `--trace-arena`

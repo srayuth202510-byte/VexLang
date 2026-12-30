@@ -9,8 +9,18 @@ extern fn calloc(count: usize, size: usize) ?*anyopaque;
 extern fn free(ptr: ?*anyopaque) void;
 extern fn write(fd: c_int, ptr: [*]const u8, len: usize) isize;
 extern fn exit(code: c_int) noreturn;
+extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+extern fn clock_gettime(clock: c_int, out: *std.c.timespec) c_int;
+extern fn getline(line: *?[*]u8, cap: *usize, stream: *File) isize;
+extern fn feof(stream: *File) c_int;
+extern fn fflush(stream: *File) c_int;
+/// `FILE` ของ C ใช้ร่วมกับโค้ดที่เรียกผ่าน `extern "C"` เพื่อให้ข้อมูลเข้าและออกเรียงตามลำดับ
+const File = opaque {};
+const is_mac = builtin.os.tag == .macos;
+const c_stdin = @extern(**File, .{ .name = if (is_mac) "__stdinp" else "stdin" });
+const c_stdout = @extern(**File, .{ .name = if (is_mac) "__stdoutp" else "stdout" });
 const errno = @extern(*const fn () callconv(.c) *c_int, .{
-    .name = if (builtin.os.tag == .macos) "__error" else "__errno_location",
+    .name = if (is_mac) "__error" else "__errno_location",
 });
 
 /// บั๊กใน runtime เอง (เกินขอบเขต, overflow) ต้องหยุดทันที (`P1`)
@@ -83,6 +93,8 @@ threadlocal var live: ?*Live = null;
 /// คืนหน่วยความจำของรอบนี้; สถานะ panic และ trace ยังอ่านได้จนกว่าจะเริ่มรอบใหม่
 export fn __vex_rt_cleanup() void {
     trace_arena = false;
+    testing = false;
+    args = null;
     while (live) |node| node.destroy(node);
     while (kept) |node| {
         kept = node.next;
@@ -117,7 +129,7 @@ const Report = extern struct {
     col: u32 = 0,
     kind: Kind,
 
-    const Kind = enum(u32) { panic, unhandled_err, test_failure };
+    const Kind = enum(u32) { panic, unhandled_err, test_failure, forbidden_exit };
 
     fn print(r: *const Report) void {
         var out: Out = .{ .fd = 2 };
@@ -152,19 +164,32 @@ threadlocal var receiver: ?Receiver = null;
 threadlocal var stopped = false;
 threadlocal var thai = false;
 threadlocal var trace_arena = false;
+/// `vex test`: นาฬิกาเดินทีละ 1 จาก 0 และห้าม `os.exit` (`D-022`, `BUG-009`)
+threadlocal var testing = false;
+threadlocal var virtual_ms: u64 = 0;
 
 /// เริ่มรอบใหม่ของเธรดนี้
-export fn __vex_rt_begin(on_report: ?Receiver, use_thai: u8, arena_events: u8) void {
+export fn __vex_rt_begin(on_report: ?Receiver, use_thai: u8, arena_events: u8, in_test: u8) void {
     receiver = on_report;
     thai = use_thai != 0;
     trace_arena = arena_events != 0;
+    testing = in_test != 0;
+    virtual_ms = 0;
     stopped = false;
     err_trace = .{};
     exec_trace.clear();
 }
-/// ให้โค้ดที่คอมไพล์หยุดโดยไม่มีรายงานจากที่นี่ เช่น `os.exit` ใน `vex test`
-export fn __vex_rt_stop() void {
-    stopped = true;
+/// `main` ของโปรแกรมจาก `vex build`; `VEX_LANG` ชนะภาษาที่เลือกตอน build
+export fn __vex_rt_main(argc: c_int, argv: [*]const [*:0]const u8, build_thai: u8, entry: *const fn () callconv(.c) i32) c_int {
+    var use_thai = build_thai;
+    if (getenv("VEX_LANG")) |lang| {
+        if (std.mem.eql(u8, std.mem.span(lang), "th")) use_thai = 1;
+        if (std.mem.eql(u8, std.mem.span(lang), "en")) use_thai = 0;
+    }
+    const events = if (getenv("VEX_TRACE_ARENA")) |on| std.mem.eql(u8, std.mem.span(on), "1") else false;
+    __vex_rt_begin(null, use_thai, @intFromBool(events), 0);
+    raw_args = argv[0..@intCast(@max(argc, 0))];
+    return entry();
 }
 export fn __vex_panicked() u8 {
     return @intFromBool(stopped);
@@ -799,14 +824,23 @@ fn formatFloat(out: *Scalar, val: f64, single: bool) void {
     out.put(".0");
 }
 
+/// สิ่งที่ `puts`/`printf` ของ C ค้างไว้ต้องออกก่อน
+fn syncStdout() void {
+    _ = fflush(c_stdout.*);
+}
+
 export fn __vex_io_print_scalar(bits: u64, kind: u8, to_stderr: u8) void {
     const value = formatScalar(bits, kind);
-    writeAll(if (to_stderr != 0) 2 else 1, value.text());
+    if (to_stderr != 0) return writeAll(2, value.text());
+    syncStdout();
+    writeAll(1, value.text());
 }
 export fn __vex_io_print(p: ?[*]const u8, len: u64) void {
+    syncStdout();
     writeAll(1, view(p, len));
 }
 export fn __vex_io_println(p: ?[*]const u8, len: u64) void {
+    syncStdout();
     var out: Out = .{ .fd = 1 };
     out.put(view(p, len));
     out.put("\n");
@@ -1223,4 +1257,130 @@ export fn __vex_slotmap_len(map: ?*const SlotMap) u64 {
 }
 export fn __vex_slotmap_free(map: ?*SlotMap) void {
     if (map) |sm| SlotMap.destroy(&sm.live);
+}
+
+// --- io.read_line, std/os, std/clock, std/net (`D-022`) ---
+// ข้อความ error เป็นข้อความคงที่ เพราะ sema ถือว่าอยู่ตลอดโปรแกรม (`D-036`)
+
+const TextResult = struct {
+    ptr: *[*]const u8,
+    len: *u64,
+
+    fn ok(out: TextResult, text: []const u8) u8 {
+        out.ptr.* = text.ptr;
+        out.len.* = text.len;
+        return 0;
+    }
+    fn err(out: TextResult, comptime msg: []const u8) u8 {
+        _ = out.ok(msg);
+        return 1;
+    }
+};
+
+/// หนึ่งบรรทัดโดยไม่รวม `\n` หรือ `\r\n`; `\r` ที่จบไฟล์ก็ตัดด้วย
+export fn __vex_io_read_line(out_p: *[*]const u8, out_l: *u64) u8 {
+    const out: TextResult = .{ .ptr = out_p, .len = out_l };
+    var buf: ?[*]u8 = null;
+    var cap: usize = 0;
+    const n = getline(&buf, &cap, c_stdin.*);
+    const line = buf orelse return out.err("out of memory");
+    if (n < 0) {
+        free(line);
+        return if (feof(c_stdin.*) != 0) out.err("eof") else out.err("io error");
+    }
+    var text: []const u8 = line[0..@intCast(n)];
+    if (std.mem.endsWith(u8, text, "\n")) text.len -= 1;
+    if (std.mem.endsWith(u8, text, "\r")) text.len -= 1;
+    if (!std.unicode.utf8ValidateSlice(text)) {
+        free(line);
+        return out.err("invalid utf-8");
+    }
+    if (!keep(line)) {
+        free(line);
+        return out.err("out of memory");
+    }
+    return out.ok(text);
+}
+
+/// อาร์กิวเมนต์ของโปรแกรมจาก `vex build`; แปลงเป็น `args` เมื่อเรียก `os.args()` ครั้งแรก
+var raw_args: []const [*:0]const u8 = &.{};
+/// อาร์เรย์ชุดเดียวตลอดโปรแกรม ซึ่งโปรแกรมเขียนทับได้
+threadlocal var args: ?[]Str = null;
+
+/// `vex run` ส่งอาร์กิวเมนต์มาเอง; อาร์เรย์ต้องอยู่จนถึง `__vex_rt_cleanup`
+export fn __vex_rt_set_args(ptr: [*]Str, len: u64) void {
+    args = ptr[0..@intCast(len)];
+}
+/// คืน 1 เมื่อหน่วยความจำไม่พอ, 2 เมื่ออาร์กิวเมนต์ไม่ใช่ UTF-8
+export fn __vex_os_args(out_p: *[*]Str, out_l: *u64) u8 {
+    const list = args orelse made: {
+        const list = alloc(Str, raw_args.len) orelse return 1;
+        for (list, raw_args) |*arg, raw| {
+            arg.* = .of(std.mem.span(raw));
+            if (!std.unicode.utf8ValidateSlice(arg.get())) {
+                free(list.ptr);
+                return 2;
+            }
+        }
+        args = list;
+        break :made list;
+    };
+    out_p.* = list.ptr;
+    out_l.* = list.len;
+    return 0;
+}
+
+/// คัดลอกค่าไว้ เพราะ `setenv` ของ C อาจคืนที่เก็บเดิม
+export fn __vex_os_getenv(key_ptr: ?[*]const u8, key_len: u64, out_p: *[*]const u8, out_l: *u64) u8 {
+    const out: TextResult = .{ .ptr = out_p, .len = out_l };
+    const key = view(key_ptr, key_len);
+    // C จะอ่านชื่อถึงแค่ NUL แล้วไปเจอตัวแปรอื่น
+    if (std.mem.indexOfScalar(u8, key, 0) != null) return out.err("env var not set");
+    const name = alloc(u8, key.len + 1) orelse return out.err("out of memory");
+    defer free(name.ptr);
+    @memcpy(name[0..key.len], key);
+    name[key.len] = 0;
+    const value = std.mem.span(getenv(name[0..key.len :0]) orelse return out.err("env var not set"));
+    if (!std.unicode.utf8ValidateSlice(value)) return out.err("invalid utf-8");
+    const copy = alloc(u8, value.len) orelse return out.err("out of memory");
+    if (!keep(copy.ptr)) {
+        free(copy.ptr);
+        return out.err("out of memory");
+    }
+    @memcpy(copy, value);
+    return out.ok(copy);
+}
+
+/// ใน `vex test` รายงานแล้วกลับ เพื่อไม่ให้ปิดตัวรันเทสต์
+export fn __vex_os_exit(code: i32) void {
+    if (!testing) {
+        __vex_rt_cleanup();
+        exit(code);
+    }
+    const number = formatScalar(@bitCast(@as(i64, code)), 1);
+    var bufs: [2][160]u8 = undefined;
+    var en: Message = .{ .buf = &bufs[0] };
+    var th: Message = .{ .buf = &bufs[1] };
+    for ([_][]const u8{ "`os.exit(", number.text(), ")` is forbidden inside `vex test`" }) |part| en.put(part);
+    for ([_][]const u8{ "ไม่อนุญาตให้เรียก `os.exit(", number.text(), ")` ภายใน `vex test`" }) |part| th.put(part);
+    stop(.{ .code = .of("E0910"), .en = .of(en.text("")), .th = .of(th.text("")), .kind = .forbidden_exit });
+}
+
+export fn __vex_clock_now_ms() u64 {
+    if (testing) {
+        defer virtual_ms += 1;
+        return virtual_ms;
+    }
+    var now: std.c.timespec = undefined;
+    // 0 คือ `CLOCK_REALTIME`
+    if (clock_gettime(0, &now) != 0) @panic("cannot read system clock");
+    const sec: u64 = @intCast(@max(now.sec, 0));
+    return sec * 1000 + @as(u64, @intCast(now.nsec)) / 1_000_000;
+}
+
+/// ยังไม่อนุญาตให้ต่อออกนอกเครื่อง
+export fn __vex_net_tcp_connect(_: ?[*]const u8, _: u64, out_p: *[*]const u8, out_l: *u64) i32 {
+    const out: TextResult = .{ .ptr = out_p, .len = out_l };
+    _ = out.err("network disabled in safe runtime");
+    return -1;
 }
