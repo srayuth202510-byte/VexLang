@@ -1,0 +1,89 @@
+package manifest
+
+// ช่วงไบต์ของค่าใน vex.toml (ไม่รวมเครื่องหมายคำพูด)
+pub type Range struct {
+    pub start usize
+    pub end usize
+}
+
+func is_space(b u8) bool {
+    return b == 32 || b == 9 || b == 13
+}
+
+func skip_space(src []u8, from usize) usize {
+    var i usize = from
+    for i < src.len && is_space(src[i]) {
+        i = i + usize(1)
+    }
+    return i
+}
+
+func line_end(src []u8, from usize) usize {
+    var i usize = from
+    for i < src.len && src[i] != 10 {
+        i = i + usize(1)
+    }
+    return i
+}
+
+func matches_at(src []u8, at usize, want str) bool {
+    if at + want.len > src.len {
+        return false
+    }
+    for var i usize = 0; i < want.len; i = i + usize(1) {
+        if src[at + i] != want[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// หา `key = "value"` ก่อนถึง section แรก; ตัว parser เต็มและการตรวจ manifest เป็นหน้าที่ของ `vex`
+pub func find_string(src []u8, key str) Result[Range, str] {
+    var pos usize = 0
+    for pos < src.len {
+        end := line_end(src, pos)
+        begin := skip_space(src, pos)
+        pos = end + usize(1)
+        if begin < end && src[begin] == 91 {
+            break
+        }
+        if !matches_at(src, begin, key) {
+            continue
+        }
+        eq := skip_space(src, begin + key.len)
+        if eq >= end || src[eq] != 61 {
+            continue
+        }
+        quote := skip_space(src, eq + usize(1))
+        if quote >= end || src[quote] != 34 {
+            return Err("value must be a double-quoted string")
+        }
+        start := quote + usize(1)
+        var close usize = start
+        for close < end && src[close] != 34 {
+            close = close + usize(1)
+        }
+        if close >= end {
+            return Err("unterminated string")
+        }
+        return Ok(Range { start: start, end: close })
+    }
+    return Err("key not found")
+}
+
+// ชื่อ package ถูกใช้เป็นชื่อไฟล์ผลลัพธ์ จึงยอมเฉพาะ [A-Za-z0-9_-] และห้ามขึ้นต้นด้วย `-`
+pub func is_safe_name(src []u8, r Range) bool {
+    if r.start >= r.end || r.end > src.len || src[r.start] == 45 {
+        return false
+    }
+    for var i usize = r.start; i < r.end; i = i + usize(1) {
+        b := src[i]
+        letter := (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        digit := b >= 48 && b <= 57
+        if !letter && !digit && b != 95 && b != 45 {
+            return false
+        }
+    }
+    return true
+}

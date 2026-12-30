@@ -1,0 +1,57 @@
+package manifest_test
+
+import "manifest"
+import "std/testing"
+
+func fill(inout dst []u8, s str) {
+    for var i usize = 0; i < s.len; i = i + usize(1) {
+        dst[i] = s[i]
+    }
+}
+
+func lookup(src str, key str) Result[manifest.Range, str] {
+    @arena(4096) {
+        var buf []u8 = arena_alloc(src.len)
+        fill(inout buf, src)
+        r := manifest.find_string(buf, key)?
+        return Ok(manifest.Range { start: r.start, end: r.end })
+    }
+}
+
+func safe(name str) bool {
+    @arena(4096) {
+        var buf []u8 = arena_alloc(name.len)
+        fill(inout buf, name)
+        return manifest.is_safe_name(buf, manifest.Range { start: 0, end: name.len })
+    }
+}
+
+func TestFindsKeyAfterCommentsAndSpaces(inout t testing.T) {
+    r := t.must(lookup("# name = \"no\"\n  name  =  \"demo\" # tail\nversion = \"1\"\n", "name"))
+    t.eq(r.start, usize(26))
+    t.eq(r.end, usize(30))
+}
+
+func TestLongerKeyIsNotAMatch(inout t testing.T) {
+    r := t.must(lookup("names = \"x\"\nname = \"y\"", "name"))
+    t.eq(r.start, usize(20))
+}
+
+func TestKeyInsideSectionIsIgnored(inout t testing.T) {
+    t.Assert(lookup("[dependencies]\nname = \"x\"\n", "name").is_err, "section key must not match")
+}
+
+func TestMalformedValuesFail(inout t testing.T) {
+    t.Assert(lookup("name = demo\n", "name").is_err, "unquoted")
+    t.Assert(lookup("name = \"demo\n", "name").is_err, "unterminated")
+    t.Assert(lookup("name =", "name").is_err, "missing value")
+    t.Assert(lookup("", "name").is_err, "empty file")
+}
+
+func TestUnsafeNamesAreRejected(inout t testing.T) {
+    t.Assert(safe("vex-ctl_2"), "plain name")
+    t.Assert(!safe("../evil"), "path traversal")
+    t.Assert(!safe("-o"), "leading dash")
+    t.Assert(!safe(""), "empty")
+    t.Assert(!safe("ไทย"), "non-ASCII")
+}

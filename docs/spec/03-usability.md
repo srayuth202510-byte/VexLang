@@ -116,5 +116,6 @@ dependency = "<name> <tree_sha256> <file_count>"
 - [x] `vex test -f ... --trace --format=json` มี trace metadata bounded และไม่มี payload `zero_on_free`
 - [x] `std/text` Thai grapheme/NFC, `std/io`, `std/testing`, `std/collections`, `std/os`, `std/clock` ผ่าน tests
 - [x] gdb/lldb pretty-printer scripts + self-test
-- [ ] tools/vexctl (Vex) + benchmark LOC/sec ที่วัดจริง
+- [x] tools/vexctl (Vex) + benchmark LOC/sec ที่วัดจริง ([phase3.md](../benchmarks/phase3.md))
+- [x] `scripts/vac-check-vex.sh` ผ่าน; ส่วน golden fixture ยังข้ามอยู่จนกว่า `vac-check` จะรองรับ `--lang vex`
 - [ ] `make verify` + `make vac-check` PASS ทุก milestone

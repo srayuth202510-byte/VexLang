@@ -1,0 +1,266 @@
+package main
+
+import "manifest"
+import "std/io"
+import "std/os"
+
+extern "C" {
+    func chdir(path *const u8) i32
+    func mkdir(path *const u8, mode u32) i32
+    func open(path *const u8, flags i32, ...) i32
+    func read(fd i32, buf *mut u8, count usize) isize
+    func close(fd i32) i32
+    func fork() i32
+    func execvp(file *const u8, argv *const *const u8) i32
+    func waitpid(pid i32, status *mut i32, options i32) i32
+    func write(fd i32, buf *const u8, count usize) isize
+    func _exit(code i32)
+}
+
+type Options struct {
+    vex str
+    locked bool
+}
+
+func usage() {
+    io.println("vexctl - build, test and check a Vex project from its vex.toml")
+    io.println("")
+    io.println("Usage: vexctl <command> [project-dir] [--locked]")
+    io.println("")
+    io.println("Commands:")
+    io.println("  info    Print the package name and version")
+    io.println("  check   Run `vex check main.vex`")
+    io.println("  test    Run `vex test .`")
+    io.println("  build   Build main.vex into target/<name>")
+    io.println("  ci      Run check, test and build; stop at the first failure")
+    io.println("")
+    io.println("Set VEX_BIN to the absolute path of the vex binary (default: `vex` from PATH).")
+}
+
+func fail(msg str) {
+    io.eprint("vexctl: ")
+    io.eprint(msg)
+    io.eprint("\n")
+}
+
+func append(inout dst []u8, inout pos usize, s str) {
+    for var i usize = 0; i < s.len; i = i + usize(1) {
+        dst[pos] = s[i]
+        pos = pos + usize(1)
+    }
+}
+
+func print_range(src []u8, r manifest.Range) {
+    if r.start < r.end {
+        unsafe {
+            _ = write(1, (*const u8)(&src[r.start]), r.end - r.start)
+        }
+    }
+}
+
+// อ่านทั้งไฟล์; ไฟล์ที่เต็ม buffer พอดีถือว่าใหญ่เกิน จะได้ไม่ตีความ manifest ที่อ่านมาไม่ครบ
+func read_file(path str, inout buf []u8) Result[usize, str] {
+    @arena(4096) {
+        var fd i32 = -1
+        unsafe {
+            fd = open(arena_str(path).ptr, 0)
+        }
+        if fd < 0 {
+            return Err("cannot open vex.toml in the project directory")
+        }
+        var used usize = 0
+        var failed bool = false
+        for used < buf.len {
+            var n isize = 0
+            unsafe {
+                n = read(fd, (*mut u8)(&buf[used]), buf.len - used)
+            }
+            if n < 0 {
+                failed = true
+            }
+            if n <= 0 {
+                break
+            }
+            used = used + usize(n)
+        }
+        unsafe {
+            _ = close(fd)
+        }
+        if failed {
+            return Err("cannot read vex.toml")
+        }
+        if used == buf.len {
+            return Err("vex.toml is too large")
+        }
+        return Ok(used)
+    }
+}
+
+// คืน exit code ของโปรแกรมลูก; ถูก signal ปิดถือเป็น 128 + signal เหมือน shell
+func spawn(argv []*const u8) i32 {
+    var status i32 = 0
+    unsafe {
+        pid := fork()
+        if pid < 0 {
+            fail("fork failed")
+            return 70
+        }
+        if pid == 0 {
+            _ = execvp(argv[0], argv.ptr)
+            fail("cannot run vex (set VEX_BIN or add it to PATH)")
+            _exit(127)
+        }
+        if waitpid(pid, &status, 0) != pid {
+            fail("waitpid failed")
+            return 70
+        }
+    }
+    signal := status & 127
+    if signal != 0 {
+        return 128 + signal
+    }
+    return (status >> 8) & 255
+}
+
+// `output` เป็นสตริง C ที่จบด้วย NUL หรือ slice ว่างเมื่อไม่ต้องส่ง `-o`
+func run_vex(opts Options, sub str, target str, output []u8) i32 {
+    @arena(65536) {
+        // ช่องท้ายที่ไม่ได้เขียนเป็น NULL อยู่แล้ว เพราะ @arena เริ่มต้นเป็นศูนย์
+        var argv []*const u8 = arena_alloc(7)
+        argv[0] = arena_str(opts.vex).ptr
+        argv[1] = arena_str(sub).ptr
+        argv[2] = arena_str(target).ptr
+        var n usize = 3
+        if output.len > usize(0) {
+            argv[n] = arena_str("-o").ptr
+            argv[n + usize(1)] = output.ptr
+            n = n + usize(2)
+        }
+        if opts.locked {
+            argv[n] = arena_str("--locked").ptr
+        }
+        return spawn(argv)
+    }
+}
+
+func build(opts Options, src []u8, name manifest.Range) i32 {
+    @arena(65536) {
+        unsafe {
+            // มีโฟลเดอร์อยู่แล้วไม่ใช่ปัญหา; ถ้าสร้างไม่ได้จริง `vex build` จะรายงานเอง
+            _ = mkdir("target", 493)
+        }
+        prefix := "target/"
+        var out []u8 = arena_alloc(prefix.len + (name.end - name.start) + usize(1))
+        var pos usize = 0
+        append(inout out, inout pos, prefix)
+        for var i usize = name.start; i < name.end; i = i + usize(1) {
+            out[pos] = src[i]
+            pos = pos + usize(1)
+        }
+        return run_vex(opts, "build", "main.vex", out)
+    }
+}
+
+// อ่าน payload ของ `Err` ตรงๆ ไม่ได้นอกจาก `?` (`KL-007`) จึงพิมพ์ข้อความตรงจุดที่พบ แล้วคืนผลผ่าน `code`
+func run_command(cmd str, opts Options, inout code i32) Result[void, str] {
+    @arena(65536) {
+        var buf []u8 = arena_alloc(65536)
+        loaded := read_file("vex.toml", inout buf)
+        if loaded.is_err {
+            fail("cannot read vex.toml in the project directory (missing, unreadable or over 64 KB)")
+        }
+        _ = loaded?
+        name_range := manifest.find_string(buf, "name")
+        version_range := manifest.find_string(buf, "version")
+        if name_range.is_err || version_range.is_err {
+            fail("vex.toml needs double-quoted `name` and `version` before any section")
+        }
+        name := name_range?
+        version := version_range?
+        if !manifest.is_safe_name(buf, name) {
+            fail("package name must use only A-Z, a-z, 0-9, `_` and `-`")
+            return Err("unsafe package name")
+        }
+        if cmd == "info" {
+            print_range(buf, name)
+            io.print(" ")
+            print_range(buf, version)
+            io.println("")
+            return Ok()
+        }
+        var none []u8 = arena_alloc(0)
+        all := cmd == "ci"
+        if all || cmd == "check" {
+            code = run_vex(opts, "check", "main.vex", none)
+        }
+        if code == 0 && (all || cmd == "test") {
+            code = run_vex(opts, "test", ".", none)
+        }
+        if code == 0 && (all || cmd == "build") {
+            code = build(opts, buf, name)
+        }
+        return Ok()
+    }
+}
+
+func is_command(cmd str) bool {
+    return cmd == "info" || cmd == "check" || cmd == "test" || cmd == "build" || cmd == "ci"
+}
+
+func change_dir(dir str) bool {
+    @arena(65536) {
+        unsafe {
+            return chdir(arena_str(dir).ptr) == 0
+        }
+    }
+}
+
+func read_env(key str, inout out str) Result[void, str] {
+    out = os.getenv(key)?
+    return Ok()
+}
+
+pub func main() i32 {
+    args := os.args()
+    if args.len < usize(2) {
+        usage()
+        return 64
+    }
+    cmd := args[1]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        usage()
+        return 0
+    }
+    if !is_command(cmd) {
+        fail("unknown command (see `vexctl help`)")
+        return 64
+    }
+
+    var dir str = "."
+    var seen_dir bool = false
+    var locked bool = false
+    for var i usize = 2; i < args.len; i = i + usize(1) {
+        if args[i] == "--locked" {
+            locked = true
+        } else if seen_dir || args[i].len == usize(0) || args[i][0] == 45 {
+            fail("unexpected argument (see `vexctl help`)")
+            return 64
+        } else {
+            dir = args[i]
+            seen_dir = true
+        }
+    }
+
+    var bin str = "vex"
+    // ไม่ได้ตั้ง VEX_BIN ให้ใช้ `vex` จาก PATH
+    _ = read_env("VEX_BIN", inout bin)
+    if !change_dir(dir) {
+        fail("cannot enter project directory")
+        return 66
+    }
+    var code i32 = 0
+    if run_command(cmd, Options { vex: bin, locked: locked }, inout code).is_err {
+        return 1
+    }
+    return code
+}

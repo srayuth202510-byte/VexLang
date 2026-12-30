@@ -43,3 +43,9 @@
   - ค่าชั่วคราวที่ถูกอ้างด้วย `&` เช่น `&mkv()` ยัง leak (ไม่ใช่ UAF) เพราะ pointer อาจอยู่นานกว่า statement
   - เขียนทับ aggregate ผ่าน raw pointer (`*p = ...`) ไม่คืนค่าเดิม เพราะพิสูจน์ไม่ได้ว่ายังมีชีวิต
 - **แผนแก้ไข:** Phase 4 เพิ่ม element drop glue ใน runtime
+
+## KL-007 — อ่าน Payload ของ `Result`/`enum` โดยไม่ผ่าน `?` ไม่ได้
+- **ตำแหน่งที่เกี่ยวข้อง:** [tools/vexctl/main.vex](../../tools/vexctl/main.vex), [crates/vex-sema/src/lib.rs](../../crates/vex-sema/src/lib.rs)
+- **ข้อจำกัด:** พบตอนเขียน `vexctl`: มีเพียง `.is_ok`/`.is_err`/`.tag`, `?` และ `t.must` จึงพิมพ์ข้อความใน `Err` หรืออ่านค่าใน variant ของ `enum` ไม่ได้ และแปลง `[]u8` เป็น `str` ไม่ได้
+- **ทางเลี่ยง:** พิมพ์ข้อความตรงจุดที่พบ error แล้วส่งผลกลับผ่าน `inout`
+- **แผนแก้ไข:** เสนอ `match`/`switch` บน `enum` และ `Result` เป็น decision ใหม่ใน Phase 4
