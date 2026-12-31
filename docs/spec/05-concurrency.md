@@ -258,7 +258,7 @@ full := a.len / k * k
 
 ## 6. สัญญาระดับ Runtime (`rt/vexrt.zig`, `D-039`)
 
-เขียนเพียงชุดเดียวใน [vexrt.zig](../../crates/vex-backend-cranelift/rt/vexrt.zig) ด้วย POSIX threads (`pthread_create`, `pthread_join`, `pthread_exit`, `std.c.pthread_mutex_t`, `std.c.pthread_cond_t`) และ `std.atomic.Value`:
+เขียนเพียงชุดเดียวใน [vexrt.zig](../../crates/vex-backend-cranelift/rt/vexrt.zig) ด้วย POSIX threads (`pthread_create`, `pthread_join`, `pthread_exit`) และ `std.atomic.Value`; ล็อกและการหลับรอของ `Channel` ใช้ futex บน Linux และ `pthread_mutex_t`/`pthread_cond_t` บน macOS:
 
 1. **Invariant การโอน `Live` list ข้าม thread (สำคัญมาก):**
    - เมื่อ `move` owned container (`Vec`/`Map`/`SlotMap` รวมถึงที่ซ้อนอยู่ใน `struct`/`enum`/`Result`) ข้าม `spawn` หรือ `Channel.send`:

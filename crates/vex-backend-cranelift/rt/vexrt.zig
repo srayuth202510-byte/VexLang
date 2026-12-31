@@ -23,11 +23,9 @@ extern fn pthread_attr_setstacksize(attr: *std.c.pthread_attr_t, size: usize) c_
 extern fn pthread_attr_destroy(attr: *std.c.pthread_attr_t) c_int;
 extern fn pthread_join(thread: Pthread, retval: ?*?*anyopaque) c_int;
 extern fn pthread_exit(retval: ?*anyopaque) noreturn;
-extern fn pthread_mutex_init(mutex: *std.c.pthread_mutex_t, attr: ?*const anyopaque) c_int;
 extern fn pthread_mutex_lock(mutex: *std.c.pthread_mutex_t) c_int;
 extern fn pthread_mutex_unlock(mutex: *std.c.pthread_mutex_t) c_int;
 extern fn pthread_mutex_destroy(mutex: *std.c.pthread_mutex_t) c_int;
-extern fn pthread_cond_init(cond: *std.c.pthread_cond_t, attr: ?*const anyopaque) c_int;
 extern fn pthread_cond_wait(cond: *std.c.pthread_cond_t, mutex: *std.c.pthread_mutex_t) c_int;
 extern fn pthread_cond_signal(cond: *std.c.pthread_cond_t) c_int;
 extern fn pthread_cond_broadcast(cond: *std.c.pthread_cond_t) c_int;
@@ -36,6 +34,7 @@ extern fn sched_yield() c_int;
 /// `FILE` ของ C ใช้ร่วมกับโค้ดที่เรียกผ่าน `extern "C"` เพื่อให้ข้อมูลเข้าและออกเรียงตามลำดับ
 const File = opaque {};
 const is_mac = builtin.os.tag == .macos;
+const has_futex = builtin.os.tag == .linux;
 const c_stdin = @extern(**File, .{ .name = if (is_mac) "__stdinp" else "stdin" });
 const c_stdout = @extern(**File, .{ .name = if (is_mac) "__stdoutp" else "stdout" });
 const errno = @extern(*const fn () callconv(.c) *c_int, .{
@@ -1854,15 +1853,106 @@ const Task = struct {
     completed_ok: std.atomic.Value(bool) = .init(false),
 };
 
+/// ล็อกของ `Channel`: Linux ใช้ futex ตรงๆ ระบบอื่นใช้ pthread
+const Lock = struct {
+    const free_state = 0;
+    const held = 1;
+    /// มี thread อื่นอาจหลับรอล็อกอยู่ ผู้คืนต้องปลุก
+    const contended = 2;
+
+    state: std.atomic.Value(u32) = .init(free_state),
+    mutex: if (!has_futex) std.c.pthread_mutex_t else void = if (!has_futex) std.c.PTHREAD_MUTEX_INITIALIZER else {},
+
+    fn lock(l: *Lock) void {
+        if (!has_futex) {
+            _ = pthread_mutex_lock(&l.mutex);
+            return;
+        }
+        if (l.state.cmpxchgStrong(free_state, held, .acquire, .monotonic) == null) return;
+        while (l.state.swap(contended, .acquire) != free_state) {
+            futexWait(&l.state, contended);
+        }
+    }
+
+    fn unlock(l: *Lock) void {
+        if (!has_futex) {
+            _ = pthread_mutex_unlock(&l.mutex);
+            return;
+        }
+        if (l.state.swap(free_state, .release) == contended) futexWake(&l.state, 1);
+    }
+
+    fn deinit(l: *Lock) void {
+        if (!has_futex) _ = pthread_mutex_destroy(&l.mutex);
+    }
+};
+
+/// ที่หลับรอของฝั่งหนึ่งของ `Channel` ทุกฟิลด์แก้และอ่านขณะถือล็อกเท่านั้น
+const Bell = struct {
+    /// เปลี่ยนทุกครั้งที่ปลุก ผู้ที่ปล่อยล็อกแล้วแต่ยังไม่ทันหลับจึงไม่พลาดการปลุก
+    seq: std.atomic.Value(u32) = .init(0),
+    asleep: usize = 0,
+    /// ปลุกไปแล้วแต่ยังไม่กลับมาถือล็อก จะตรวจคิวเองแน่ จึงไม่ต้องปลุกซ้ำ
+    waking: usize = 0,
+    cond: if (!has_futex) std.c.pthread_cond_t else void = if (!has_futex) std.c.PTHREAD_COND_INITIALIZER else {},
+
+    /// หลับจนถูกปลุก เรียกและคืนขณะถือ `mu`; อาจตื่นเองได้
+    fn sleep(b: *Bell, mu: *Lock) void {
+        b.asleep += 1;
+        if (!has_futex) {
+            _ = pthread_cond_wait(&b.cond, &mu.mutex);
+        } else {
+            const seen = b.seq.load(.monotonic);
+            mu.unlock();
+            futexWait(&b.seq, seen);
+            mu.lock();
+        }
+        b.asleep -= 1;
+        b.waking -|= 1;
+    }
+
+    /// จองการปลุกหนึ่งตัวขณะถือล็อก; `true` = ผู้เรียกต้อง `wake` หลังคืนล็อก
+    fn ring(b: *Bell) bool {
+        if (b.asleep <= b.waking) return false;
+        b.waking += 1;
+        _ = b.seq.fetchAdd(1, .monotonic);
+        return true;
+    }
+
+    fn wake(b: *Bell) void {
+        if (!has_futex) _ = pthread_cond_signal(&b.cond) else futexWake(&b.seq, 1);
+    }
+
+    fn wakeAll(b: *Bell) void {
+        if (b.asleep == 0) return;
+        b.waking = b.asleep;
+        _ = b.seq.fetchAdd(1, .monotonic);
+        if (!has_futex) _ = pthread_cond_broadcast(&b.cond) else futexWake(&b.seq, std.math.maxInt(i32));
+    }
+
+    fn deinit(b: *Bell) void {
+        if (!has_futex) _ = pthread_cond_destroy(&b.cond);
+    }
+};
+
+/// หลับถ้า `word` ยังเป็น `expected`; อาจตื่นเองได้
+fn futexWait(word: *const std.atomic.Value(u32), expected: u32) void {
+    _ = std.os.linux.futex_4arg(&word.raw, .{ .cmd = .WAIT, .private = true }, expected, null);
+}
+
+fn futexWake(word: *const std.atomic.Value(u32), count: u32) void {
+    _ = std.os.linux.futex_3arg(&word.raw, .{ .cmd = .WAKE, .private = true }, count);
+}
+
 const ScopeWaiter = struct {
     prev: ?*ScopeWaiter = null,
     next: ?*ScopeWaiter = null,
     scope: *Scope,
     ch: *Channel,
-    cond: *std.c.pthread_cond_t,
+    bell: *Bell,
 };
 
-var scope_wait_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var scope_wait_mu: Lock = .{};
 var scope_waiters: ?*ScopeWaiter = null;
 
 threadlocal var child_scope: ?*Scope = null;
@@ -1887,34 +1977,34 @@ fn isCurrentScopeCancelled() bool {
 /// ตั้ง cancel flag และปลุกทุก `Channel` waiter ภายใน `@scope` นี้ (ลำดับล็อก: `scope_wait_mu` → `ch.mu`)
 fn cancelScope(s: *Scope) void {
     s.cancelled.store(true, .release);
-    _ = pthread_mutex_lock(&scope_wait_mu);
+    scope_wait_mu.lock();
     var w = scope_waiters;
     while (w) |node| : (w = node.next) {
         if (scopeDescendsFrom(node.scope, s)) {
-            _ = pthread_mutex_lock(&node.ch.mu);
-            _ = pthread_cond_broadcast(node.cond);
-            _ = pthread_mutex_unlock(&node.ch.mu);
+            node.ch.mu.lock();
+            node.bell.wakeAll();
+            node.ch.mu.unlock();
         }
     }
-    _ = pthread_mutex_unlock(&scope_wait_mu);
+    scope_wait_mu.unlock();
 }
 
 fn linkWaiter(node: *ScopeWaiter) void {
-    _ = pthread_mutex_lock(&scope_wait_mu);
+    scope_wait_mu.lock();
     node.prev = null;
     node.next = scope_waiters;
     if (scope_waiters) |head| head.prev = node;
     scope_waiters = node;
-    _ = pthread_mutex_unlock(&scope_wait_mu);
+    scope_wait_mu.unlock();
 }
 
 fn unlinkWaiter(node: *ScopeWaiter) void {
-    _ = pthread_mutex_lock(&scope_wait_mu);
+    scope_wait_mu.lock();
     if (node.prev) |prev| prev.next = node.next else scope_waiters = node.next;
     if (node.next) |after| after.prev = node.prev;
     node.prev = null;
     node.next = null;
-    _ = pthread_mutex_unlock(&scope_wait_mu);
+    scope_wait_mu.unlock();
 }
 
 fn childReportReceiver(r: *const Report) callconv(.c) void {
@@ -2137,9 +2227,11 @@ export fn __vex_scope_cancel(scope: ?*Scope) void {
 
 const Channel = struct {
     live: Live = .{ .destroy = destroy },
-    mu: std.c.pthread_mutex_t = .{},
-    not_empty: std.c.pthread_cond_t = .{},
-    not_full: std.c.pthread_cond_t = .{},
+    mu: Lock = .{},
+    /// ผู้รับหลับที่นี่เมื่อคิวว่าง
+    receivers: Bell = .{},
+    /// ผู้ส่งหลับที่นี่เมื่อคิวเต็ม
+    senders: Bell = .{},
     buf: ?[*]u8,
     cap: usize,
     elem_size: usize,
@@ -2148,9 +2240,6 @@ const Channel = struct {
     len: usize = 0,
     closed: bool = false,
     drop_elem_thunk: ?ThunkFn,
-    /// จำนวน thread ที่หลับรอแต่ละฝั่ง แก้และอ่านขณะถือ `mu` เท่านั้น
-    receivers: usize = 0,
-    senders: usize = 0,
 
     const Side = enum { send, recv };
 
@@ -2173,29 +2262,24 @@ const Channel = struct {
 
     /// รอให้ `side` ทำงานต่อได้ เรียกและคืนขณะถือ `mu`; ผู้เรียกต้องตรวจสภาพซ้ำเสมอ
     fn wait(ch: *Channel, comptime side: Side) void {
-        _ = pthread_mutex_unlock(&ch.mu);
+        ch.mu.unlock();
         for (0..yields) |_| {
             _ = sched_yield();
             if (!ch.blocked(side)) {
-                _ = pthread_mutex_lock(&ch.mu);
+                ch.mu.lock();
                 return;
             }
         }
-        const cond = if (side == .send) &ch.not_full else &ch.not_empty;
-        const sleepers = if (side == .send) &ch.senders else &ch.receivers;
-        var waiter: ?ScopeWaiter = if (current_scope) |scope| .{ .scope = scope, .ch = ch, .cond = cond } else null;
+        const bell = if (side == .send) &ch.senders else &ch.receivers;
+        var waiter: ?ScopeWaiter = if (current_scope) |scope| .{ .scope = scope, .ch = ch, .bell = bell } else null;
         if (waiter) |*w| linkWaiter(w);
-        _ = pthread_mutex_lock(&ch.mu);
+        ch.mu.lock();
         // ตรวจซ้ำขณะถือ `mu` เพื่อไม่ให้พลาดการปลุกที่เกิดก่อนหลับ
-        if (ch.blocked(side) and !ch.closed and !isCurrentScopeCancelled()) {
-            sleepers.* += 1;
-            _ = pthread_cond_wait(cond, &ch.mu);
-            sleepers.* -= 1;
-        }
+        if (ch.blocked(side) and !ch.closed and !isCurrentScopeCancelled()) bell.sleep(&ch.mu);
         if (waiter) |*w| {
-            _ = pthread_mutex_unlock(&ch.mu);
+            ch.mu.unlock();
             unlinkWaiter(w);
-            _ = pthread_mutex_lock(&ch.mu);
+            ch.mu.lock();
         }
     }
 
@@ -2214,9 +2298,9 @@ const Channel = struct {
             ch.head = (ch.head + 1) % ch.cap;
             ch.len -= 1;
         }
-        _ = pthread_cond_destroy(&ch.not_empty);
-        _ = pthread_cond_destroy(&ch.not_full);
-        _ = pthread_mutex_destroy(&ch.mu);
+        ch.receivers.deinit();
+        ch.senders.deinit();
+        ch.mu.deinit();
         if (ch.buf) |p| free(p);
         free(ch);
     }
@@ -2243,24 +2327,6 @@ export fn __vex_chan_new(cap: u64, elem_size: u64, _: u64, drop_elem_thunk: ?Thu
         .elem_size = esz,
         .drop_elem_thunk = drop_elem_thunk,
     };
-    if (pthread_mutex_init(&ch.mu, null) != 0) {
-        if (buf) |p| free(p);
-        free(ch);
-        return null;
-    }
-    if (pthread_cond_init(&ch.not_empty, null) != 0) {
-        _ = pthread_mutex_destroy(&ch.mu);
-        if (buf) |p| free(p);
-        free(ch);
-        return null;
-    }
-    if (pthread_cond_init(&ch.not_full, null) != 0) {
-        _ = pthread_cond_destroy(&ch.not_empty);
-        _ = pthread_mutex_destroy(&ch.mu);
-        if (buf) |p| free(p);
-        free(ch);
-        return null;
-    }
     ch.live.link();
     return ch;
 }
@@ -2271,17 +2337,18 @@ export fn __vex_chan_send(chan: ?*Channel, val: ?[*]const u8, err_out: ?[*]u8) u
         if (err_out) |dst| writeErr(dst, "channel closed");
         return 1;
     };
-    _ = pthread_mutex_lock(&ch.mu);
+    ch.mu.lock();
     while (true) {
         if (ch.closed) {
-            _ = pthread_mutex_unlock(&ch.mu);
+            ch.mu.unlock();
             if (err_out) |dst| writeErr(dst, "channel closed");
             return 1;
         }
         if (isCurrentScopeCancelled()) {
             // การปลุกที่ได้มาอาจเป็นของช่องที่ว่าง ส่งต่อให้ผู้ส่งของ `@scope` อื่น (`BUG-041`)
-            if (ch.senders > 0 and !ch.blocked(.send)) _ = pthread_cond_signal(&ch.not_full);
-            _ = pthread_mutex_unlock(&ch.mu);
+            const wakes = !ch.blocked(.send) and ch.senders.ring();
+            ch.mu.unlock();
+            if (wakes) ch.senders.wake();
             if (err_out) |dst| writeErr(dst, "cancelled");
             return 1;
         }
@@ -2296,8 +2363,9 @@ export fn __vex_chan_send(chan: ?*Channel, val: ?[*]const u8, err_out: ?[*]u8) u
     }
     ch.tail = (ch.tail + 1) % ch.cap;
     ch.setLen(ch.len + 1);
-    if (ch.receivers > 0) _ = pthread_cond_signal(&ch.not_empty);
-    _ = pthread_mutex_unlock(&ch.mu);
+    const wakes = ch.receivers.ring();
+    ch.mu.unlock();
+    if (wakes) ch.receivers.wake();
     return 0;
 }
 
@@ -2307,16 +2375,16 @@ export fn __vex_chan_recv(chan: ?*Channel, out: ?[*]u8) u8 {
         if (out) |dst| writeErr(dst, "channel closed");
         return 1;
     };
-    _ = pthread_mutex_lock(&ch.mu);
+    ch.mu.lock();
     while (true) {
         if (ch.len > 0) break;
         if (ch.closed) {
-            _ = pthread_mutex_unlock(&ch.mu);
+            ch.mu.unlock();
             if (out) |dst| writeErr(dst, "channel closed");
             return 1;
         }
         if (isCurrentScopeCancelled()) {
-            _ = pthread_mutex_unlock(&ch.mu);
+            ch.mu.unlock();
             if (out) |dst| writeErr(dst, "cancelled");
             return 1;
         }
@@ -2330,18 +2398,19 @@ export fn __vex_chan_recv(chan: ?*Channel, out: ?[*]u8) u8 {
     }
     ch.head = (ch.head + 1) % ch.cap;
     ch.setLen(ch.len - 1);
-    if (ch.senders > 0) _ = pthread_cond_signal(&ch.not_full);
-    _ = pthread_mutex_unlock(&ch.mu);
+    const wakes = ch.senders.ring();
+    ch.mu.unlock();
+    if (wakes) ch.senders.wake();
     return 0;
 }
 
 export fn __vex_chan_close(chan: ?*Channel) void {
     const ch = chan orelse return;
-    _ = pthread_mutex_lock(&ch.mu);
+    ch.mu.lock();
     ch.closed = true;
-    _ = pthread_cond_broadcast(&ch.not_empty);
-    _ = pthread_cond_broadcast(&ch.not_full);
-    _ = pthread_mutex_unlock(&ch.mu);
+    ch.receivers.wakeAll();
+    ch.senders.wakeAll();
+    ch.mu.unlock();
 }
 
 export fn __vex_chan_free(chan: ?*Channel) void {
@@ -2470,9 +2539,9 @@ const ChanUser = struct {
     /// รอจน `count` thread หลับอยู่จริง
     fn untilAsleep(ch: *Channel, count: usize) void {
         while (true) {
-            _ = pthread_mutex_lock(&ch.mu);
-            const asleep = ch.receivers + ch.senders;
-            _ = pthread_mutex_unlock(&ch.mu);
+            ch.mu.lock();
+            const asleep = ch.receivers.asleep + ch.senders.asleep;
+            ch.mu.unlock();
             if (asleep == count) return;
             _ = sched_yield();
         }
@@ -2495,7 +2564,7 @@ fn exchange(comptime users: usize, cap: u64, count: u64) !void {
     __vex_chan_close(ch);
     for (receivers) |t| t.join();
     try std.testing.expectEqual(users * count * (count + 1) / 2, sum.load(.monotonic));
-    try std.testing.expectEqual(0, ch.receivers + ch.senders);
+    try std.testing.expectEqual(0, ch.receivers.asleep + ch.senders.asleep);
 }
 
 test "channel hands over every value" {
@@ -2522,7 +2591,7 @@ test "sleeping receivers wake for a value, a close and a cancel" {
         ChanUser.untilAsleep(ch, threads.len);
         if (round % 2 == 0) __vex_chan_close(ch) else cancelScope(&scope);
         for (threads) |t| t.join();
-        try std.testing.expectEqual(0, ch.receivers);
+        try std.testing.expectEqual(0, ch.receivers.asleep);
     }
 }
 
@@ -2536,6 +2605,20 @@ test "a lone sleeping receiver wakes for a value" {
     while (sum.load(.monotonic) != 1) _ = sched_yield();
     __vex_chan_close(ch);
     thread.join();
+}
+
+test "sleeping senders wake for a close" {
+    for (0..200) |_| {
+        const ch = __vex_chan_new(1, 8, 8, null) orelse return error.OutOfMemory;
+        defer __vex_chan_free(ch);
+        ChanUser.sendAll(ch, null, 1);
+        var threads: [4]std.Thread = undefined;
+        for (&threads) |*t| t.* = try std.Thread.spawn(.{}, ChanUser.sendAll, .{ ch, null, 1 });
+        ChanUser.untilAsleep(ch, threads.len);
+        __vex_chan_close(ch);
+        for (threads) |t| t.join();
+        try std.testing.expectEqual(1, ch.len);
+    }
 }
 
 test "a cancelled sender passes its wakeup on" {
@@ -2558,9 +2641,9 @@ test "a cancelled sender passes its wakeup on" {
         try std.testing.expectEqual(0, __vex_chan_recv(ch, &out));
         // ไม่มีตัวใดออกจากการหลับจนกว่าจะถูกปลุก จึงรอให้ตื่นก่อนยกเลิกต่อ
         while (true) {
-            _ = pthread_mutex_lock(&ch.mu);
-            const asleep = ch.senders;
-            _ = pthread_mutex_unlock(&ch.mu);
+            ch.mu.lock();
+            const asleep = ch.senders.asleep;
+            ch.mu.unlock();
             if (asleep < 2) break;
             _ = sched_yield();
         }
