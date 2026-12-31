@@ -3,6 +3,7 @@
 //!
 //! เชื่อม pipeline ครบตั้งแต่ reading bytes → `vex-lexer` → `vex-parser` → `vex-sema` → `vex-ir` → `vex-backend-cranelift`
 
+mod embedded_std;
 mod fmt;
 mod graph;
 mod inspect;

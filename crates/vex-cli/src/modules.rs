@@ -8,6 +8,7 @@ use vex_lexer::tokenize_bytes;
 use vex_parser::{Ast, Unchecked, parse};
 use vex_sema::{ModuleUnit, is_builtin_std_module, merge_modules};
 
+use crate::embedded_std;
 use crate::manifest::Manifest;
 
 const EXIT_COMPILE_ERROR: u8 = 1;
@@ -212,6 +213,32 @@ fn format_cycle_chain(visiting: &[PathBuf], target: &Path) -> String {
     parts.join(" -> ")
 }
 
+/// อ่านและ parse โมดูลจากซอร์สที่ฝังไว้ หรือจากดิสก์เมื่อเป็น `None`
+fn parse_module(
+    path: &Path,
+    display_path: &str,
+    embedded: Option<&'static str>,
+) -> Result<Ast<Unchecked>, (u8, Vec<Diagnostic>)> {
+    let bytes = match embedded {
+        Some(src) => src.as_bytes().to_vec(),
+        None => std::fs::read(path).map_err(|err| {
+            (
+                EXIT_SOFTWARE,
+                vec![mod_err(
+                    "E0003",
+                    "file_io_error",
+                    None,
+                    format!("failed to read `{display_path}`: {err}"),
+                    format!("อ่านไฟล์ `{display_path}` ไม่สำเร็จ: {err}"),
+                )],
+            )
+        })?,
+    };
+    let tokens =
+        tokenize_bytes(display_path, &bytes).map_err(|d| (EXIT_COMPILE_ERROR, vec![*d]))?;
+    parse(display_path, &tokens).map_err(|d| (EXIT_COMPILE_ERROR, vec![*d]))
+}
+
 /// ตัวโหลดโมดูลแบบ DFS ที่จำ `visiting` เพื่อดัก cycle และ `loaded_ids` เพื่อไม่โหลดซ้ำ
 struct Loader<'a> {
     manifest: Option<&'a Manifest>,
@@ -227,27 +254,14 @@ impl<'a> Loader<'a> {
         &mut self,
         canon_path: PathBuf,
         display_path: &str,
+        embedded: Option<&'static str>,
     ) -> Result<usize, (u8, Vec<Diagnostic>)> {
         let id = self.next_id;
         self.next_id += 1;
         self.loaded_ids.insert(canon_path.clone(), id);
         self.visiting.push(canon_path.clone());
 
-        let bytes = std::fs::read(&canon_path).map_err(|err| {
-            (
-                EXIT_SOFTWARE,
-                vec![mod_err(
-                    "E0003",
-                    "file_io_error",
-                    None,
-                    format!("failed to read `{display_path}`: {err}"),
-                    format!("อ่านไฟล์ `{display_path}` ไม่สำเร็จ: {err}"),
-                )],
-            )
-        })?;
-        let tokens =
-            tokenize_bytes(display_path, &bytes).map_err(|d| (EXIT_COMPILE_ERROR, vec![*d]))?;
-        let ast = parse(display_path, &tokens).map_err(|d| (EXIT_COMPILE_ERROR, vec![*d]))?;
+        let ast = parse_module(&canon_path, display_path, embedded)?;
 
         let mut import_targets = BTreeMap::new();
         let mut seen_aliases = BTreeSet::new();
@@ -276,6 +290,20 @@ impl<'a> Loader<'a> {
                         format!("พบชื่อ alias `{alias}` ของ import ซ้ำ"),
                     )],
                 ));
+            }
+
+            if let Some(src) = embedded_std::source(&imp.path) {
+                // path จริงเป็น absolute เสมอ key นี้จึงไม่ชนกับไฟล์ของผู้ใช้
+                let key = PathBuf::from(format!("{}.vex", imp.path));
+                let target_id = match self.loaded_ids.get(&key) {
+                    Some(&existing_id) => existing_id,
+                    None => {
+                        let display = key.to_string_lossy().to_string();
+                        self.visit(key, &display, Some(src))?
+                    }
+                };
+                import_targets.insert(alias.to_string(), target_id);
+                continue;
             }
 
             if imp.path.starts_with("std/") {
@@ -364,7 +392,7 @@ impl<'a> Loader<'a> {
                 existing_id
             } else {
                 let target_display = target_path.to_string_lossy().to_string();
-                self.visit(target_canon, &target_display)?
+                self.visit(target_canon, &target_display, None)?
             };
             import_targets.insert(alias.to_string(), target_id);
         }
@@ -405,7 +433,7 @@ pub fn load_program_ast(
         units: Vec::new(),
         next_id: 0,
     };
-    let _ = loader.visit(canon, &display)?;
+    let _ = loader.visit(canon, &display, None)?;
 
     // จัดเรียง units ให้ root (id = 0) มาก่อน และตามด้วย dependency ตามลำดับ deterministic
     loader.units.sort_by_key(|u| u.id);
@@ -524,7 +552,7 @@ impl<'a> GraphCollector<'a> {
 
         for imp in ast.imports() {
             if imp.path.starts_with("std/") {
-                if !is_builtin_std_module(&imp.path) {
+                if !is_builtin_std_module(&imp.path) && embedded_std::source(&imp.path).is_none() {
                     self.data.diagnostics.push(mod_err(
                         "E0201",
                         "unknown_import",
