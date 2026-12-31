@@ -70,6 +70,10 @@ fn find_main_func(ir: &IrModule<Verified>) -> Result<&IrFunction, Box<Diagnostic
     Ok(main_fn)
 }
 
+/// ตำแหน่งของ `len` และ `cap` ใน `Vec` ของ `vexrt.zig` (`data` อยู่ต้นก้อน) ซึ่งตรวจตำแหน่งตอนคอมไพล์
+const VEC_LEN: u32 = 8;
+const VEC_CAP: u32 = 16;
+
 /// รหัสชนิดที่ `formatScalar` ใน `rt/vexrt.zig` ใช้
 const fn text_kind_code(kind: TextKind) -> i64 {
     match kind {
@@ -2225,22 +2229,8 @@ impl FnEmitter<'_, '_> {
             }
             IrInstKind::VecPush { vec, val, elem_ty } => {
                 let (_, vp) = self.scalar(*vec, &inst.span)?;
-                let (es, ea) = elem_ty.size_and_align_with(
-                    self.mod_emit.ir.structs(),
-                    self.mod_emit.ir.results(),
-                    self.mod_emit.ir.enums(),
-                );
-                let tmp = self.alloc_raw(es, ea);
                 let lv = self.val(*val, &inst.span)?;
-                self.emit_store_ty(&tmp, &lv, *elem_ty, &inst.span)?;
-                let failed = self.fresh();
-                let _ = writeln!(
-                    self.body,
-                    "  {failed} = call zeroext i8 @__vex_vec_push(ptr {vp}, ptr {tmp})"
-                );
-                let f1 = self.fresh();
-                let _ = writeln!(self.body, "  {f1} = icmp ne i8 {failed}, 0");
-                self.emit_check_i1(&f1, "out of memory", "หน่วยความจำไม่พอ", &inst.span);
+                self.emit_vec_push(&vp, &lv, *elem_ty, &inst.span)?;
                 LlvmVal::Void
             }
             IrInstKind::VecGet {
@@ -2251,40 +2241,29 @@ impl FnEmitter<'_, '_> {
             } => {
                 let (_, vp) = self.scalar(*vec, &inst.span)?;
                 let (_, idx) = self.scalar(*index, &inst.span)?;
-                let res = self.result_def(*result_id, &inst.span)?.clone();
-                let base = self.alloc_raw(res.size, res.align);
-                let pay = self.gep_offset(&base, res.payload_offset);
-                let tag = self.fresh();
-                let _ = writeln!(
-                    self.body,
-                    "  {tag} = call zeroext i8 @__vex_vec_get(ptr {vp}, i64 {idx}, ptr {pay})"
-                );
-                let _ = writeln!(self.body, "  store i8 {tag}, ptr {base}, align 1");
-                LlvmVal::Scalar {
-                    ty: "ptr",
-                    name: base,
-                }
+                self.emit_vec_read(&vp, Some(&idx), *result_id, &inst.span)?
             }
             IrInstKind::VecPop { vec, result_id, .. } => {
                 let (_, vp) = self.scalar(*vec, &inst.span)?;
-                let res = self.result_def(*result_id, &inst.span)?.clone();
-                let base = self.alloc_raw(res.size, res.align);
-                let pay = self.gep_offset(&base, res.payload_offset);
-                let tag = self.fresh();
-                let _ = writeln!(
-                    self.body,
-                    "  {tag} = call zeroext i8 @__vex_vec_pop(ptr {vp}, ptr {pay})"
-                );
-                let _ = writeln!(self.body, "  store i8 {tag}, ptr {base}, align 1");
-                LlvmVal::Scalar {
-                    ty: "ptr",
-                    name: base,
-                }
+                self.emit_vec_read(&vp, None, *result_id, &inst.span)?
             }
             IrInstKind::VecLen { vec } => {
                 let (_, vp) = self.scalar(*vec, &inst.span)?;
+                let none_lbl = self.fresh_label("len_none");
+                let done_lbl = self.fresh_label("len_done");
+                let addr = self.emit_vec_len_addr(&vp, &none_lbl);
+                let made_lbl = self.current_block.clone();
+                let len = self.fresh();
+                let _ = writeln!(self.body, "  {len} = load i64, ptr {addr}, align 8");
+                let _ = writeln!(self.body, "  br label %{done_lbl}");
+                self.start_block(&none_lbl);
+                let _ = writeln!(self.body, "  br label %{done_lbl}");
+                self.start_block(&done_lbl);
                 let r = self.fresh();
-                let _ = writeln!(self.body, "  {r} = call i64 @__vex_vec_len(ptr {vp})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = phi i64 [ {len}, %{made_lbl} ], [ 0, %{none_lbl} ]"
+                );
                 LlvmVal::Scalar { ty: "i64", name: r }
             }
             IrInstKind::VecFree { vec } => {
@@ -2411,6 +2390,152 @@ impl FnEmitter<'_, '_> {
             );
         }
         p
+    }
+
+    /// `v.push(x)`: เขียนลงที่ว่างตรงๆ และเรียก runtime เมื่อเต็มหรือ `v` ยังไม่ถูกสร้าง
+    fn emit_vec_push(
+        &mut self,
+        vec: &str,
+        val: &LlvmVal,
+        elem_ty: IrType,
+        span: &Span,
+    ) -> Result<(), Box<Diagnostic>> {
+        let (size, align) = elem_ty.size_and_align_with(
+            self.mod_emit.ir.structs(),
+            self.mod_emit.ir.results(),
+            self.mod_emit.ir.enums(),
+        );
+        let slow_lbl = self.fresh_label("push_slow");
+        let done_lbl = self.fresh_label("push_done");
+
+        let len_addr = self.emit_vec_len_addr(vec, &slow_lbl);
+        let len = self.fresh();
+        let _ = writeln!(self.body, "  {len} = load i64, ptr {len_addr}, align 8");
+        let cap_addr = self.gep_offset(vec, VEC_CAP);
+        let cap = self.fresh();
+        let _ = writeln!(self.body, "  {cap} = load i64, ptr {cap_addr}, align 8");
+        let full = self.fresh();
+        let _ = writeln!(self.body, "  {full} = icmp eq i64 {len}, {cap}");
+        let fast_lbl = self.fresh_label("push_fast");
+        let _ = writeln!(
+            self.body,
+            "  br i1 {full}, label %{slow_lbl}, label %{fast_lbl}"
+        );
+        self.start_block(&fast_lbl);
+        let slot = self.emit_vec_slot(vec, &len, size);
+        self.emit_store_ty(&slot, val, elem_ty, span)?;
+        let next = self.fresh();
+        let _ = writeln!(self.body, "  {next} = add i64 {len}, 1");
+        let _ = writeln!(self.body, "  store i64 {next}, ptr {len_addr}, align 8");
+        let _ = writeln!(self.body, "  br label %{done_lbl}");
+
+        self.start_block(&slow_lbl);
+        let tmp = self.alloc_raw(size, align);
+        self.emit_store_ty(&tmp, val, elem_ty, span)?;
+        let failed = self.fresh();
+        let _ = writeln!(
+            self.body,
+            "  {failed} = call zeroext i8 @__vex_vec_push(ptr {vec}, ptr {tmp})"
+        );
+        let is_failed = self.fresh();
+        let _ = writeln!(self.body, "  {is_failed} = icmp ne i8 {failed}, 0");
+        self.emit_check_i1(&is_failed, "out of memory", "หน่วยความจำไม่พอ", span);
+        let _ = writeln!(self.body, "  br label %{done_lbl}");
+        self.start_block(&done_lbl);
+        Ok(())
+    }
+
+    /// `v.get(index)` หรือ `v.pop()` เมื่อไม่มี `index`; runtime เขียน `Err` ให้เมื่ออ่านไม่ได้
+    fn emit_vec_read(
+        &mut self,
+        vec: &str,
+        index: Option<&str>,
+        result_id: ResultId,
+        span: &Span,
+    ) -> Result<LlvmVal, Box<Diagnostic>> {
+        let res = self.result_def(result_id, span)?.clone();
+        let base = self.alloc_raw(res.size, res.align);
+        let pay = self.gep_offset(&base, res.payload_offset);
+        let (size, _) = res.ok.size_and_align_with(
+            self.mod_emit.ir.structs(),
+            self.mod_emit.ir.results(),
+            self.mod_emit.ir.enums(),
+        );
+        let slow_lbl = self.fresh_label("read_slow");
+        let done_lbl = self.fresh_label("read_done");
+
+        let len_addr = self.emit_vec_len_addr(vec, &slow_lbl);
+        let len = self.fresh();
+        let _ = writeln!(self.body, "  {len} = load i64, ptr {len_addr}, align 8");
+        let ok = self.fresh();
+        let _ = match index {
+            Some(i) => writeln!(self.body, "  {ok} = icmp ult i64 {i}, {len}"),
+            None => writeln!(self.body, "  {ok} = icmp ne i64 {len}, 0"),
+        };
+        let fast_lbl = self.fresh_label("read_fast");
+        let _ = writeln!(
+            self.body,
+            "  br i1 {ok}, label %{fast_lbl}, label %{slow_lbl}"
+        );
+        self.start_block(&fast_lbl);
+        let at = if let Some(i) = index {
+            i.to_string()
+        } else {
+            let last = self.fresh();
+            let _ = writeln!(self.body, "  {last} = sub i64 {len}, 1");
+            let _ = writeln!(self.body, "  store i64 {last}, ptr {len_addr}, align 8");
+            last
+        };
+        let slot = self.emit_vec_slot(vec, &at, size);
+        self.emit_memcpy(&pay, &slot, size);
+        let _ = writeln!(self.body, "  store i8 0, ptr {base}, align 1");
+        let _ = writeln!(self.body, "  br label %{done_lbl}");
+
+        self.start_block(&slow_lbl);
+        // ให้ runtime เขียนลงที่พักแยก ถ้าส่ง `pay` ไปตรงๆ LLVM จะเก็บผลลัพธ์ไว้ใน register ไม่ได้
+        let pay_size = res.size - res.payload_offset;
+        let tmp = self.alloc_raw(pay_size, res.align);
+        let call = match index {
+            Some(i) => format!("@__vex_vec_get(ptr {vec}, i64 {i}, ptr {tmp})"),
+            None => format!("@__vex_vec_pop(ptr {vec}, ptr {tmp})"),
+        };
+        let tag = self.fresh();
+        let _ = writeln!(self.body, "  {tag} = call zeroext i8 {call}");
+        self.emit_memcpy(&pay, &tmp, pay_size);
+        let _ = writeln!(self.body, "  store i8 {tag}, ptr {base}, align 1");
+        let _ = writeln!(self.body, "  br label %{done_lbl}");
+        self.start_block(&done_lbl);
+        Ok(LlvmVal::Scalar {
+            ty: "ptr",
+            name: base,
+        })
+    }
+
+    /// ที่อยู่ของ `len`; ไป `slow_lbl` เมื่อ `vec` ยังไม่ถูกสร้าง เช่น ฟิลด์ใน struct จาก `arena_alloc`
+    fn emit_vec_len_addr(&mut self, vec: &str, slow_lbl: &str) -> String {
+        let is_null = self.fresh();
+        let _ = writeln!(self.body, "  {is_null} = icmp eq ptr {vec}, null");
+        let made_lbl = self.fresh_label("vec_made");
+        let _ = writeln!(
+            self.body,
+            "  br i1 {is_null}, label %{slow_lbl}, label %{made_lbl}"
+        );
+        self.start_block(&made_lbl);
+        self.gep_offset(vec, VEC_LEN)
+    }
+
+    /// ที่อยู่ของสมาชิกลำดับ `at`
+    fn emit_vec_slot(&mut self, vec: &str, at: &str, size: u32) -> String {
+        let data = self.fresh();
+        let _ = writeln!(self.body, "  {data} = load ptr, ptr {vec}, align 8");
+        let off = self.fresh();
+        let _ = writeln!(self.body, "  {off} = mul i64 {at}, {size}");
+        let slot = self.fresh();
+        let _ = writeln!(
+            self.body,
+            "  {slot} = getelementptr inbounds i8, ptr {data}, i64 {off}"
+        );
+        slot
     }
 
     fn emit_arena_alloc(

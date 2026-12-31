@@ -67,6 +67,11 @@ use std/text
 type One struct {
     v i64
 }
+type Bare struct { }
+type Holder struct {
+    v Vec[i64]
+    n i64
+}
 type P struct {
     n i32
     s str
@@ -209,16 +214,19 @@ fn hide_addresses(text: &str) -> String {
     out + rest
 }
 
+fn source(c: &Case) -> String {
+    format!(
+        "{PRELUDE}\nfunc main() i32 {{\n    @arena(4096) {{\n{}\n    }}\n    return 0\n}}\n",
+        c.body
+    )
+}
+
 fn check(group: &str, cases: &[Case]) {
     let dir = TempDir::new(group);
     let mut failures = Vec::new();
     for c in cases {
         let file = PathBuf::from(format!("{}.vex", c.name));
-        let src = format!(
-            "{PRELUDE}\nfunc main() i32 {{\n    @arena(4096) {{\n{}\n    }}\n    return 0\n}}\n",
-            c.body
-        );
-        must(std::fs::write(dir.0.join(&file), src), "write");
+        must(std::fs::write(dir.0.join(&file), source(c)), "write");
         let (mut run, mut native) = both(&dir.0, &file, *c);
         for seen in [&mut run, &mut native] {
             seen.stderr = hide_addresses(&seen.stderr);
@@ -454,6 +462,92 @@ const COLLECTIONS: &[Case] = &[
         }
         io.println(m.len())
         "#,
+    ),
+    // `--release` แทรก `push`/`get`/`pop`/`len` ลงในโปรแกรม และเรียก runtime เมื่อเต็ม อ่านไม่ได้ หรือยังไม่สร้าง
+    case(
+        "vec_inline",
+        &["vec_push", "vec_get", "vec_pop", "vec_len"],
+        r#"
+        var b Vec[bool] = collections.vec_new(1)
+        var h Vec[u16] = collections.vec_new(3)
+        var w Vec[i64] = collections.vec_new(1)
+        var t Vec[str] = collections.vec_new(1)
+        var p Vec[P] = collections.vec_new(1)
+        var e Vec[Bare] = collections.vec_new(1)
+        for var i i32 = 0; i < 50; i += 1 {
+            b.push(i % 3 == 0)
+            h.push(u16(i * 700))
+            w.push(i64(i) * i64(i))
+            t.push(arena_str("t", i))
+            p.push(P { n: i, s: arena_str("p", i) })
+            e.push(Bare { })
+        }
+        io.println(b.len(), h.len(), w.len(), t.len(), p.len(), e.len())
+        for var i usize = 0; i < 53; i += 13 {
+            match b.get(i) {
+                Ok(v) { io.println(v) }
+                Err(m) { io.println(m) }
+            }
+            match h.get(i) {
+                Ok(v) { io.println(v) }
+                Err(m) { io.println(m) }
+            }
+            match t.get(i) {
+                Ok(v) { io.println(v) }
+                Err(m) { io.println(m) }
+            }
+            match p.get(i) {
+                Ok(v) { io.println(v.n, v.s) }
+                Err(m) { io.println(m) }
+            }
+        }
+        match w.get(50) {
+            Ok(_) { io.println("past the end") }
+            Err(m) { io.println(m) }
+        }
+        match w.get(18446744073709551615) {
+            Ok(_) { io.println("past the end") }
+            Err(m) { io.println(m) }
+        }
+        match e.pop() {
+            Ok(_) { io.println(e.len()) }
+            Err(m) { io.println(m) }
+        }
+        var sum i64 = 0
+        for {
+            match p.pop() {
+                Ok(v) { sum = sum * 3 % 1000003 + i64(v.n) }
+                Err(m) {
+                    io.println(m, sum, p.len())
+                    break
+                }
+            }
+        }
+        for {
+            match w.pop() {
+                Ok(v) { sum = sum * 3 % 1000003 + v }
+                Err(m) {
+                    io.println(m, sum, w.len())
+                    break
+                }
+            }
+        }
+        w.push(8)
+        match w.pop() {
+            Ok(v) { io.println(v, w.len()) }
+            Err(m) { io.println(m) }
+        }
+        var none []Holder = arena_alloc(1)
+        io.println(none[0].v.len())
+        match none[0].v.get(0) {
+            Ok(_) { io.println("made") }
+            Err(m) { io.println(m) }
+        }
+        match none[0].v.pop() {
+            Ok(_) { io.println("made") }
+            Err(m) { io.println(m) }
+        }
+"#,
     ),
     // ค่าทุกขนาด: 1, 4, 8 (`struct`), 16 และ 24 ไบต์
     case(
@@ -839,6 +933,40 @@ fn printing_matches() {
 #[test]
 fn collections_match() {
     check("collections", COLLECTIONS);
+}
+
+/// `check` เทียบเฉพาะทางที่ใช้ Cranelift ส่วน `build --release` สร้างโค้ดของ `Vec` ผ่าน LLVM เอง
+#[test]
+fn vecs_match_in_release() {
+    let dir = TempDir::new("vec_release");
+    let vex = env!("CARGO_BIN_EXE_vex");
+    let uses_vec = |c: &&Case| c.calls.iter().any(|call| call.starts_with("vec_"));
+    for c in COLLECTIONS.iter().filter(uses_vec) {
+        let file = format!("{}.vex", c.name);
+        must(std::fs::write(dir.0.join(&file), source(c)), "write");
+        let built = must(
+            Command::new(vex)
+                .args(["build", "--release", "--lang=en", &file, "-o", c.name])
+                .current_dir(&dir.0)
+                .output(),
+            "vex build --release",
+        );
+        assert!(built.status.success(), "{}: {built:?}", c.name);
+        let mut dev = observe(
+            Command::new(vex)
+                .args(["run", "--lang=en", &file])
+                .current_dir(&dir.0),
+            c.stdin,
+        );
+        let mut release = observe(
+            Command::new(dir.0.join(c.name)).current_dir(&dir.0),
+            c.stdin,
+        );
+        for seen in [&mut dev, &mut release] {
+            seen.stderr = hide_addresses(&seen.stderr);
+        }
+        assert_eq!(release, dev, "{}", c.name);
+    }
 }
 
 #[test]

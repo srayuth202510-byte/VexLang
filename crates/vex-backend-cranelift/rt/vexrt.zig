@@ -1061,11 +1061,18 @@ fn writeErr(out: [*]u8, comptime msg: []const u8) void {
 }
 
 const Vec = struct {
-    live: Live = .{ .destroy = destroy },
     data: [*]u8,
     len: usize = 0,
     cap: usize,
     size: usize,
+    live: Live = .{ .destroy = destroy },
+
+    // `vex-backend-llvm` อ่านและเขียนสามช่องนี้ตรงๆ (`VEC_LEN`, `VEC_CAP`)
+    comptime {
+        std.debug.assert(@offsetOf(Vec, "data") == 0);
+        std.debug.assert(@offsetOf(Vec, "len") == 8);
+        std.debug.assert(@offsetOf(Vec, "cap") == 16);
+    }
 
     fn at(v: *const Vec, i: usize) []u8 {
         return v.data[i * v.size ..][0..v.size];
