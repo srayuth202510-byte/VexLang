@@ -231,6 +231,7 @@ pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<
         diagnostics: Vec::new(),
         races: races::Races::default(),
         ranges: ranges::Ranges::default(),
+        other_paths: Vec::new(),
     };
 
     let funcs: Vec<&FuncDecl> = checked
@@ -261,6 +262,8 @@ struct OwnershipVerifier {
     structs: BTreeMap<String, StructInfo>,
     enums: BTreeMap<String, crate::EnumInfo>,
     scopes: ScopeSnapshot,
+    /// สถานะของเส้นทางอื่นที่จะมารวมกับเส้นทางที่กำลังตรวจ (`BUG-040`)
+    other_paths: Vec<ScopeSnapshot>,
     /// รายการตัวแปรที่ถูกอ่านภายใน `defer` แยกตาม lexical scope
     defer_reads: Vec<Vec<(String, Span)>>,
     /// ตัวแปรที่ `defer` จะโอนความเป็นเจ้าของออกไปตอนจบ scope (มีผลหลัง scope นั้นจบ)
@@ -1679,12 +1682,16 @@ impl OwnershipVerifier {
 
     /// ตรวจเงื่อนไข contract โดยเห็นเฉพาะพารามิเตอร์ (คู่กับ `lower_contract`)
     fn check_contract(&mut self, cond: &Expr) {
-        let mut inner_scopes = self.scopes.split_off(1.min(self.scopes.len()));
+        let inner_scopes = self.scopes.split_off(1.min(self.scopes.len()));
         let ensures = std::mem::take(&mut self.ensures);
         // `--release` ไม่ตรวจเงื่อนไขนี้
+        let known = self.other_paths.len();
+        self.other_paths.push(inner_scopes);
         self.unsurely(|s| s.check_expr(cond));
         self.ensures = ensures;
-        self.scopes.append(&mut inner_scopes);
+        for mut inner in self.other_paths.drain(known..) {
+            self.scopes.append(&mut inner);
+        }
     }
 
     /// ตรวจทุกแขนงของ `if`/`else if`/`else` แล้ว join สถานะ `MoveState`/taint/`sources`
@@ -1694,12 +1701,18 @@ impl OwnershipVerifier {
     }
 
     fn check_if_arms(&mut self, if_stmt: &IfStmt) -> bool {
-        let before = self.scopes.clone();
+        let known = self.other_paths.len();
+        self.other_paths.push(self.scopes.clone());
 
         let then_term = self.check_block(&if_stmt.then_block, true);
         let then_after = self.scopes.clone();
 
-        self.scopes = before;
+        if let Some(before) = self.other_paths.pop() {
+            self.scopes = before;
+        }
+        if !then_term {
+            self.other_paths.push(then_after.clone());
+        }
         let else_term = match &if_stmt.else_branch {
             Some(ElseBranch::If(nested)) => {
                 self.unsurely(|s| s.check_expr(&nested.cond));
@@ -1709,6 +1722,7 @@ impl OwnershipVerifier {
             None => false,
         };
         let else_after = self.scopes.clone();
+        self.other_paths.truncate(known);
 
         match (then_term, else_term) {
             (true, true) => {
@@ -1762,7 +1776,8 @@ impl OwnershipVerifier {
         }
 
         let before = self.scopes.clone();
-        let mut open_ends = Vec::new();
+        let known = self.other_paths.len();
+        self.other_paths.push(before.clone());
         for arm in &m.arms {
             self.scopes.clone_from(&before);
             self.push_scope();
@@ -1795,16 +1810,19 @@ impl OwnershipVerifier {
             }
             self.pop_scope();
             if !terminated {
-                open_ends.push(self.scopes.clone());
+                self.other_paths.push(self.scopes.clone());
             }
         }
         if let Some(block) = &m.else_block {
             self.scopes.clone_from(&before);
             if !self.check_block(block, true) {
-                open_ends.push(self.scopes.clone());
+                self.other_paths.push(self.scopes.clone());
             }
         }
         self.match_sources.truncate(sources_before);
+        // ตัวแรกคือสถานะก่อน `match`
+        let open_ends = self.other_paths.split_off(known + 1);
+        self.other_paths.truncate(known);
         if open_ends.is_empty() {
             return true;
         }
@@ -1884,6 +1902,10 @@ impl OwnershipVerifier {
         let scope_frames_before = self.scope_frames.clone();
         let race_frames_before = self.races.save_frames();
         let mut entry = pre_entry.clone();
+        let known = self.other_paths.len();
+        if cond_can_skip_body {
+            self.other_paths.push(pre_entry.clone());
+        }
         let (mut exit_snaps, back_edge_snap) = loop {
             let (exits, back_edge) = self.check_loop_body(cond, post, body, loop_span);
             let changed = back_edge
@@ -1899,6 +1921,7 @@ impl OwnershipVerifier {
             self.scopes.clone_from(&entry);
         };
 
+        self.other_paths.truncate(known);
         if cond_can_skip_body {
             exit_snaps.push(pre_entry);
             if let Some(be) = back_edge_snap {
@@ -1954,6 +1977,8 @@ impl OwnershipVerifier {
         if !frame.continue_snapshots.is_empty() {
             let joined_cont = Self::join_snapshots(&frame.continue_snapshots);
             self.scopes = joined_cont;
+            let known = self.other_paths.len();
+            self.other_paths.extend_from_slice(&frame.break_snapshots);
             if let Some(post_stmt) = post {
                 self.unsurely(|s| {
                     let _ = s.check_stmt(post_stmt);
@@ -1962,6 +1987,7 @@ impl OwnershipVerifier {
             if let Some(c) = cond {
                 self.check_expr(c);
             }
+            self.other_paths.truncate(known);
             self.check_loop_back_edge(&frame.pre_live_outer);
             self.check_next_iteration(first_touch, &frame);
             back_edge_snap = Some(self.scopes.clone());
