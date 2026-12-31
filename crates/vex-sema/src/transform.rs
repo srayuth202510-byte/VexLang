@@ -61,6 +61,10 @@ pub(crate) fn substitute_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeE
             span: ty.span.clone(),
         },
         TypeKind::CancelToken => ty.clone(),
+        TypeKind::Channel(elem) => TypeExpr {
+            kind: TypeKind::Channel(Box::new(substitute_type_expr(elem, subst))),
+            span: ty.span.clone(),
+        },
         TypeKind::UserGeneric { name, args } => TypeExpr {
             kind: TypeKind::UserGeneric {
                 name: name.clone(),

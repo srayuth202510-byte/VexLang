@@ -840,6 +840,15 @@ impl<'a> Parser<'a> {
                         span: merge_span(&name_span, &close.span),
                     });
                 }
+                "Channel" => {
+                    let _ = self.bump();
+                    let elem = self.parse_type_expr()?;
+                    let close = self.expect(&TokenKind::RBracket, "`]` in `Channel[T]`")?;
+                    return Ok(TypeExpr {
+                        kind: TypeKind::Channel(Box::new(elem)),
+                        span: merge_span(&name_span, &close.span),
+                    });
+                }
                 _ => {
                     let _ = self.bump();
                     let mut args = Vec::new();
@@ -2505,16 +2514,29 @@ func main() Result[i64, str] {
     #[test]
     fn parses_scope_spawn_task_and_cancel_token() {
         let src = r#"package main
-func work(tok CancelToken, a i64, inout b i64) i64 { return a + b }
+use std/collections
+func work(tok CancelToken, ch Channel[i64], a i64, inout b i64) Result[i64, str] {
+    if tok.is_cancelled() {
+        tok.cancel()
+        return Err("cancelled")
+    }
+    ch.send(move a)?
+    ch.close()
+    _ = ch.recv()
+    return Ok(b)
+}
 func main() i32 {
     var out i64 = 0
+    var ch Channel[i64] = chan_new(8)
+    var cv Channel[Vec[i64]] = chan_new(4)
+    _ = cv
     @scope {
         t := spawn work(out, inout out)
         var t2 Task[i64] = t
         _ = t2.join()
     }
     @scope(tok) {
-        t := spawn work(tok, 1, inout out)
+        t := spawn work(tok, ch, 1, inout out)
         _ = t.join()
     }
     return 0

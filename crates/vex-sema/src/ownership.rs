@@ -1255,7 +1255,7 @@ impl OwnershipVerifier {
     /// ตรวจว่าฟิลด์ที่ถือ container แทนสถานะ "ย้ายออกแล้ว" ด้วยค่า null ได้ทุกตัว
     fn is_nullable_owned(&self, ty: &Type) -> bool {
         match ty {
-            Type::Vec(_) | Type::Map { .. } | Type::SlotMap(_) => true,
+            Type::Vec(_) | Type::Map { .. } | Type::SlotMap(_) | Type::Channel(_) => true,
             Type::Struct(name) => self.structs.get(name).is_some_and(|info| {
                 info.fields
                     .iter()
@@ -1899,7 +1899,199 @@ impl OwnershipVerifier {
             }
             self.check_expr(base);
             self.consume_temporary(base);
+            let is_chan_send =
+                name == "send" && matches!(self.infer_expr_type(base), Some(Type::Channel(_)));
             let mut any_arg_zero_tainted = false;
+            if is_chan_send {
+                for arg in args {
+                    if arg.mode != ParamMode::Move {
+                        let mode_word = Self::mode_name(arg.mode);
+                        let snippet = Self::expr_snippet(&arg.expr);
+                        self.emit_with_edit(
+                            "E0204",
+                            "param_mode_mismatch",
+                            arg.span.clone(),
+                            format!("`Channel.send` requires `move` argument, found `{mode_word}`"),
+                            format!(
+                                "`Channel.send` ต้องระบุโหมด `move` แต่อาร์กิวเมนต์เป็น `{mode_word}`"
+                            ),
+                            SuggestedEdit {
+                                span: arg.span.clone(),
+                                replacement: format!("move {snippet}"),
+                                description: "เปลี่ยนโหมดอาร์กิวเมนต์ของ `Channel.send` เป็น `move`"
+                                    .to_string(),
+                            },
+                        );
+                    }
+                    self.check_match_source_unchanged(&arg.expr, &arg.span);
+                    if let ExprKind::Ident(var_name) = &arg.expr.kind {
+                        if self.lookup_var(var_name).is_some_and(|v| v.is_inout_param) {
+                            self.emit_with_edit(
+                                "E0204",
+                                "cannot_move_inout_param",
+                                arg.span.clone(),
+                                format!("cannot `move` out of `inout` parameter `{var_name}`"),
+                                format!("ห้าม `move` พารามิเตอร์ `inout` (`{var_name}`) ออกนอกฟังก์ชัน"),
+                                SuggestedEdit {
+                                    span: arg.span.clone(),
+                                    replacement: var_name.clone(),
+                                    description: format!(
+                                        "ส่งค่าสำเนาแทนการ `move` พารามิเตอร์ `inout` (`{var_name}`)"
+                                    ),
+                                },
+                            );
+                        } else if self.lookup_var(var_name).is_some_and(|v| {
+                            v.is_let_param
+                                && v.ty.as_ref().is_none_or(|t| !t.is_copy(&self.structs))
+                        }) {
+                            self.emit_with_edit(
+                                "E0204",
+                                "cannot_move_let_param",
+                                arg.span.clone(),
+                                format!(
+                                    "cannot `move` non-Copy `let` parameter `{var_name}` (caller retains ownership)"
+                                ),
+                                format!(
+                                    "ห้าม `move` พารามิเตอร์ `let` ชนิด non-Copy (`{var_name}`) เนื่องจากผู้เรียกยังคงเป็นเจ้าของ"
+                                ),
+                                SuggestedEdit {
+                                    span: arg.span.clone(),
+                                    replacement: var_name.clone(),
+                                    description: format!(
+                                        "เปลี่ยนหัวฟังก์ชันของพารามิเตอร์ `{var_name}` เป็น `move {var_name} ...`"
+                                    ),
+                                },
+                            );
+                        } else if self.match_payload_root(&arg.expr).is_some() {
+                            self.emit_move_out_of_match_payload(var_name, &arg.span);
+                        }
+                    } else if matches!(
+                        arg.expr.kind,
+                        ExprKind::Field { .. }
+                            | ExprKind::Index { .. }
+                            | ExprKind::Slice { .. }
+                            | ExprKind::Unary {
+                                op: UnaryOp::Deref,
+                                ..
+                            }
+                    ) && !(self.expr_owns_container(&arg.expr)
+                        && self.movable_field_root(&arg.expr).is_some())
+                    {
+                        let snippet = Self::expr_snippet(&arg.expr);
+                        self.emit_with_edit(
+                            "E0204",
+                            "partial_move_forbidden",
+                            arg.span.clone(),
+                            "partial or indirect `move` is not allowed; move the whole variable instead",
+                            "ห้าม `move` เฉพาะบางฟิลด์/สมาชิก slice หรือผ่าน pointer ต้อง `move` ทั้งตัวแปร",
+                            SuggestedEdit {
+                                span: arg.span.clone(),
+                                replacement: snippet,
+                                description:
+                                    "ย้ายค่าทั้งตัวแปรหรือคัดลอกค่าแทน partial/indirect `move`"
+                                        .to_string(),
+                            },
+                        );
+                    }
+                    self.check_expr(&arg.expr);
+                    any_arg_zero_tainted |= self.expr_zero_on_free_tainted(&arg.expr);
+                    if !self.in_spawn_args
+                        && let Some(path) = Self::extract_place_path(&arg.expr)
+                    {
+                        self.check_scope_parent_access(&path, true, &arg.span);
+                    }
+                }
+                let mut emitted_task_escape = false;
+                let chan_has_task = match self.infer_expr_type(base) {
+                    Some(Type::Channel(elem)) => elem.contains_task(&self.structs, &self.enums),
+                    _ => false,
+                };
+                if let Some(arg) = args.first()
+                    && (chan_has_task
+                        || self
+                            .infer_expr_type(&arg.expr)
+                            .is_some_and(|t| t.contains_task(&self.structs, &self.enums)))
+                {
+                    emitted_task_escape = true;
+                    self.emit_with_edit(
+                        "E0209",
+                        "task_escape_channel",
+                        callee.span.clone(),
+                        "cannot send `Task[T]` through a `Channel`",
+                        "ห้ามส่ง `Task[T]` ผ่าน `Channel`",
+                        SuggestedEdit {
+                            span: arg.span.clone(),
+                            replacement: format!("{}.join()", Self::expr_snippet(&arg.expr)),
+                            description: "เรียก `.join()` ก่อนส่งผลลัพธ์ผ่าน `Channel`".to_string(),
+                        },
+                    );
+                }
+                if let Some(root) = Self::extract_place_path(base).map(|p| p.root) {
+                    let target_reach = self
+                        .raw_sources(base)
+                        .reach()
+                        .map_or_else(|| self.write_reach(base), |r| r.min(self.write_reach(base)));
+                    let values = self.args_sources(args);
+                    if !emitted_task_escape {
+                        let escaped = self.check_ref_store(
+                            &root,
+                            values.escaping(target_reach),
+                            &callee.span,
+                        );
+                        self.diagnostics.extend(escaped);
+                        if let Some(region) = self.escaping_region(&values, target_reach) {
+                            self.emit_with_edit(
+                                "E0209",
+                                "arena_escape",
+                                callee.span.clone(),
+                                format!(
+                                    "value allocated in `@arena`{region} cannot be sent through outer `Channel` `{root}`"
+                                ),
+                                format!(
+                                    "ห้ามส่งค่าที่จองใน `@arena`{region} ผ่าน `Channel` `{root}` ที่อยู่ขอบเขตชั้นนอก"
+                                ),
+                                SuggestedEdit {
+                                    span: callee.span.clone(),
+                                    replacement: format!("/* move @arena outside `{root}` */"),
+                                    description:
+                                        "ย้าย `@arena` ออกไปยังขอบเขตชั้นนอก หรือคัดลอกเป็นค่า Copy scalar ก่อนส่ง"
+                                            .to_string(),
+                                },
+                            );
+                        }
+                    }
+                    if any_arg_zero_tainted {
+                        self.taint_stored_memory(&root);
+                    }
+                    let memory = match self.target_memory(base) {
+                        Some(b) => Some(self.raw_sources(b).memory(false)),
+                        None if matches!(base.kind, ExprKind::Ident(_)) => {
+                            Some(self.raw_sources(base).memory(false))
+                        }
+                        None => None,
+                    };
+                    self.store_sources(
+                        Some(&root),
+                        memory.as_ref(),
+                        &values.nested(1),
+                        any_arg_zero_tainted,
+                    );
+                }
+                for arg in args {
+                    if let ExprKind::Ident(var_name) = &arg.expr.kind
+                        && let Some(var) = self.lookup_var_mut(var_name)
+                        && !var.is_inout_param
+                        && !var.is_let_param
+                    {
+                        var.state = MoveState::Moved(arg.span.clone());
+                    } else if !is_place_expr(&arg.expr)
+                        || self.movable_field_root(&arg.expr).is_some()
+                    {
+                        self.consume_owned(&arg.expr);
+                    }
+                }
+                return;
+            }
             for arg in args {
                 if arg.mode != ParamMode::Let {
                     let mode_word = Self::mode_name(arg.mode);
@@ -2009,7 +2201,13 @@ impl OwnershipVerifier {
         let sig_opt = self.functions.get(name).cloned();
         let is_let_only = matches!(
             name.as_str(),
-            "Ok" | "Err" | "arena_alloc" | "arena_str" | "slotmap_new" | "vec_new" | "map_new"
+            "Ok" | "Err"
+                | "arena_alloc"
+                | "arena_str"
+                | "slotmap_new"
+                | "vec_new"
+                | "map_new"
+                | "chan_new"
         ) || Type::from_primitive_name(name).is_some()
             || sig_opt.as_ref().is_some_and(|s| s.is_extern);
 
@@ -2165,21 +2363,20 @@ impl OwnershipVerifier {
 
         let args_sources = self.args_sources(args);
 
-        // 2.5) Local O(n) Type-Directed (`D-016`): ป้องกัน region escape / ref escape และส่งต่อ taint ผ่านพารามิเตอร์ `inout`
+        // 2.5) Local O(n) Type-Directed (`D-016`): ป้องกัน region escape / ref escape และส่งต่อ taint ผ่านพารามิเตอร์ `inout` หรือ `Channel[T]`
         for (idx, arg) in args.iter().enumerate() {
-            if arg.mode != ParamMode::Inout {
+            let param_ty = sig.params.get(idx);
+            let is_inout = arg.mode == ParamMode::Inout;
+            let has_chan = param_ty.is_some_and(|t| self.type_contains_channel(t));
+            if !is_inout && !has_chan {
                 continue;
             }
             let Some(root) = Self::extract_place_path(&arg.expr).map(|p| p.root) else {
                 continue;
             };
-            if sig
-                .params
-                .get(idx)
-                .is_some_and(|t| t.can_hold_region_ref(&self.structs))
-            {
+            if is_inout && param_ty.is_some_and(|t| t.can_hold_region_ref(&self.structs)) {
                 // ฟังก์ชันอาจเขียนทับตัวแปรเองหรือเขียนผ่านมันไปยังหน่วยความจำที่มันชี้
-                let target_reach = if self.shares_ref_memory(sig.params.get(idx)) {
+                let target_reach = if self.shares_ref_memory(param_ty) {
                     let memory = self.expr_sources(&arg.expr).memory(true);
                     self.write_reach(&arg.expr)
                         .min(memory.reach().unwrap_or(REACH_NONE))
@@ -2230,21 +2427,48 @@ impl OwnershipVerifier {
                             },
                         );
                 }
+            } else if has_chan && param_ty.is_some_and(|t| self.type_contains_channel_of_ref(t)) {
+                let target_reach = self.raw_sources(&arg.expr).reach().map_or_else(
+                    || self.write_reach(&arg.expr),
+                    |r| r.min(self.write_reach(&arg.expr)),
+                );
+                let escaped =
+                    self.check_ref_store(&root, args_sources.escaping(target_reach), &arg.span);
+                self.diagnostics.extend(escaped);
+                if let Some(region) = self.escaping_region(&args_sources, target_reach) {
+                    self.emit_with_edit(
+                        "E0209",
+                        "arena_escape",
+                        arg.span.clone(),
+                        format!(
+                            "value allocated in `@arena`{region} may escape through outer `Channel` argument `{root}` in call to `{name}`"
+                        ),
+                        format!(
+                            "ค่าที่จองใน `@arena`{region} อาจหลุดออกนอกขอบเขตผ่าน `Channel` `{root}` ในการเรียก `{name}`"
+                        ),
+                        SuggestedEdit {
+                            span: arg.span.clone(),
+                            replacement: format!("/* move @arena outside `{root}` */"),
+                            description:
+                                "ย้าย `@arena` ออกไปยังขอบเขตชั้นนอก หรือหลีกเลี่ยงการส่งค่าจาก arena คู่กับ `Channel` ชั้นนอก"
+                                    .to_string(),
+                        },
+                    );
+                }
             }
             if any_arg_zero_tainted {
                 self.taint_stored_memory(&root);
             }
-            if sig
-                .params
-                .get(idx)
-                .is_some_and(|t| t.can_hold_region_ref(&self.structs))
+            if (is_inout && param_ty.is_some_and(|t| t.can_hold_region_ref(&self.structs)))
+                || (has_chan && param_ty.is_some_and(|t| self.type_contains_channel_of_ref(t)))
             {
                 // ฟังก์ชันอาจเก็บอาร์กิวเมนต์ใดก็ได้ลงในตัวแปรหรือในหน่วยความจำที่มันชี้
-                let plain = self.is_plain_memory(sig.params.get(idx));
+                let plain = self.is_plain_memory(param_ty);
                 let memory = self.expr_sources(&arg.expr).memory(!plain);
-                self.check_param_store(&memory, &args_sources, &arg.span);
+                if is_inout {
+                    self.check_param_store(&memory, &args_sources, &arg.span);
+                }
                 // หยิบสิ่งที่อยู่ลึกในอาร์กิวเมนต์อื่นขึ้นมาเก็บก็ได้
-                let param_ty = sig.params.get(idx);
                 let inside = param_ty.and_then(|t| self.stored_types(t));
                 let picked = self.picked_sources(args, inside.as_ref());
                 let mut whole = BTreeSet::new();
@@ -2700,6 +2924,9 @@ impl OwnershipVerifier {
                 .resolve_type_readonly(elem)
                 .map(|t| Type::Task(Box::new(t))),
             TypeKind::CancelToken => Some(Type::CancelToken),
+            TypeKind::Channel(elem) => self
+                .resolve_type_readonly(elem)
+                .map(|t| Type::Channel(Box::new(t))),
             TypeKind::UserGeneric { name, args } => {
                 if name == "Vec" && args.len() == 1 {
                     return self
@@ -2863,6 +3090,23 @@ impl OwnershipVerifier {
                         "join" => Some(*inner),
                         _ => None,
                     },
+                    Type::CancelToken => match name.as_str() {
+                        "is_cancelled" => Some(Type::Bool),
+                        "cancel" => Some(Type::Void),
+                        _ => None,
+                    },
+                    Type::Channel(elem) => match name.as_str() {
+                        "send" => Some(Type::Result {
+                            ok: Box::new(Type::Void),
+                            err: Box::new(Type::Str),
+                        }),
+                        "recv" => Some(Type::Result {
+                            ok: elem,
+                            err: Box::new(Type::Str),
+                        }),
+                        "close" => Some(Type::Void),
+                        _ => None,
+                    },
                     Type::TestingT => {
                         if name == "must" {
                             args.first()
@@ -3010,6 +3254,72 @@ impl OwnershipVerifier {
         })
     }
 
+    /// ตรวจว่าชนิดนี้มี `Channel[T]` โดยตรงหรือซ้อนอยู่ภายใน (`D-041`)
+    fn type_contains_channel(&self, ty: &Type) -> bool {
+        fn inner(this: &OwnershipVerifier, ty: &Type, visited: &mut BTreeSet<String>) -> bool {
+            match ty {
+                Type::Channel(_) => true,
+                Type::Slice(t) | Type::Vec(t) | Type::SlotMap(t) | Type::Task(t) => {
+                    inner(this, t, visited)
+                }
+                Type::Map { key, val } => inner(this, key, visited) || inner(this, val, visited),
+                Type::Result { ok, err } => inner(this, ok, visited) || inner(this, err, visited),
+                Type::Struct(name) => {
+                    visited.insert(name.clone())
+                        && this
+                            .structs
+                            .get(name)
+                            .is_some_and(|s| s.fields.iter().any(|f| inner(this, &f.ty, visited)))
+                }
+                Type::Enum(name) => {
+                    visited.insert(name.clone())
+                        && this.enums.get(name).is_some_and(|e| {
+                            e.variants
+                                .iter()
+                                .flat_map(|v| &v.fields)
+                                .any(|f| inner(this, f, visited))
+                        })
+                }
+                _ => false,
+            }
+        }
+        inner(self, ty, &mut BTreeSet::new())
+    }
+
+    /// ตรวจว่าชนิดนี้มี `Channel[T]` ที่ `T` ถือการอ้างอิงที่ผูกกับ `@arena` ได้
+    fn type_contains_channel_of_ref(&self, ty: &Type) -> bool {
+        fn inner(this: &OwnershipVerifier, ty: &Type, visited: &mut BTreeSet<String>) -> bool {
+            match ty {
+                Type::Channel(elem) => {
+                    elem.can_hold_region_ref(&this.structs) || inner(this, elem, visited)
+                }
+                Type::Slice(t) | Type::Vec(t) | Type::SlotMap(t) | Type::Task(t) => {
+                    inner(this, t, visited)
+                }
+                Type::Map { key, val } => inner(this, key, visited) || inner(this, val, visited),
+                Type::Result { ok, err } => inner(this, ok, visited) || inner(this, err, visited),
+                Type::Struct(name) => {
+                    visited.insert(name.clone())
+                        && this
+                            .structs
+                            .get(name)
+                            .is_some_and(|s| s.fields.iter().any(|f| inner(this, &f.ty, visited)))
+                }
+                Type::Enum(name) => {
+                    visited.insert(name.clone())
+                        && this.enums.get(name).is_some_and(|e| {
+                            e.variants
+                                .iter()
+                                .flat_map(|v| &v.fields)
+                                .any(|f| inner(this, f, visited))
+                        })
+                }
+                _ => false,
+            }
+        }
+        inner(self, ty, &mut BTreeSet::new())
+    }
+
     /// ค่าชนิดนี้ชี้หน่วยความจำที่สมาชิกตรงตาม `pointee` หรือไม่
     fn type_shares_memory(&self, ty: &Type, fuel: u8, pointee: &dyn Fn(&Type) -> bool) -> bool {
         // ชนิดที่ซ้อนลึกผิดปกติถือว่าชี้ได้ (`P1`)
@@ -3018,7 +3328,9 @@ impl OwnershipVerifier {
         };
         let inner = |t: &Type| self.type_shares_memory(t, fuel, pointee);
         match ty {
-            Type::Slice(elem) | Type::ConstPtr(elem) | Type::MutPtr(elem) => pointee(elem),
+            Type::Slice(elem) | Type::ConstPtr(elem) | Type::MutPtr(elem) | Type::Channel(elem) => {
+                pointee(elem)
+            }
             Type::Vec(elem) | Type::SlotMap(elem) => inner(elem),
             Type::Map { key, val } => inner(key) || inner(val),
             Type::Result { ok, err } => inner(ok) || inner(err),
@@ -3198,7 +3510,7 @@ impl OwnershipVerifier {
     fn call_sources(&self, call: &Expr, callee: &Expr, args: &[CallArg]) -> Sources {
         match &callee.kind {
             ExprKind::Ident(name) => match name.as_str() {
-                "arena_alloc" | "slotmap_new" | "vec_new" | "map_new" => {
+                "arena_alloc" | "slotmap_new" | "vec_new" | "map_new" | "chan_new" => {
                     self.allocation(call, None)
                 }
                 "arena_str" => self.allocation(call, Some(Type::Str)),
@@ -3291,7 +3603,7 @@ impl OwnershipVerifier {
         let known = self.collect_ref_types(ty, &mut handles)
             && !handles.iter().any(Type::is_pointer)
             && handles.iter().all(|h| match h {
-                Type::Slice(t) | Type::Vec(t) | Type::SlotMap(t) => {
+                Type::Slice(t) | Type::Vec(t) | Type::SlotMap(t) | Type::Channel(t) => {
                     self.collect_ref_types(t, &mut stored)
                 }
                 Type::Map { key, val } => {
@@ -3485,7 +3797,8 @@ impl OwnershipVerifier {
             | Type::ConstPtr(t)
             | Type::MutPtr(t)
             | Type::Vec(t)
-            | Type::SlotMap(t) => self.collect_ref_types(t, seen),
+            | Type::SlotMap(t)
+            | Type::Channel(t) => self.collect_ref_types(t, seen),
             Type::Map { key: a, val: b } | Type::Result { ok: a, err: b } => {
                 self.collect_ref_types(a, seen) && self.collect_ref_types(b, seen)
             }
@@ -3516,10 +3829,12 @@ impl OwnershipVerifier {
         match &result.kind {
             ExprKind::Dbg { expr: inner } => return self.error_sources(inner),
             ExprKind::Call { callee, args } => match &callee.kind {
-                // ข้อความผิดพลาดของ std และ `Get`/`get` เป็นข้อความคงที่ มีแต่ `Ok` ที่อาจอยู่ใน arena
+                // ข้อความผิดพลาดของ std, `Get`/`get` และ `Channel.send`/`recv` เป็นข้อความคงที่ มีแต่ `Ok` ที่อาจอยู่ใน arena
                 ExprKind::Field { base, name }
                     if self.std_module_alias(base).is_some()
-                        || matches!(name.as_str(), "Get" | "get") =>
+                        || matches!(name.as_str(), "Get" | "get")
+                        || (matches!(name.as_str(), "send" | "recv")
+                            && matches!(self.infer_expr_type(base), Some(Type::Channel(_)))) =>
                 {
                     return Sources::default();
                 }
@@ -3589,7 +3904,12 @@ impl OwnershipVerifier {
                 if let ExprKind::Ident(name) = &callee.kind
                     && matches!(
                         name.as_str(),
-                        "arena_alloc" | "arena_str" | "slotmap_new" | "vec_new" | "map_new"
+                        "arena_alloc"
+                            | "arena_str"
+                            | "slotmap_new"
+                            | "vec_new"
+                            | "map_new"
+                            | "chan_new"
                     )
                     && self.region_stack.last().is_some_and(|r| r.zero_on_free)
                 {

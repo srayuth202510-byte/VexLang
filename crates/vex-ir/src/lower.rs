@@ -803,9 +803,12 @@ impl<'m> FnLowerer<'m> {
         }
     }
 
-    /// ตรวจว่าเป็น container บน heap โดยตรง (`SlotMap`/`Vec`/`Map`)
+    /// ตรวจว่าเป็น container บน heap โดยตรง (`SlotMap`/`Vec`/`Map`/`Channel`)
     fn is_owned_container(ty: &Type) -> bool {
-        matches!(ty, Type::SlotMap(_) | Type::Vec(_) | Type::Map { .. })
+        matches!(
+            ty,
+            Type::SlotMap(_) | Type::Vec(_) | Type::Map { .. } | Type::Channel(_)
+        )
     }
 
     /// ตรวจว่าชนิดเป็นหรือมี owned container ซ้อนอยู่ภายใน (`D-025`)
@@ -929,7 +932,7 @@ impl<'m> FnLowerer<'m> {
             return;
         }
         match ty {
-            Type::Vec(_) | Type::Map { .. } | Type::SlotMap(_) => {
+            Type::Vec(_) | Type::Map { .. } | Type::SlotMap(_) | Type::Channel(_) => {
                 self.emit_container_free(val, ty, span);
             }
             Type::Struct(name) => {
@@ -1061,6 +1064,16 @@ impl<'m> FnLowerer<'m> {
                     IrInstKind::LiveTransfer {
                         ptr: val,
                         kind: ContainerKind::SlotMap,
+                        attach,
+                    },
+                    span.clone(),
+                );
+            }
+            Type::Channel(_) => {
+                self.emit_void(
+                    IrInstKind::LiveTransfer {
+                        ptr: val,
+                        kind: ContainerKind::Channel,
                         attach,
                     },
                     span.clone(),
@@ -1345,6 +1358,9 @@ impl<'m> FnLowerer<'m> {
             }
             Type::Map { .. } => {
                 self.emit_void(IrInstKind::MapFree { map: ptr }, span.clone());
+            }
+            Type::Channel(_) => {
+                self.emit_void(IrInstKind::ChanFree { chan: ptr }, span.clone());
             }
             _ => {}
         }
@@ -2330,6 +2346,9 @@ impl<'m> FnLowerer<'m> {
                 self.resolve_ast_type(elem).map(|t| Type::Task(Box::new(t)))
             }
             vex_parser::TypeKind::CancelToken => Some(Type::CancelToken),
+            vex_parser::TypeKind::Channel(elem) => self
+                .resolve_ast_type(elem)
+                .map(|t| Type::Channel(Box::new(t))),
         }
     }
 
@@ -3227,6 +3246,9 @@ impl<'m> FnLowerer<'m> {
         if name == "map_new" {
             return self.lower_map_new(args, expected, span);
         }
+        if name == "chan_new" {
+            return self.lower_chan_new(args, expected, span);
+        }
 
         // built-in `slotmap_new(cap)` สำหรับ `SlotMap[T]`
         if name == "slotmap_new" {
@@ -3494,6 +3516,80 @@ impl<'m> FnLowerer<'m> {
                 key_size,
                 val_size,
                 val_align,
+            },
+            span.clone(),
+        );
+        Some((ptr, exp.clone(), IrType::Ptr))
+    }
+
+    /// lower การสร้าง bounded `Channel[T]` พร้อมสังเคราะห์ `drop_elem_thunk` หาก `T` เป็นเจ้าของ container (`D-041`)
+    fn lower_chan_new(
+        &mut self,
+        args: &[CallArg],
+        expected: Option<&Type>,
+        span: &Span,
+    ) -> Option<(ValueId, Type, IrType)> {
+        let Some(exp @ Type::Channel(elem)) = expected else {
+            return None;
+        };
+        let elem_ir = self.module.sema_to_ir(elem, span)?;
+        let (elem_size, elem_align) = elem_ir.size_and_align_with(
+            &self.module.structs,
+            &self.module.results,
+            &self.module.enums,
+        );
+        let (cap_val, _, _) = self.lower_expr(&args.first()?.expr, Some(&Type::Usize))?;
+        let drop_elem_thunk = if self.owns_container(elem) && elem_size > 0 {
+            let drop_id = self.module.alloc_thunk_func("__vex_chan_drop_thunk", span);
+            let mut dl = FnLowerer {
+                module: self.module,
+                next_val: 1,
+                slots: Vec::new(),
+                blocks: Vec::new(),
+                cur_bb: BlockId(0),
+                scopes: Vec::new(),
+                cleanup_scopes: Vec::new(),
+                scope_handles: Vec::new(),
+                arena_handles: Vec::new(),
+                arena_zero_flags: Vec::new(),
+                next_region_id: 0,
+                loop_stack: Vec::new(),
+                temps: Vec::new(),
+                ret_sema: Type::Void,
+                ret_ir: IrType::Void,
+                ensures: Vec::new(),
+            };
+            let entry = dl.new_block();
+            dl.cur_bb = entry;
+            let ctx_val = ValueId(0);
+            let elem_val = dl.emit_val(
+                elem_ir,
+                IrInstKind::Load {
+                    ptr: ctx_val,
+                    ty: elem_ir,
+                },
+                span.clone(),
+            );
+            dl.emit_live_transfer_value(elem_val, elem, true, span);
+            dl.emit_drop_value(elem_val, elem, span);
+            dl.terminate(IrTerminator::Ret {
+                value: None,
+                span: span.clone(),
+            });
+            let f = &mut dl.module.functions[drop_id.0 as usize];
+            f.slots = dl.slots;
+            f.blocks = dl.blocks;
+            Some(drop_id)
+        } else {
+            None
+        };
+        let ptr = self.emit_val(
+            IrType::Ptr,
+            IrInstKind::ChanNew {
+                cap: cap_val,
+                elem_size,
+                elem_align: elem_align.max(1),
+                drop_elem_thunk,
             },
             span.clone(),
         );
@@ -3852,13 +3948,6 @@ impl<'m> FnLowerer<'m> {
                 };
                 let loaded = if *sz == 0 {
                     continue;
-                } else if *mode != ParamMode::Inout
-                    && matches!(
-                        stored_ir,
-                        IrType::Struct(_) | IrType::Result(_) | IrType::Enum(_)
-                    )
-                {
-                    field_ptr
                 } else {
                     tl.emit_val(
                         *stored_ir,
@@ -3962,21 +4051,14 @@ impl<'m> FnLowerer<'m> {
                     span.clone(),
                 )
             };
-            let res_val = if matches!(
+            let res_val = dl.emit_val(
                 ret_ir,
-                IrType::Struct(_) | IrType::Result(_) | IrType::Enum(_)
-            ) {
-                res_ptr
-            } else {
-                dl.emit_val(
-                    ret_ir,
-                    IrInstKind::Load {
-                        ptr: res_ptr,
-                        ty: ret_ir,
-                    },
-                    span.clone(),
-                )
-            };
+                IrInstKind::Load {
+                    ptr: res_ptr,
+                    ty: ret_ir,
+                },
+                span.clone(),
+            );
             dl.emit_live_transfer_value(res_val, &sig.ret, true, span);
             dl.emit_drop_value(res_val, &sig.ret, span);
             dl.terminate(IrTerminator::Ret {
@@ -4051,22 +4133,137 @@ impl<'m> FnLowerer<'m> {
                 return None;
             }
             let ptr = out_buf?;
-            let val = if matches!(
+            let val = self.emit_val(
                 inner_ir,
-                IrType::Struct(_) | IrType::Result(_) | IrType::Enum(_)
-            ) {
-                ptr
-            } else {
-                self.emit_val(
-                    inner_ir,
-                    IrInstKind::Load { ptr, ty: inner_ir },
-                    span.clone(),
-                )
-            };
+                IrInstKind::Load { ptr, ty: inner_ir },
+                span.clone(),
+            );
             if self.owns_container(&inner_sema) {
                 self.emit_live_transfer_value(val, &inner_sema, true, span);
             }
             return Some((val, inner_sema, inner_ir));
+        }
+        if map_sema == Type::CancelToken {
+            return match method {
+                "is_cancelled" => {
+                    let val = self.emit_val(
+                        IrType::Bool,
+                        IrInstKind::ScopeIsCancelled { scope: map_val },
+                        span.clone(),
+                    );
+                    Some((val, Type::Bool, IrType::Bool))
+                }
+                "cancel" => {
+                    self.emit_void(IrInstKind::ScopeCancel { scope: map_val }, span.clone());
+                    None
+                }
+                _ => None,
+            };
+        }
+        if let Type::Channel(ref elem_sema) = map_sema {
+            let elem_sema = (**elem_sema).clone();
+            return match method {
+                "close" => {
+                    self.emit_void(IrInstKind::ChanClose { chan: map_val }, span.clone());
+                    None
+                }
+                "send" => {
+                    let elem_ir = self.module.sema_to_ir(&elem_sema, span)?;
+                    let result_id = self.module.intern_result(IrType::Void, IrType::Str);
+                    let arg_expr = &args.first()?.expr;
+                    let val_opt = if elem_ir == IrType::Void {
+                        None
+                    } else {
+                        let (v, _, _) = self.lower_expr(arg_expr, Some(&elem_sema))?;
+                        Some(v)
+                    };
+                    self.mark_moved(arg_expr, span);
+                    if let Some(v) = val_opt
+                        && self.owns_container(&elem_sema)
+                    {
+                        self.emit_live_transfer_value(v, &elem_sema, false, span);
+                    }
+                    let res_val = self.emit_val(
+                        IrType::Result(result_id),
+                        IrInstKind::ChanSend {
+                            chan: map_val,
+                            val: val_opt,
+                            elem_ty: elem_ir,
+                            result_id,
+                        },
+                        span.clone(),
+                    );
+                    if let Some(v) = val_opt
+                        && self.owns_container(&elem_sema)
+                    {
+                        let tag = self.emit_val(
+                            IrType::U8,
+                            IrInstKind::ResultTag {
+                                val: res_val,
+                                result_id,
+                            },
+                            span.clone(),
+                        );
+                        let is_err = self.emit_tag_eq(tag, IrType::U8, 1, span);
+                        self.emit_when(is_err, span, |fl| {
+                            fl.emit_live_transfer_value(v, &elem_sema, true, span);
+                            fl.emit_drop_value(v, &elem_sema, span);
+                        });
+                    }
+                    Some((
+                        res_val,
+                        Type::Result {
+                            ok: Box::new(Type::Void),
+                            err: Box::new(Type::Str),
+                        },
+                        IrType::Result(result_id),
+                    ))
+                }
+                "recv" => {
+                    let elem_ir = self.module.sema_to_ir(&elem_sema, span)?;
+                    let result_id = self.module.intern_result(elem_ir, IrType::Str);
+                    let res_val = self.emit_val(
+                        IrType::Result(result_id),
+                        IrInstKind::ChanRecv {
+                            chan: map_val,
+                            elem_ty: elem_ir,
+                            result_id,
+                        },
+                        span.clone(),
+                    );
+                    if self.owns_container(&elem_sema) {
+                        let tag = self.emit_val(
+                            IrType::U8,
+                            IrInstKind::ResultTag {
+                                val: res_val,
+                                result_id,
+                            },
+                            span.clone(),
+                        );
+                        let is_ok = self.emit_tag_eq(tag, IrType::U8, 0, span);
+                        self.emit_when(is_ok, span, |fl| {
+                            let ok_val = fl.emit_val(
+                                elem_ir,
+                                IrInstKind::ResultUnwrapOk {
+                                    val: res_val,
+                                    result_id,
+                                },
+                                span.clone(),
+                            );
+                            fl.emit_live_transfer_value(ok_val, &elem_sema, true, span);
+                        });
+                    }
+                    Some((
+                        res_val,
+                        Type::Result {
+                            ok: Box::new(elem_sema),
+                            err: Box::new(Type::Str),
+                        },
+                        IrType::Result(result_id),
+                    ))
+                }
+                _ => None,
+            };
         }
         if map_sema == Type::TestingT {
             match method {

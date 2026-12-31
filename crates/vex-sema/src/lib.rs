@@ -462,7 +462,8 @@ impl Checker {
             | TypeKind::Slice(inner)
             | TypeKind::SlotMap(inner)
             | TypeKind::Handle(inner)
-            | TypeKind::Task(inner) => self.validate_generic_type_expr(inner, params),
+            | TypeKind::Task(inner)
+            | TypeKind::Channel(inner) => self.validate_generic_type_expr(inner, params),
             TypeKind::CancelToken => {}
             TypeKind::Result { ok, err } => {
                 self.validate_generic_type_expr(ok, params);
@@ -996,6 +997,9 @@ impl Checker {
                 .resolve_type_expr(elem)
                 .map(|t| Type::Task(Box::new(t))),
             TypeKind::CancelToken => Some(Type::CancelToken),
+            TypeKind::Channel(elem) => self
+                .resolve_type_expr(elem)
+                .map(|t| Type::Channel(Box::new(t))),
             TypeKind::UserGeneric { name, args } => {
                 if name == "Vec"
                     && !self.generic_structs.contains_key(name)
@@ -1107,6 +1111,9 @@ impl Checker {
                 TypeKind::Task(Box::new(Self::type_to_type_expr(elem, span.clone())))
             }
             Type::CancelToken => TypeKind::CancelToken,
+            Type::Channel(elem) => {
+                TypeKind::Channel(Box::new(Self::type_to_type_expr(elem, span.clone())))
+            }
             Type::Vec(elem) => TypeKind::UserGeneric {
                 name: "Vec".to_string(),
                 args: vec![Self::type_to_type_expr(elem, span.clone())],
@@ -3341,6 +3348,11 @@ impl Checker {
             return self.check_map_new(args, expected, span);
         }
 
+        // built-in constructor `chan_new(cap)` สำหรับ bounded `Channel[T]` (`D-041`)
+        if name == "chan_new" {
+            return self.check_chan_new(args, expected, span);
+        }
+
         // built-in constructor `slotmap_new(cap)` สำหรับ `SlotMap[T]` (ใช้ contextual typing)
         if name == "slotmap_new" {
             let Some(Type::SlotMap(_)) = expected else {
@@ -3759,7 +3771,8 @@ impl Checker {
             TypeKind::Slice(inner)
             | TypeKind::SlotMap(inner)
             | TypeKind::Handle(inner)
-            | TypeKind::Task(inner) => Self::type_expr_fully_concrete(inner, params),
+            | TypeKind::Task(inner)
+            | TypeKind::Channel(inner) => Self::type_expr_fully_concrete(inner, params),
             TypeKind::CancelToken => true,
             TypeKind::Result { ok, err } => {
                 Self::type_expr_fully_concrete(ok, params)
@@ -3798,6 +3811,7 @@ impl Checker {
             (TypeKind::Handle(x), TypeKind::Handle(y)) => Self::type_expr_equivalent(x, y),
             (TypeKind::Task(x), TypeKind::Task(y)) => Self::type_expr_equivalent(x, y),
             (TypeKind::CancelToken, TypeKind::CancelToken) => true,
+            (TypeKind::Channel(x), TypeKind::Channel(y)) => Self::type_expr_equivalent(x, y),
             (TypeKind::Result { ok: ao, err: ae }, TypeKind::Result { ok: bo, err: be }) => {
                 Self::type_expr_equivalent(ao, bo) && Self::type_expr_equivalent(ae, be)
             }
@@ -3832,6 +3846,7 @@ impl Checker {
             TypeKind::Handle(i) => format!("Handle[{}]", Self::format_type_expr_brief(i)),
             TypeKind::Task(i) => format!("Task[{}]", Self::format_type_expr_brief(i)),
             TypeKind::CancelToken => "CancelToken".to_string(),
+            TypeKind::Channel(i) => format!("Channel[{}]", Self::format_type_expr_brief(i)),
             TypeKind::UserGeneric { name, args } => format!(
                 "{}[{}]",
                 name,
@@ -3952,6 +3967,14 @@ impl Checker {
                 Type::CancelToken => Ok(()),
                 _ => Err(format!(
                     "expected `CancelToken`, found `{}`",
+                    actual.display_name()
+                )),
+            },
+            TypeKind::Channel(elem) => match actual {
+                Type::Channel(a) => Self::unify_generic_type(generic_args, elem, a, params, subst),
+                _ => Err(format!(
+                    "expected `{}`, found `{}`",
+                    Self::format_type_expr_brief(template),
                     actual.display_name()
                 )),
             },
@@ -4161,6 +4184,37 @@ impl Checker {
                 span.clone(),
                 format!("`map_new` expects 1 argument, found {}", args.len()),
                 format!("`map_new` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+            );
+            return None;
+        }
+        let _ = self.check_expr(&args[0].expr, Some(&Type::Usize));
+        expected.cloned()
+    }
+
+    /// ตรวจการเรียก `chan_new(cap)` โดยอาศัยชนิด `expected` เป็น `Channel[T]` (`D-041`)
+    fn check_chan_new(
+        &mut self,
+        args: &[CallArg],
+        expected: Option<&Type>,
+        span: &Span,
+    ) -> Option<Type> {
+        let Some(Type::Channel(_)) = expected else {
+            self.emit(
+                "E0202",
+                "missing_channel_context",
+                span.clone(),
+                "`chan_new(...)` requires a known `Channel[T]` type from context",
+                "`chan_new(...)` ต้องมีชนิด `Channel[T]` ที่ชัดเจนจากบริบท",
+            );
+            return None;
+        };
+        if args.len() != 1 {
+            self.emit(
+                "E0202",
+                "wrong_arity",
+                span.clone(),
+                format!("`chan_new` expects 1 argument, found {}", args.len()),
+                format!("`chan_new` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
             );
             return None;
         }
@@ -4413,6 +4467,123 @@ impl Checker {
                         span.clone(),
                         format!("`Task` has no method `{method}` (expected `join`)"),
                         format!("`Task` ไม่มีเมธอด `{method}` (รองรับเฉพาะ `join`)"),
+                    );
+                    None
+                }
+            };
+        }
+        if base_ty == Type::CancelToken {
+            return match method {
+                "is_cancelled" => {
+                    if !args.is_empty() {
+                        self.emit(
+                            "E0203",
+                            "wrong_arity",
+                            span.clone(),
+                            format!(
+                                "`CancelToken.is_cancelled` expects 0 arguments, found {}",
+                                args.len()
+                            ),
+                            format!(
+                                "`CancelToken.is_cancelled` ไม่รับอาร์กิวเมนต์ แต่พบ {}",
+                                args.len()
+                            ),
+                        );
+                        return None;
+                    }
+                    Some(Type::Bool)
+                }
+                "cancel" => {
+                    if !args.is_empty() {
+                        self.emit(
+                            "E0203",
+                            "wrong_arity",
+                            span.clone(),
+                            format!(
+                                "`CancelToken.cancel` expects 0 arguments, found {}",
+                                args.len()
+                            ),
+                            format!("`CancelToken.cancel` ไม่รับอาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    Some(Type::Void)
+                }
+                _ => {
+                    self.emit(
+                        "E0201",
+                        "unknown_method",
+                        span.clone(),
+                        format!(
+                            "`CancelToken` has no method `{method}` (expected `is_cancelled` or `cancel`)"
+                        ),
+                        format!(
+                            "`CancelToken` ไม่มีเมธอด `{method}` (รองรับเฉพาะ `is_cancelled` หรือ `cancel`)"
+                        ),
+                    );
+                    None
+                }
+            };
+        }
+        if let Type::Channel(elem) = base_ty {
+            return match method {
+                "send" => {
+                    if args.len() != 1 {
+                        self.emit(
+                            "E0203",
+                            "wrong_arity",
+                            span.clone(),
+                            format!("`Channel.send` expects 1 argument, found {}", args.len()),
+                            format!("`Channel.send` ต้องการ 1 อาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    let _ = self.check_expr(&args[0].expr, Some(&elem));
+                    Some(Type::Result {
+                        ok: Box::new(Type::Void),
+                        err: Box::new(Type::Str),
+                    })
+                }
+                "recv" => {
+                    if !args.is_empty() {
+                        self.emit(
+                            "E0203",
+                            "wrong_arity",
+                            span.clone(),
+                            format!("`Channel.recv` expects 0 arguments, found {}", args.len()),
+                            format!("`Channel.recv` ไม่รับอาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    Some(Type::Result {
+                        ok: elem,
+                        err: Box::new(Type::Str),
+                    })
+                }
+                "close" => {
+                    if !args.is_empty() {
+                        self.emit(
+                            "E0203",
+                            "wrong_arity",
+                            span.clone(),
+                            format!("`Channel.close` expects 0 arguments, found {}", args.len()),
+                            format!("`Channel.close` ไม่รับอาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    Some(Type::Void)
+                }
+                _ => {
+                    self.emit(
+                        "E0201",
+                        "unknown_method",
+                        span.clone(),
+                        format!(
+                            "`Channel` has no method `{method}` (expected `send`, `recv`, or `close`)"
+                        ),
+                        format!(
+                            "`Channel` ไม่มีเมธอด `{method}` (รองรับเฉพาะ `send`, `recv` หรือ `close`)"
+                        ),
                     );
                     None
                 }
@@ -6224,5 +6395,164 @@ func main() i32 {
         )
         .unwrap_err();
         assert!(e0221.iter().any(|d| d.code == "E0221"), "{e0221:?}");
+    }
+
+    #[test]
+    fn concurrency_m2_cancel_token_channel_and_taint_rules() {
+        // 1) Valid CancelToken + bounded Channel[T] usage across spawn on immutable `let` bindings
+        let ok = check_src(
+            r#"package main
+use std/collections
+func producer(tok CancelToken, ch Channel[i64], n i64) Result[void, str] {
+    defer ch.close()
+    var i i64 = 0
+    for i < n {
+        if tok.is_cancelled() {
+            return Err("cancelled")
+        }
+        val := i
+        ch.send(move val)?
+        i += 1
+    }
+    return Ok()
+}
+func consumer(tok CancelToken, ch Channel[i64]) i64 {
+    var acc i64 = 0
+    for {
+        match ch.recv() {
+            Ok(v) { acc += v }
+            Err(_) {
+                tok.cancel()
+                return acc
+            }
+        }
+    }
+    return acc
+}
+func main() {
+    var ch Channel[i64] = chan_new(4)
+    @scope(tok) {
+        p := spawn producer(tok, ch, 10)
+        c := spawn consumer(tok, ch)
+        _ = p.join()
+        _ = c.join()
+    }
+}
+"#,
+            CheckOptions::dev(),
+        );
+        assert!(ok.is_ok(), "{ok:?}");
+
+        // 2) CancelToken arity (`E0203`) and unknown method (`E0201`)
+        let tok_arity = check_src(
+            "package main\nfunc main() { @scope(tok) { _ = tok.is_cancelled(1) } }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        assert!(tok_arity.iter().any(|d| d.code == "E0203"), "{tok_arity:?}");
+        let tok_cancel_arity = check_src(
+            "package main\nfunc main() { @scope(tok) { tok.cancel(1) } }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        assert!(
+            tok_cancel_arity.iter().any(|d| d.code == "E0203"),
+            "{tok_cancel_arity:?}"
+        );
+        let tok_unknown = check_src(
+            "package main\nfunc main() { @scope(tok) { tok.stop() } }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        assert!(
+            tok_unknown.iter().any(|d| d.code == "E0201"),
+            "{tok_unknown:?}"
+        );
+
+        // 3) `chan_new` requires contextual `Channel[T]` (`E0202`)
+        let no_ctx = check_src(
+            "package main\nfunc main() { ch := chan_new(4)\n _ = ch }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        assert!(no_ctx.iter().any(|d| d.code == "E0202"), "{no_ctx:?}");
+
+        // 4) `Channel.send` requires explicit `move` (`E0204` + `suggested_edits`)
+        let missing_move = check_src(
+            "package main\nfunc main() { var ch Channel[i64] = chan_new(4)\n x := 1\n _ = ch.send(x) }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        let d_move = missing_move
+            .iter()
+            .find(|d| d.code == "E0204")
+            .expect("expected E0204 for missing move in Channel.send");
+        assert!(
+            !d_move.suggested_edits.is_empty(),
+            "missing suggested_edits: {d_move:?}"
+        );
+
+        // 5) Use-after-move after `ch.send(move v)` (`E0208`)
+        let uam = check_src(
+            "package main\nuse std/collections\nfunc main() { var ch Channel[Vec[i64]] = chan_new(4)\n var v Vec[i64] = vec_new(2)\n _ = ch.send(move v)\n _ = v.len() }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        assert!(uam.iter().any(|d| d.code == "E0208"), "{uam:?}");
+
+        // 6) `Channel[*mut i64]` crossing `spawn` outside `unsafe` (`E0251`)
+        let raw_ptr_chan = check_src(
+            "package main\nfunc worker(ch Channel[*mut i64]) { ch.close() }\nfunc main() { var ch Channel[*mut i64] = chan_new(2)\n @scope { t := spawn worker(ch)\n t.join() } }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        assert!(
+            raw_ptr_chan.iter().any(|d| d.code == "E0251"),
+            "{raw_ptr_chan:?}"
+        );
+
+        // 7) `Channel[T]` forbidden inside `Vec`, `Map`, `SlotMap` (`E0204`)
+        for (label, src) in [
+            (
+                "vec_chan",
+                "package main\nuse std/collections\nfunc main() { var v Vec[Channel[i64]] = vec_new(2)\n var ch Channel[i64] = chan_new(2)\n v.push(ch) }\n",
+            ),
+            (
+                "map_chan",
+                "package main\nuse std/collections\nfunc main() { var m Map[str, Channel[i64]] = map_new(2)\n var ch Channel[i64] = chan_new(2)\n m.insert(\"a\", ch) }\n",
+            ),
+            (
+                "slotmap_chan",
+                "package main\nfunc main() { var m SlotMap[Channel[i64]] = slotmap_new(2)\n var ch Channel[i64] = chan_new(2)\n _ = m.Insert(ch) }\n",
+            ),
+        ] {
+            let errs = check_src(src, CheckOptions::dev()).unwrap_err();
+            assert!(
+                errs.iter().any(|d| d.code == "E0204"),
+                "{label}: expected E0204, got {errs:?}"
+            );
+        }
+
+        // 8) INH-002 `zero_on_free` taint propagates through `Channel.send`/`recv` directly
+        // and through `spawn producer(ch, secret)` (`E0221`)
+        let direct_taint = check_src(
+            "package main\nfunc main() { var ch Channel[str] = chan_new(2)\n @arena(1KB, zero_on_free) { sec := arena_str(\"secret\")\n _ = ch.send(move sec) }\n match ch.recv() { Ok(v) { _ = dbg(v) } Err(_) {} } }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        assert!(
+            direct_taint.iter().any(|d| d.code == "E0221"),
+            "{direct_taint:?}"
+        );
+
+        let spawn_taint = check_src(
+            "package main\nfunc send_sec(ch Channel[i64], s str) { _ = s\n v := 1\n _ = ch.send(move v) }\nfunc main() { var ch Channel[i64] = chan_new(2)\n @arena(1KB, zero_on_free) { sec := arena_str(\"secret\")\n @scope { t := spawn send_sec(ch, sec)\n t.join() }\n match ch.recv() { Ok(v) { _ = dbg(v) } Err(_) {} } } }\n",
+            CheckOptions::dev(),
+        )
+        .unwrap_err();
+        assert!(
+            spawn_taint.iter().any(|d| d.code == "E0221"),
+            "{spawn_taint:?}"
+        );
     }
 }

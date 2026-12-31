@@ -384,6 +384,15 @@ const EXPLANATIONS: &[ErrorExplanation] = &[
         good_example: "@scope {\n    t := spawn compute(x)\n}",
     },
     ErrorExplanation {
+        code: "E0253",
+        title_en: "Channel operation cancelled by enclosing `@scope`",
+        title_th: "การรอรับหรือส่งบน `Channel[T]` ถูกยกเลิกโดย `@scope` ที่ครอบอยู่",
+        summary_en: "When an enclosing `@scope` exits early, receives `tok.cancel()`, or has a panicking child task, blocked `ch.send(...)` and `ch.recv()` wake immediately with `Err(\"cancelled\")` to prevent deadlock during structured join (`05-concurrency.md`, `D-041`).",
+        summary_th: "เมื่อ `@scope` ที่ครอบอยู่ออกก่อนกำหนด ได้รับ `tok.cancel()` หรือมี child task เกิด panic คำสั่ง `ch.send(...)` และ `ch.recv()` ที่รออยู่จะถูกปลุกทันทีพร้อมคืน `Err(\"cancelled\")` เพื่อป้องกัน deadlock ระหว่าง structured join (`05-concurrency.md`, `D-041`)",
+        bad_example: "@scope(tok) {\n    tok.cancel()\n    ch.send(move v)?\n}",
+        good_example: "@scope(tok) {\n    match ch.send(move v) {\n        Ok { }\n        Err(_) { return }\n    }\n}",
+    },
+    ErrorExplanation {
         code: "E0300",
         title_en: "IR module has empty package name",
         title_th: "ชื่อ package ของ IR module ว่าง",

@@ -1114,6 +1114,143 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, IrType::Void, span, "LiveTransfer.result");
             }
+            IrInstKind::ScopeIsCancelled { scope } => {
+                if let Some(st) = self.check_value_use(ctx, *scope, b_idx, use_pos, span) {
+                    self.verify_type_eq(st, IrType::Ptr, span, "ScopeIsCancelled.scope");
+                }
+                self.verify_type_eq(
+                    inst.result_ty,
+                    IrType::Bool,
+                    span,
+                    "ScopeIsCancelled.result",
+                );
+            }
+            IrInstKind::ScopeCancel { scope } => {
+                if let Some(st) = self.check_value_use(ctx, *scope, b_idx, use_pos, span) {
+                    self.verify_type_eq(st, IrType::Ptr, span, "ScopeCancel.scope");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "ScopeCancel.result");
+            }
+            IrInstKind::ChanNew {
+                cap,
+                elem_align,
+                drop_elem_thunk,
+                ..
+            } => {
+                if let Some(ct) = self.check_value_use(ctx, *cap, b_idx, use_pos, span) {
+                    self.verify_type_eq(ct, IrType::Usize, span, "ChanNew.cap");
+                }
+                if *elem_align == 0 || !elem_align.is_power_of_two() {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_chan_align",
+                        span,
+                        "ChanNew.elem_align must be a non-zero power of two",
+                        "ChanNew.elem_align ต้องเป็นกำลังสองที่มากกว่า 0",
+                    );
+                }
+                if let Some(id) = drop_elem_thunk {
+                    let ok = self.raw.functions.get(id.0 as usize).is_some_and(|f| {
+                        f.ret == IrType::Void
+                            && f.params.len() == 1
+                            && f.params[0].ty == IrType::Ptr
+                    });
+                    if !ok {
+                        self.emit(
+                            "E0301",
+                            "ir_chan_drop_thunk",
+                            span,
+                            "ChanNew.drop_elem_thunk must reference a (ptr) -> void function",
+                            "ChanNew.drop_elem_thunk ต้องอ้างอิงฟังก์ชัน (ptr) -> void",
+                        );
+                    }
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Ptr, span, "ChanNew.result");
+            }
+            IrInstKind::ChanSend {
+                chan,
+                val,
+                elem_ty,
+                result_id,
+            } => {
+                if let Some(ct) = self.check_value_use(ctx, *chan, b_idx, use_pos, span) {
+                    self.verify_type_eq(ct, IrType::Ptr, span, "ChanSend.chan");
+                }
+                if let Some(v) = val {
+                    if let Some(vt) = self.check_value_use(ctx, *v, b_idx, use_pos, span) {
+                        self.verify_type_eq(vt, *elem_ty, span, "ChanSend.val");
+                    }
+                } else if *elem_ty != IrType::Void {
+                    self.emit(
+                        "E0301",
+                        "ir_chan_send_missing_val",
+                        span,
+                        "ChanSend requires val when elem_ty is non-void",
+                        "ChanSend ต้องมี val เมื่อ elem_ty ไม่ใช่ void",
+                    );
+                }
+                let ok_res = self
+                    .raw
+                    .results
+                    .get(result_id.0 as usize)
+                    .is_some_and(|r| r.ok == IrType::Void && r.err == IrType::Str);
+                if !ok_res {
+                    self.emit(
+                        "E0301",
+                        "ir_chan_send_result",
+                        span,
+                        "ChanSend result_id must be Result[void, str]",
+                        "ChanSend result_id ต้องเป็น Result[void, str]",
+                    );
+                }
+                self.verify_type_eq(
+                    inst.result_ty,
+                    IrType::Result(*result_id),
+                    span,
+                    "ChanSend.result",
+                );
+            }
+            IrInstKind::ChanRecv {
+                chan,
+                elem_ty,
+                result_id,
+            } => {
+                if let Some(ct) = self.check_value_use(ctx, *chan, b_idx, use_pos, span) {
+                    self.verify_type_eq(ct, IrType::Ptr, span, "ChanRecv.chan");
+                }
+                let ok_res = self
+                    .raw
+                    .results
+                    .get(result_id.0 as usize)
+                    .is_some_and(|r| r.ok == *elem_ty && r.err == IrType::Str);
+                if !ok_res {
+                    self.emit(
+                        "E0301",
+                        "ir_chan_recv_result",
+                        span,
+                        "ChanRecv result_id must be Result[elem_ty, str]",
+                        "ChanRecv result_id ต้องเป็น Result[elem_ty, str]",
+                    );
+                }
+                self.verify_type_eq(
+                    inst.result_ty,
+                    IrType::Result(*result_id),
+                    span,
+                    "ChanRecv.result",
+                );
+            }
+            IrInstKind::ChanClose { chan } => {
+                if let Some(ct) = self.check_value_use(ctx, *chan, b_idx, use_pos, span) {
+                    self.verify_type_eq(ct, IrType::Ptr, span, "ChanClose.chan");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "ChanClose.result");
+            }
+            IrInstKind::ChanFree { chan } => {
+                if let Some(ct) = self.check_value_use(ctx, *chan, b_idx, use_pos, span) {
+                    self.verify_type_eq(ct, IrType::Ptr, span, "ChanFree.chan");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "ChanFree.result");
+            }
             IrInstKind::SlotMapNew { cap, .. } => {
                 if let Some(ct) = self.check_value_use(ctx, *cap, b_idx, use_pos, span) {
                     self.verify_type_eq(ct, IrType::Usize, span, "SlotMapNew.cap");

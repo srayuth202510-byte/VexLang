@@ -19,6 +19,15 @@ const PthreadStart = *const fn (?*anyopaque) callconv(.c) ?*anyopaque;
 extern fn pthread_create(thread: *Pthread, attr: ?*const anyopaque, start: PthreadStart, arg: ?*anyopaque) c_int;
 extern fn pthread_join(thread: Pthread, retval: ?*?*anyopaque) c_int;
 extern fn pthread_exit(retval: ?*anyopaque) noreturn;
+extern fn pthread_mutex_init(mutex: *std.c.pthread_mutex_t, attr: ?*const anyopaque) c_int;
+extern fn pthread_mutex_lock(mutex: *std.c.pthread_mutex_t) c_int;
+extern fn pthread_mutex_unlock(mutex: *std.c.pthread_mutex_t) c_int;
+extern fn pthread_mutex_destroy(mutex: *std.c.pthread_mutex_t) c_int;
+extern fn pthread_cond_init(cond: *std.c.pthread_cond_t, attr: ?*const anyopaque) c_int;
+extern fn pthread_cond_wait(cond: *std.c.pthread_cond_t, mutex: *std.c.pthread_mutex_t) c_int;
+extern fn pthread_cond_signal(cond: *std.c.pthread_cond_t) c_int;
+extern fn pthread_cond_broadcast(cond: *std.c.pthread_cond_t) c_int;
+extern fn pthread_cond_destroy(cond: *std.c.pthread_cond_t) c_int;
 /// `FILE` ของ C ใช้ร่วมกับโค้ดที่เรียกผ่าน `extern "C"` เพื่อให้ข้อมูลเข้าและออกเรียงตามลำดับ
 const File = opaque {};
 const is_mac = builtin.os.tag == .macos;
@@ -98,11 +107,21 @@ const Live = struct {
 };
 threadlocal var live: ?*Live = null;
 
+fn findLiveScope() ?*Live {
+    var cur = live;
+    while (cur) |node| : (cur = node.next) {
+        if (node.destroy == Scope.destroy) return node;
+    }
+    return null;
+}
+
 /// คืนหน่วยความจำของรอบนี้; สถานะ panic และ trace ยังอ่านได้จนกว่าจะเริ่มรอบใหม่
 export fn __vex_rt_cleanup() void {
     trace_arena = false;
     testing = false;
     args = null;
+    // ปิด `@scope` ก่อนเสมอเพื่อให้ child threads จบครบก่อนคืน `Channel` ที่สร้างข้างใน (`D-041`)
+    while (findLiveScope()) |node| node.destroy(node);
     while (live) |node| node.destroy(node);
     dropCachedArena();
     while (kept) |node| {
@@ -1632,6 +1651,7 @@ const ThunkFn = *const fn (?*anyopaque) callconv(.c) void;
 
 const Scope = struct {
     live: Live = .{ .destroy = destroy },
+    parent_scope: ?*Scope = null,
     cancelled: std.atomic.Value(bool) = .init(false),
     /// 0 = ไม่มี panic, 1 = child แรกกำลังเขียนรายงาน, 2 = รายงานพร้อมอ่าน
     panic_state: std.atomic.Value(u8) = .init(0),
@@ -1646,6 +1666,7 @@ const Scope = struct {
     fn destroy(node: *Live) void {
         const s: *Scope = @fieldParentPtr("live", node);
         node.unlink();
+        if (current_scope == s) current_scope = s.parent_scope;
         finishScope(s, true, false);
         if (s.panic_state.load(.acquire) == 2) {
             s.first_panic.deinit();
@@ -1669,12 +1690,73 @@ const Task = struct {
     completed_ok: std.atomic.Value(bool) = .init(false),
 };
 
+const ScopeWaiter = struct {
+    prev: ?*ScopeWaiter = null,
+    next: ?*ScopeWaiter = null,
+    scope: *Scope,
+    ch: *Channel,
+    cond: *std.c.pthread_cond_t,
+};
+
+var scope_wait_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var scope_waiters: ?*ScopeWaiter = null;
+
 threadlocal var child_scope: ?*Scope = null;
+threadlocal var current_scope: ?*Scope = null;
+
+fn scopeDescendsFrom(maybe_desc: *const Scope, ancestor: *const Scope) bool {
+    var cur: ?*const Scope = maybe_desc;
+    while (cur) |s| : (cur = s.parent_scope) {
+        if (s == ancestor) return true;
+    }
+    return false;
+}
+
+fn isCurrentScopeCancelled() bool {
+    var cur = current_scope;
+    while (cur) |s| : (cur = s.parent_scope) {
+        if (s.cancelled.load(.acquire)) return true;
+    }
+    return false;
+}
+
+/// ตั้ง cancel flag และปลุกทุก `Channel` waiter ภายใน `@scope` นี้ (ลำดับล็อก: `scope_wait_mu` → `ch.mu`)
+fn cancelScope(s: *Scope) void {
+    s.cancelled.store(true, .release);
+    _ = pthread_mutex_lock(&scope_wait_mu);
+    var w = scope_waiters;
+    while (w) |node| : (w = node.next) {
+        if (scopeDescendsFrom(node.scope, s)) {
+            _ = pthread_mutex_lock(&node.ch.mu);
+            _ = pthread_cond_broadcast(node.cond);
+            _ = pthread_mutex_unlock(&node.ch.mu);
+        }
+    }
+    _ = pthread_mutex_unlock(&scope_wait_mu);
+}
+
+fn linkWaiter(node: *ScopeWaiter) void {
+    _ = pthread_mutex_lock(&scope_wait_mu);
+    node.prev = null;
+    node.next = scope_waiters;
+    if (scope_waiters) |head| head.prev = node;
+    scope_waiters = node;
+    _ = pthread_mutex_unlock(&scope_wait_mu);
+}
+
+fn unlinkWaiter(node: *ScopeWaiter) void {
+    _ = pthread_mutex_lock(&scope_wait_mu);
+    if (node.prev) |prev| prev.next = node.next else scope_waiters = node.next;
+    if (node.next) |after| after.prev = node.prev;
+    node.prev = null;
+    node.next = null;
+    _ = pthread_mutex_unlock(&scope_wait_mu);
+}
 
 fn childReportReceiver(r: *const Report) callconv(.c) void {
     stopped = true;
     const scope = child_scope orelse return;
-    scope.cancelled.store(true, .release);
+    cancelScope(scope);
     if (scope.panic_state.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) {
         scope.first_panic = OwnedReport.clone(r);
         scope.panic_state.store(2, .release);
@@ -1682,6 +1764,7 @@ fn childReportReceiver(r: *const Report) callconv(.c) void {
     // โหมด AOT มี `unreachable` หลัง `__vex_panic` จึงต้องคืนหน่วยความจำ/wipe แล้วจบเฉพาะ thread นี้
     if (scope.parent_receiver == null) {
         child_scope = null;
+        current_scope = null;
         __vex_rt_cleanup();
         pthread_exit(null);
     }
@@ -1696,9 +1779,11 @@ fn taskTrampoline(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
         @intFromBool(task.scope.parent_testing),
     );
     child_scope = task.scope;
+    current_scope = task.scope;
     task.thunk(task.payload);
     if (!stopped) task.completed_ok.store(true, .release);
     child_scope = null;
+    current_scope = null;
     __vex_rt_cleanup();
     return null;
 }
@@ -1709,11 +1794,12 @@ fn containerLiveNode(ptr: ?*anyopaque, kind: u8) ?*Live {
         0 => &@as(*Vec, @ptrCast(@alignCast(raw))).live,
         1 => &@as(*Map, @ptrCast(@alignCast(raw))).live,
         2 => &@as(*SlotMap, @ptrCast(@alignCast(raw))).live,
+        3 => &@as(*Channel, @ptrCast(@alignCast(raw))).live,
         else => null,
     };
 }
 
-/// แยก `Live` node ของ container (`0=Vec, 1=Map, 2=SlotMap`) ออกจาก `threadlocal var live` ก่อนโอนข้าม thread (`D-041`)
+/// แยก `Live` node ของ container (`0=Vec, 1=Map, 2=SlotMap, 3=Channel`) ออกจาก `threadlocal var live` ก่อนโอนข้าม thread (`D-041`)
 export fn __vex_live_detach(ptr: ?*anyopaque, kind: u8) void {
     const node = containerLiveNode(ptr, kind) orelse return;
     node.unlink();
@@ -1729,11 +1815,13 @@ export fn __vex_scope_enter() ?*Scope {
     const mem = alloc(Scope, 1) orelse return null;
     const s = &mem[0];
     s.* = .{
+        .parent_scope = current_scope,
         .parent_receiver = receiver,
         .parent_thai = thai,
         .parent_trace_arena = trace_arena,
         .parent_testing = testing,
     };
+    current_scope = s;
     s.live.link();
     return s;
 }
@@ -1792,7 +1880,7 @@ export fn __vex_task_spawn(
 fn finishScope(s: *Scope, early: bool, report_panic: bool) void {
     if (s.exited) return;
     s.exited = true;
-    if (early) s.cancelled.store(true, .release);
+    if (early) cancelScope(s);
 
     var cur = s.tasks;
     s.tasks = null;
@@ -1851,10 +1939,210 @@ export fn __vex_task_join(task: ?*Task, result_out: ?[*]u8, result_size: u64) vo
 export fn __vex_scope_exit(scope: ?*Scope, early: u8) void {
     const s = scope orelse return;
     s.live.unlink();
+    if (current_scope == s) current_scope = s.parent_scope;
     finishScope(s, early != 0, true);
     if (s.panic_state.load(.acquire) == 2) {
         s.first_panic.deinit();
         s.panic_state.store(0, .release);
     }
     free(s);
+}
+
+// --- Phase 4 Structured Concurrency M2 (`CancelToken`, bounded `Channel[T]`, `D-041`) ---
+
+export fn __vex_scope_is_cancelled(scope: ?*const Scope) u8 {
+    const s = scope orelse return 0;
+    return @intFromBool(s.cancelled.load(.acquire));
+}
+
+export fn __vex_scope_cancel(scope: ?*Scope) void {
+    const s = scope orelse return;
+    cancelScope(s);
+}
+
+const Channel = struct {
+    live: Live = .{ .destroy = destroy },
+    mu: std.c.pthread_mutex_t = .{},
+    not_empty: std.c.pthread_cond_t = .{},
+    not_full: std.c.pthread_cond_t = .{},
+    buf: ?[*]u8,
+    cap: usize,
+    elem_size: usize,
+    head: usize = 0,
+    tail: usize = 0,
+    len: usize = 0,
+    closed: bool = false,
+    drop_elem_thunk: ?ThunkFn,
+
+    fn slotAt(ch: *Channel, idx: usize) ?[*]u8 {
+        const base = ch.buf orelse return null;
+        return base + idx * ch.elem_size;
+    }
+
+    fn destroy(node: *Live) void {
+        const ch: *Channel = @fieldParentPtr("live", node);
+        node.unlink();
+        while (ch.len > 0) {
+            if (ch.drop_elem_thunk) |drop_fn| {
+                drop_fn(ch.slotAt(ch.head));
+            }
+            ch.head = (ch.head + 1) % ch.cap;
+            ch.len -= 1;
+        }
+        _ = pthread_cond_destroy(&ch.not_empty);
+        _ = pthread_cond_destroy(&ch.not_full);
+        _ = pthread_mutex_destroy(&ch.mu);
+        if (ch.buf) |p| free(p);
+        free(ch);
+    }
+};
+
+export fn __vex_chan_new(cap: u64, elem_size: u64, _: u64, drop_elem_thunk: ?ThunkFn) ?*Channel {
+    if (cap == 0) return null;
+    const cap_usize = std.math.cast(usize, cap) orelse return null;
+    const esz = std.math.cast(usize, elem_size) orelse return null;
+    var buf: ?[*]u8 = null;
+    if (esz > 0) {
+        const total = std.math.mul(usize, cap_usize, esz) catch return null;
+        const slice = alloc(u8, total) orelse return null;
+        buf = slice.ptr;
+    }
+    const mem = alloc(Channel, 1) orelse {
+        if (buf) |p| free(p);
+        return null;
+    };
+    const ch = &mem[0];
+    ch.* = .{
+        .buf = buf,
+        .cap = cap_usize,
+        .elem_size = esz,
+        .drop_elem_thunk = drop_elem_thunk,
+    };
+    if (pthread_mutex_init(&ch.mu, null) != 0) {
+        if (buf) |p| free(p);
+        free(ch);
+        return null;
+    }
+    if (pthread_cond_init(&ch.not_empty, null) != 0) {
+        _ = pthread_mutex_destroy(&ch.mu);
+        if (buf) |p| free(p);
+        free(ch);
+        return null;
+    }
+    if (pthread_cond_init(&ch.not_full, null) != 0) {
+        _ = pthread_cond_destroy(&ch.not_empty);
+        _ = pthread_mutex_destroy(&ch.mu);
+        if (buf) |p| free(p);
+        free(ch);
+        return null;
+    }
+    ch.live.link();
+    return ch;
+}
+
+/// ส่งค่าเข้า `Channel` (คืน 0 เมื่อสำเร็จ, 1 เมื่อปิดหรือถูกยกเลิกพร้อมข้อความใน `err_out`)
+export fn __vex_chan_send(chan: ?*Channel, val: ?[*]const u8, err_out: ?[*]u8) u8 {
+    const ch = chan orelse {
+        if (err_out) |dst| writeErr(dst, "channel closed");
+        return 1;
+    };
+    _ = pthread_mutex_lock(&ch.mu);
+    while (true) {
+        if (ch.closed) {
+            _ = pthread_mutex_unlock(&ch.mu);
+            if (err_out) |dst| writeErr(dst, "channel closed");
+            return 1;
+        }
+        if (isCurrentScopeCancelled()) {
+            _ = pthread_mutex_unlock(&ch.mu);
+            if (err_out) |dst| writeErr(dst, "cancelled");
+            return 1;
+        }
+        if (ch.len < ch.cap) break;
+
+        if (current_scope) |scope| {
+            _ = pthread_mutex_unlock(&ch.mu);
+            var waiter: ScopeWaiter = .{ .scope = scope, .ch = ch, .cond = &ch.not_full };
+            linkWaiter(&waiter);
+            _ = pthread_mutex_lock(&ch.mu);
+            if (!ch.closed and !isCurrentScopeCancelled() and ch.len >= ch.cap) {
+                _ = pthread_cond_wait(&ch.not_full, &ch.mu);
+            }
+            _ = pthread_mutex_unlock(&ch.mu);
+            unlinkWaiter(&waiter);
+            _ = pthread_mutex_lock(&ch.mu);
+        } else {
+            _ = pthread_cond_wait(&ch.not_full, &ch.mu);
+        }
+    }
+    if (ch.elem_size > 0) {
+        if (ch.slotAt(ch.tail)) |dst| {
+            if (val) |src| @memcpy(dst[0..ch.elem_size], src[0..ch.elem_size]);
+        }
+    }
+    ch.tail = (ch.tail + 1) % ch.cap;
+    ch.len += 1;
+    _ = pthread_cond_signal(&ch.not_empty);
+    _ = pthread_mutex_unlock(&ch.mu);
+    return 0;
+}
+
+/// รับค่าจาก `Channel` (คืน 0 เมื่อสำเร็จพร้อมคัดลอกลง `out`, 1 เมื่อปิดหรือถูกยกเลิกพร้อมข้อความใน `out`)
+export fn __vex_chan_recv(chan: ?*Channel, out: ?[*]u8) u8 {
+    const ch = chan orelse {
+        if (out) |dst| writeErr(dst, "channel closed");
+        return 1;
+    };
+    _ = pthread_mutex_lock(&ch.mu);
+    while (true) {
+        if (ch.len > 0) break;
+        if (ch.closed) {
+            _ = pthread_mutex_unlock(&ch.mu);
+            if (out) |dst| writeErr(dst, "channel closed");
+            return 1;
+        }
+        if (isCurrentScopeCancelled()) {
+            _ = pthread_mutex_unlock(&ch.mu);
+            if (out) |dst| writeErr(dst, "cancelled");
+            return 1;
+        }
+
+        if (current_scope) |scope| {
+            _ = pthread_mutex_unlock(&ch.mu);
+            var waiter: ScopeWaiter = .{ .scope = scope, .ch = ch, .cond = &ch.not_empty };
+            linkWaiter(&waiter);
+            _ = pthread_mutex_lock(&ch.mu);
+            if (ch.len == 0 and !ch.closed and !isCurrentScopeCancelled()) {
+                _ = pthread_cond_wait(&ch.not_empty, &ch.mu);
+            }
+            _ = pthread_mutex_unlock(&ch.mu);
+            unlinkWaiter(&waiter);
+            _ = pthread_mutex_lock(&ch.mu);
+        } else {
+            _ = pthread_cond_wait(&ch.not_empty, &ch.mu);
+        }
+    }
+    if (ch.elem_size > 0) {
+        if (out) |dst| {
+            if (ch.slotAt(ch.head)) |src| @memcpy(dst[0..ch.elem_size], src[0..ch.elem_size]);
+        }
+    }
+    ch.head = (ch.head + 1) % ch.cap;
+    ch.len -= 1;
+    _ = pthread_cond_signal(&ch.not_full);
+    _ = pthread_mutex_unlock(&ch.mu);
+    return 0;
+}
+
+export fn __vex_chan_close(chan: ?*Channel) void {
+    const ch = chan orelse return;
+    _ = pthread_mutex_lock(&ch.mu);
+    ch.closed = true;
+    _ = pthread_cond_broadcast(&ch.not_empty);
+    _ = pthread_cond_broadcast(&ch.not_full);
+    _ = pthread_mutex_unlock(&ch.mu);
+}
+
+export fn __vex_chan_free(chan: ?*Channel) void {
+    if (chan) |ch| Channel.destroy(&ch.live);
 }

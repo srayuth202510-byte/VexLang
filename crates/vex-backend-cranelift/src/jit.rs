@@ -137,6 +137,19 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
     builder.symbol("__vex_task_join", runtime::__vex_task_join as *const u8);
     builder.symbol("__vex_live_detach", runtime::__vex_live_detach as *const u8);
     builder.symbol("__vex_live_attach", runtime::__vex_live_attach as *const u8);
+    builder.symbol(
+        "__vex_scope_is_cancelled",
+        runtime::__vex_scope_is_cancelled as *const u8,
+    );
+    builder.symbol(
+        "__vex_scope_cancel",
+        runtime::__vex_scope_cancel as *const u8,
+    );
+    builder.symbol("__vex_chan_new", runtime::__vex_chan_new as *const u8);
+    builder.symbol("__vex_chan_send", runtime::__vex_chan_send as *const u8);
+    builder.symbol("__vex_chan_recv", runtime::__vex_chan_recv as *const u8);
+    builder.symbol("__vex_chan_close", runtime::__vex_chan_close as *const u8);
+    builder.symbol("__vex_chan_free", runtime::__vex_chan_free as *const u8);
 }
 
 /// สร้าง `JITBuilder` ของ host ISA ตามระดับ optimization ของ `ir.profile()`

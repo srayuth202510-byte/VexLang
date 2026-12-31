@@ -601,6 +601,36 @@ fn concurrency_scope_and_task_join_lifetimes() {
             "package main\nfunc echo(s str) str { return s }\nfunc bad() str { @arena(1KB) { s := arena_str(\"in\")\n @scope { t := spawn echo(s)\n return t.join() } } }\n",
             "package main\nfunc echo(s str) str { return s }\nfunc good(caller str) str { @scope { t := spawn echo(caller)\n return t.join() } }\n",
         ),
+        (
+            "task_send_into_outer_channel_escape",
+            "package main\nfunc f() i64 { return 1 }\nfunc main() { var ch Channel[Task[i64]] = chan_new(2)\n @scope { t := spawn f()\n _ = ch.send(move t) } }\n",
+            "package main\nfunc f() i64 { return 1 }\nfunc main() { var ch Channel[i64] = chan_new(2)\n @scope { t := spawn f()\n v := t.join()\n _ = ch.send(move v) } }\n",
+        ),
+        (
+            "task_send_into_same_scope_channel_forbidden",
+            "package main\nfunc f() i64 { return 1 }\nfunc main() { @scope { var ch Channel[Task[i64]] = chan_new(2)\n t := spawn f()\n _ = ch.send(move t) } }\n",
+            "package main\nfunc f() i64 { return 1 }\nfunc main() { @scope { var ch Channel[i64] = chan_new(2)\n t := spawn f()\n v := t.join()\n _ = ch.send(move v) } }\n",
+        ),
+        (
+            "cancel_token_send_into_outer_channel_escape",
+            "package main\nfunc main() { var ch Channel[CancelToken] = chan_new(2)\n @scope(tok) { _ = ch.send(move tok) } }\n",
+            "package main\nfunc main() { @scope(tok) { var ch Channel[CancelToken] = chan_new(2)\n _ = ch.send(move tok) } }\n",
+        ),
+        (
+            "channel_send_inner_arena_str_escape",
+            "package main\nfunc main() { var ch Channel[str] = chan_new(2)\n @arena(1KB) { s := arena_str(\"in\")\n _ = ch.send(move s) } }\n",
+            "package main\nfunc main() { @arena(1KB) { var ch Channel[str] = chan_new(2)\n s := arena_str(\"in\")\n _ = ch.send(move s) } }\n",
+        ),
+        (
+            "channel_send_local_ref_escape",
+            "package main\nfunc main() { var ch Channel[*mut i64] = chan_new(2)\n @scope { var x i64 = 1\n p := &x\n _ = ch.send(move p) } }\n",
+            "package main\nfunc main() { var x i64 = 1\n var ch Channel[*mut i64] = chan_new(2)\n @scope { p := &x\n _ = ch.send(move p) } }\n",
+        ),
+        (
+            "channel_send_via_spawn_helper_arena_escape",
+            "package main\nfunc push_s(ch Channel[str], s str) { _ = ch.send(move s) }\nfunc main() { var ch Channel[str] = chan_new(2)\n @arena(1KB) { s := arena_str(\"in\")\n @scope { t := spawn push_s(ch, s)\n t.join() } } }\n",
+            "package main\nfunc push_s(ch Channel[str], s str) { _ = ch.send(move s) }\nfunc main() { @arena(1KB) { var ch Channel[str] = chan_new(2)\n s := arena_str(\"in\")\n @scope { t := spawn push_s(ch, s)\n t.join() } } }\n",
+        ),
     ];
 
     for (name, bad, good) in cases {

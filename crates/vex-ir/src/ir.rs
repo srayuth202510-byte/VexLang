@@ -177,7 +177,8 @@ impl IrType {
             | Type::Vec(_)
             | Type::Map { .. }
             | Type::Task(_)
-            | Type::CancelToken => Some(Self::Ptr),
+            | Type::CancelToken
+            | Type::Channel(_) => Some(Self::Ptr),
             Type::TestingT => Some(Self::U64),
             Type::Result { .. } => None,
             Type::Struct(name) => struct_ids.get(name).copied().map(Self::Struct),
@@ -439,6 +440,7 @@ pub enum ContainerKind {
     Vec = 0,
     Map = 1,
     SlotMap = 2,
+    Channel = 3,
 }
 
 /// รายละเอียดคำสั่ง SSA แต่ละชนิด
@@ -695,6 +697,42 @@ pub enum IrInstKind {
         ptr: ValueId,
         kind: ContainerKind,
         attach: bool,
+    },
+    /// อ่านสถานะยกเลิกของ `@scope` จาก `CancelToken` (`IrType::Bool`, `D-041`)
+    ScopeIsCancelled {
+        scope: ValueId,
+    },
+    /// ตั้งสถานะยกเลิกและปลุก `Channel` ที่รออยู่ใน `@scope` (`D-041`)
+    ScopeCancel {
+        scope: ValueId,
+    },
+    /// สร้าง bounded `Channel[T]` ใหม่ (`IrType::Ptr`, `D-041`)
+    ChanNew {
+        cap: ValueId,
+        elem_size: u32,
+        elem_align: u32,
+        drop_elem_thunk: Option<FuncId>,
+    },
+    /// ส่งค่าเข้า bounded `Channel[T]` คืน `Result[void, str]` (`D-041`)
+    ChanSend {
+        chan: ValueId,
+        val: Option<ValueId>,
+        elem_ty: IrType,
+        result_id: ResultId,
+    },
+    /// รับค่าจาก bounded `Channel[T]` คืน `Result[T, str]` (`D-041`)
+    ChanRecv {
+        chan: ValueId,
+        elem_ty: IrType,
+        result_id: ResultId,
+    },
+    /// ปิด bounded `Channel[T]` แบบ idempotent (`D-041`)
+    ChanClose {
+        chan: ValueId,
+    },
+    /// คืนหน่วยความจำของ bounded `Channel[T]` (`D-041`)
+    ChanFree {
+        chan: ValueId,
     },
     /// สร้าง `SlotMap[T]` ใหม่ (pointer handle)
     SlotMapNew {
@@ -1070,6 +1108,37 @@ impl IrInstKind {
                 attach: _,
             } => {
                 f(ptr);
+            }
+            Self::ScopeIsCancelled { scope } | Self::ScopeCancel { scope } => {
+                f(scope);
+            }
+            Self::ChanNew {
+                cap,
+                elem_size: _,
+                elem_align: _,
+                drop_elem_thunk: _,
+            } => {
+                f(cap);
+            }
+            Self::ChanSend {
+                chan,
+                val,
+                elem_ty: _,
+                result_id: _,
+            } => {
+                f(chan);
+                if let Some(v) = val {
+                    f(v);
+                }
+            }
+            Self::ChanRecv {
+                chan,
+                elem_ty: _,
+                result_id: _,
+            }
+            | Self::ChanClose { chan }
+            | Self::ChanFree { chan } => {
+                f(chan);
             }
             Self::SlotMapNew {
                 cap,

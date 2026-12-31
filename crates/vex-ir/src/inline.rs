@@ -65,6 +65,13 @@ fn is_small_leaf(func: &IrFunction) -> bool {
                     | IrInstKind::TaskSpawn { .. }
                     | IrInstKind::TaskJoin { .. }
                     | IrInstKind::LiveTransfer { .. }
+                    | IrInstKind::ScopeIsCancelled { .. }
+                    | IrInstKind::ScopeCancel { .. }
+                    | IrInstKind::ChanNew { .. }
+                    | IrInstKind::ChanSend { .. }
+                    | IrInstKind::ChanRecv { .. }
+                    | IrInstKind::ChanClose { .. }
+                    | IrInstKind::ChanFree { .. }
                     | IrInstKind::StackAlloc { .. }
             )
         })

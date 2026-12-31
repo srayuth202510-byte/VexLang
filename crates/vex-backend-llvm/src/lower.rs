@@ -330,7 +330,14 @@ declare void @__vex_scope_exit(ptr, i8 zeroext)\n\
 declare ptr @__vex_task_spawn(ptr, ptr, ptr, ptr, i64, i64, i64)\n\
 declare void @__vex_task_join(ptr, ptr, i64)\n\
 declare void @__vex_live_detach(ptr, i8 zeroext)\n\
-declare void @__vex_live_attach(ptr, i8 zeroext)\n\n",
+declare void @__vex_live_attach(ptr, i8 zeroext)\n\
+declare zeroext i8 @__vex_scope_is_cancelled(ptr)\n\
+declare void @__vex_scope_cancel(ptr)\n\
+declare ptr @__vex_chan_new(i64, i64, i64, ptr)\n\
+declare zeroext i8 @__vex_chan_send(ptr, ptr, ptr)\n\
+declare zeroext i8 @__vex_chan_recv(ptr, ptr)\n\
+declare void @__vex_chan_close(ptr)\n\
+declare void @__vex_chan_free(ptr)\n\n",
     );
 }
 
@@ -1934,6 +1941,108 @@ impl FnEmitter<'_, '_> {
                     "  call void {fn_name}(ptr {p}, i8 zeroext {})",
                     *kind as u8
                 );
+                LlvmVal::Void
+            }
+            IrInstKind::ScopeIsCancelled { scope } => {
+                let (_, s) = self.scalar(*scope, &inst.span)?;
+                let raw = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {raw} = call zeroext i8 @__vex_scope_is_cancelled(ptr {s})"
+                );
+                let b = self.fresh();
+                let _ = writeln!(self.body, "  {b} = icmp ne i8 {raw}, 0");
+                LlvmVal::Scalar { ty: "i1", name: b }
+            }
+            IrInstKind::ScopeCancel { scope } => {
+                let (_, s) = self.scalar(*scope, &inst.span)?;
+                let _ = writeln!(self.body, "  call void @__vex_scope_cancel(ptr {s})");
+                LlvmVal::Void
+            }
+            IrInstKind::ChanNew {
+                cap,
+                elem_size,
+                elem_align,
+                drop_elem_thunk,
+            } => {
+                let (_, c) = self.scalar(*cap, &inst.span)?;
+                let drop_arg = drop_elem_thunk
+                    .map_or_else(|| "null".to_string(), |fid| format!("@__vex_fn_{}", fid.0));
+                let p = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {p} = call ptr @__vex_chan_new(i64 {c}, i64 {elem_size}, i64 {elem_align}, ptr {drop_arg})"
+                );
+                let is_null = self.fresh();
+                let _ = writeln!(self.body, "  {is_null} = icmp eq ptr {p}, null");
+                self.emit_check_i1(
+                    &is_null,
+                    "failed to allocate Channel (capacity must be > 0)",
+                    "ไม่สามารถจองหน่วยความจำสำหรับ Channel ได้ (ความจุต้องมากกว่า 0)",
+                    &inst.span,
+                );
+                LlvmVal::Scalar { ty: "ptr", name: p }
+            }
+            IrInstKind::ChanSend {
+                chan,
+                val,
+                elem_ty,
+                result_id,
+            } => {
+                let (_, cp) = self.scalar(*chan, &inst.span)?;
+                let val_ptr = if let Some(v) = val {
+                    let (es, ea) = elem_ty.size_and_align_with(
+                        self.mod_emit.ir.structs(),
+                        self.mod_emit.ir.results(),
+                        self.mod_emit.ir.enums(),
+                    );
+                    let tmp = self.alloc_raw(es, ea);
+                    let lv = self.val(*v, &inst.span)?;
+                    self.emit_store_ty(&tmp, &lv, *elem_ty, &inst.span)?;
+                    tmp
+                } else {
+                    "null".to_string()
+                };
+                let res = self.result_def(*result_id, &inst.span)?.clone();
+                let base = self.alloc_raw(res.size, res.align);
+                let pay = self.gep_offset(&base, res.payload_offset);
+                let tag = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {tag} = call zeroext i8 @__vex_chan_send(ptr {cp}, ptr {val_ptr}, ptr {pay})"
+                );
+                let _ = writeln!(self.body, "  store i8 {tag}, ptr {base}, align 1");
+                LlvmVal::Scalar {
+                    ty: "ptr",
+                    name: base,
+                }
+            }
+            IrInstKind::ChanRecv {
+                chan, result_id, ..
+            } => {
+                let (_, cp) = self.scalar(*chan, &inst.span)?;
+                let res = self.result_def(*result_id, &inst.span)?.clone();
+                let base = self.alloc_raw(res.size, res.align);
+                let pay = self.gep_offset(&base, res.payload_offset);
+                let tag = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {tag} = call zeroext i8 @__vex_chan_recv(ptr {cp}, ptr {pay})"
+                );
+                let _ = writeln!(self.body, "  store i8 {tag}, ptr {base}, align 1");
+                LlvmVal::Scalar {
+                    ty: "ptr",
+                    name: base,
+                }
+            }
+            IrInstKind::ChanClose { chan } => {
+                let (_, cp) = self.scalar(*chan, &inst.span)?;
+                let _ = writeln!(self.body, "  call void @__vex_chan_close(ptr {cp})");
+                LlvmVal::Void
+            }
+            IrInstKind::ChanFree { chan } => {
+                let (_, cp) = self.scalar(*chan, &inst.span)?;
+                let _ = writeln!(self.body, "  call void @__vex_chan_free(ptr {cp})");
                 LlvmVal::Void
             }
             IrInstKind::SlotMapNew {

@@ -206,6 +206,9 @@ impl<'a> Merger<'a> {
                 TypeKind::Task(Box::new(self.rewrite_type(unit, elem, generic_params)))
             }
             TypeKind::CancelToken => TypeKind::CancelToken,
+            TypeKind::Channel(elem) => {
+                TypeKind::Channel(Box::new(self.rewrite_type(unit, elem, generic_params)))
+            }
         };
         TypeExpr {
             kind,
@@ -1168,7 +1171,8 @@ fn type_kind_eq(a: &TypeKind, b: &TypeKind) -> bool {
         | (TypeKind::Slice(x), TypeKind::Slice(y))
         | (TypeKind::SlotMap(x), TypeKind::SlotMap(y))
         | (TypeKind::Handle(x), TypeKind::Handle(y))
-        | (TypeKind::Task(x), TypeKind::Task(y)) => type_kind_eq(&x.kind, &y.kind),
+        | (TypeKind::Task(x), TypeKind::Task(y))
+        | (TypeKind::Channel(x), TypeKind::Channel(y)) => type_kind_eq(&x.kind, &y.kind),
         (TypeKind::CancelToken, TypeKind::CancelToken) => true,
         (TypeKind::Result { ok: ok1, err: err1 }, TypeKind::Result { ok: ok2, err: err2 }) => {
             type_kind_eq(&ok1.kind, &ok2.kind) && type_kind_eq(&err1.kind, &err2.kind)

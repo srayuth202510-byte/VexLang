@@ -122,10 +122,11 @@ func producer(ch Channel[i64], count i64) Result[void, str] {
     defer ch.close()
     var i i64 = 0
     for i < count {
-        ch.send(move i)?
+        val := i
+        ch.send(move val)?
         i += 1
     }
-    return Ok(())
+    return Ok()
 }
 
 func consumer(ch Channel[i64]) i64 {
@@ -136,6 +137,7 @@ func consumer(ch Channel[i64]) i64 {
             Err(_) { return sum }
         }
     }
+    return sum
 }
 ```
 
@@ -212,7 +214,7 @@ func consumer(ch Channel[i64]) i64 {
 
 ## 6. สัญญาระดับ Runtime (`rt/vexrt.zig`, `D-039`)
 
-เขียนเพียงชุดเดียวใน [vexrt.zig](../../crates/vex-backend-cranelift/rt/vexrt.zig) ด้วย POSIX threads (`pthread_create`, `pthread_join`, `pthread_exit`) และ `std.atomic.Value` (M2 เพิ่ม `std.Thread.Mutex` / `std.Thread.Condition` สำหรับ `Channel[T]`):
+เขียนเพียงชุดเดียวใน [vexrt.zig](../../crates/vex-backend-cranelift/rt/vexrt.zig) ด้วย POSIX threads (`pthread_create`, `pthread_join`, `pthread_exit`, `std.c.pthread_mutex_t`, `std.c.pthread_cond_t`) และ `std.atomic.Value`:
 
 1. **Invariant การโอน `Live` list ข้าม thread (สำคัญมาก):**
    - เมื่อ `move` owned container (`Vec`/`Map`/`SlotMap` รวมถึงที่ซ้อนอยู่ใน `struct`/`enum`/`Result`) ข้าม `spawn` หรือ `Channel.send`:
@@ -264,7 +266,7 @@ func consumer(ch Channel[i64]) i64 {
 - [x] ทดสอบ child panic และ `@arena(..., zero_on_free)` wipe ครบก่อน parent ออก ทั้ง `vex run` (JIT), `vex test`, และ `vex build` (AOT)
 
 ### M2
-- [ ] `CancelToken` (`tok.is_cancelled()`, `tok.cancel()`) และแถว `CancelToken` ใน `lifetime_matrix.rs` ผ่านครบ
-- [ ] Bounded `Channel[T]` (`chan_new`, `send`, `recv`, `close`) ผ่าน producer/consumer stress test, closed/full/cancel และ `chan_new(0)` fail-closed (`E0910`)
-- [ ] `INH-002`: ค่าที่ติด taint `zero_on_free` ไม่รั่วผ่าน `dbg`/trace ทั้งข้าม `spawn` และ `Channel`
+- [x] `CancelToken` (`tok.is_cancelled()`, `tok.cancel()`) และแถว `CancelToken` ใน `lifetime_matrix.rs` ผ่านครบ
+- [x] Bounded `Channel[T]` (`chan_new`, `send`, `recv`, `close`) ผ่าน producer/consumer stress test, closed/full/cancel และ `chan_new(0)` fail-closed (`E0910`)
+- [x] `INH-002`: ค่าที่ติด taint `zero_on_free` ไม่รั่วผ่าน `dbg`/trace ทั้งข้าม `spawn` และ `Channel`
 - [ ] `make verify` + `make vac-check` PASS

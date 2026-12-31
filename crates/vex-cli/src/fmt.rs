@@ -795,10 +795,18 @@ pub func คำนวณ(x i64) i64 {
     fn formats_scope_and_spawn_idempotently() {
         let input = r#"package main
 func main() i32 {
+var ch Channel[i64]=chan_new(4)
 @scope{
 t:=spawn work(x)
 }
 @scope(tok){
+if tok.is_cancelled(){
+tok.cancel()
+}
+v:=1
+ch.send(move v)?
+_=ch.recv()
+ch.close()
 t:=spawn work2(tok,x)
 }
 return 0
@@ -807,9 +815,15 @@ return 0
         let once = fmt(input);
         let twice = fmt(&once);
         assert_eq!(once, twice);
+        assert!(once.contains("    var ch Channel[i64] = chan_new(4)\n"));
         assert!(once.contains("    @scope {\n"));
         assert!(once.contains("        t := spawn work(x)\n"));
         assert!(once.contains("    @scope(tok) {\n"));
+        assert!(once.contains("        if tok.is_cancelled() {\n"));
+        assert!(once.contains("            tok.cancel()\n"));
+        assert!(once.contains("        ch.send(move v)?\n"));
+        assert!(once.contains("        _ = ch.recv()\n"));
+        assert!(once.contains("        ch.close()\n"));
         assert!(once.contains("        t := spawn work2(tok, x)\n"));
     }
 }

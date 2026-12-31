@@ -354,6 +354,13 @@ struct RuntimeIds {
     task_join: ClFuncId,
     live_detach: ClFuncId,
     live_attach: ClFuncId,
+    scope_is_cancelled: ClFuncId,
+    scope_cancel: ClFuncId,
+    chan_new: ClFuncId,
+    chan_send: ClFuncId,
+    chan_recv: ClFuncId,
+    chan_close: ClFuncId,
+    chan_free: ClFuncId,
 }
 
 /// คอมไพล์ทุกฟังก์ชันใน `IrModule<Verified>` ลง `module` (ใช้ร่วมกันทั้ง JIT และ Object)
@@ -905,6 +912,28 @@ fn declare_runtime_helpers<M: Module>(
     task_spawn_sig.params.push(AbiParam::new(types::I64));
     task_spawn_sig.returns.push(AbiParam::new(ptr_ty));
 
+    let mut ptr_to_u8_sig = module.make_signature();
+    ptr_to_u8_sig.params.push(AbiParam::new(ptr_ty));
+    ptr_to_u8_sig.returns.push(AbiParam::new(types::I8));
+
+    let mut chan_new_sig = module.make_signature();
+    chan_new_sig.params.push(AbiParam::new(types::I64));
+    chan_new_sig.params.push(AbiParam::new(types::I64));
+    chan_new_sig.params.push(AbiParam::new(types::I64));
+    chan_new_sig.params.push(AbiParam::new(ptr_ty));
+    chan_new_sig.returns.push(AbiParam::new(ptr_ty));
+
+    let mut chan_send_sig = module.make_signature();
+    chan_send_sig.params.push(AbiParam::new(ptr_ty));
+    chan_send_sig.params.push(AbiParam::new(ptr_ty));
+    chan_send_sig.params.push(AbiParam::new(ptr_ty));
+    chan_send_sig.returns.push(AbiParam::new(types::I8));
+
+    let mut chan_recv_sig = module.make_signature();
+    chan_recv_sig.params.push(AbiParam::new(ptr_ty));
+    chan_recv_sig.params.push(AbiParam::new(ptr_ty));
+    chan_recv_sig.returns.push(AbiParam::new(types::I8));
+
     let mut task_join_sig = module.make_signature();
     task_join_sig.params.push(AbiParam::new(ptr_ty));
     task_join_sig.params.push(AbiParam::new(ptr_ty));
@@ -1017,6 +1046,13 @@ fn declare_runtime_helpers<M: Module>(
         task_join: decl(module, "__vex_task_join", &task_join_sig)?,
         live_detach: decl(module, "__vex_live_detach", &ptr_u8_void_sig)?,
         live_attach: decl(module, "__vex_live_attach", &ptr_u8_void_sig)?,
+        scope_is_cancelled: decl(module, "__vex_scope_is_cancelled", &ptr_to_u8_sig)?,
+        scope_cancel: decl(module, "__vex_scope_cancel", &ptr_void_sig)?,
+        chan_new: decl(module, "__vex_chan_new", &chan_new_sig)?,
+        chan_send: decl(module, "__vex_chan_send", &chan_send_sig)?,
+        chan_recv: decl(module, "__vex_chan_recv", &chan_recv_sig)?,
+        chan_close: decl(module, "__vex_chan_close", &ptr_void_sig)?,
+        chan_free: decl(module, "__vex_chan_free", &ptr_void_sig)?,
     })
 }
 
@@ -2701,6 +2737,159 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 };
                 let f = self.module.declare_func_in_func(target, self.builder.func);
                 self.builder.ins().call(f, &[p, k]);
+                LoweredVal::Void
+            }
+            IrInstKind::ScopeIsCancelled { scope } => {
+                let s = self.scalar(*scope, &inst.span)?;
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.scope_is_cancelled, self.builder.func);
+                let call = self.builder.ins().call(f, &[s]);
+                let raw = self.builder.inst_results(call)[0];
+                let zero = self.builder.ins().iconst(types::I8, 0);
+                let b = self.builder.ins().icmp(IntCC::NotEqual, raw, zero);
+                LoweredVal::Scalar(b)
+            }
+            IrInstKind::ScopeCancel { scope } => {
+                let s = self.scalar(*scope, &inst.span)?;
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.scope_cancel, self.builder.func);
+                self.builder.ins().call(f, &[s]);
+                LoweredVal::Void
+            }
+            IrInstKind::ChanNew {
+                cap,
+                elem_size,
+                elem_align,
+                drop_elem_thunk,
+            } => {
+                let c = self.scalar(*cap, &inst.span)?;
+                let c64 = if self.ptr_ty == types::I64 {
+                    c
+                } else {
+                    self.builder.ins().uextend(types::I64, c)
+                };
+                let esz = self.builder.ins().iconst(types::I64, i64::from(*elem_size));
+                let eal = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, i64::from(*elem_align));
+                let drop_addr = if let Some(drop_fid) = drop_elem_thunk {
+                    let Some(&drop_cl) = self.func_ids.get(drop_fid) else {
+                        return Err(backend_err(
+                            &inst.span,
+                            format!("missing channel drop thunk function id {}", drop_fid.0),
+                            format!("ไม่พบ channel drop thunk function id {}", drop_fid.0),
+                        ));
+                    };
+                    let drop_ref = self.module.declare_func_in_func(drop_cl, self.builder.func);
+                    self.builder.ins().func_addr(self.ptr_ty, drop_ref)
+                } else {
+                    self.builder.ins().iconst(self.ptr_ty, 0)
+                };
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.chan_new, self.builder.func);
+                let call = self.builder.ins().call(f, &[c64, esz, eal, drop_addr]);
+                let ptr = self.builder.inst_results(call)[0];
+                let zero_ptr = self.builder.ins().iconst(self.ptr_ty, 0);
+                let is_null = self.builder.ins().icmp(IntCC::Equal, ptr, zero_ptr);
+                self.emit_check_or_continue(
+                    is_null,
+                    "failed to allocate Channel (capacity must be > 0)",
+                    "ไม่สามารถจองหน่วยความจำสำหรับ Channel ได้ (ความจุต้องมากกว่า 0)",
+                    &inst.span,
+                )?;
+                LoweredVal::Scalar(ptr)
+            }
+            IrInstKind::ChanSend {
+                chan,
+                val,
+                elem_ty,
+                result_id,
+            } => {
+                let cptr = self.scalar(*chan, &inst.span)?;
+                let val_ptr = if let Some(v) = val {
+                    let (es, ea) = elem_ty.size_and_align_with(
+                        self.ir.structs(),
+                        self.ir.results(),
+                        self.ir.enums(),
+                    );
+                    let tmp = self.builder.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        es.max(1),
+                        align_shift(ea),
+                    ));
+                    let tmp_ptr = self.builder.ins().stack_addr(self.ptr_ty, tmp, 0);
+                    let lv = self.values.get(v).copied().ok_or_else(|| {
+                        backend_err(
+                            &inst.span,
+                            "undefined value in ChanSend",
+                            "ไม่พบค่าใน ChanSend",
+                        )
+                    })?;
+                    self.emit_store_ty(tmp_ptr, lv, *elem_ty, &inst.span)?;
+                    tmp_ptr
+                } else {
+                    self.builder.ins().iconst(self.ptr_ty, 0)
+                };
+                let res = self.ir.results()[result_id.0 as usize].clone();
+                let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    res.size,
+                    align_shift(res.align),
+                ));
+                let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                let pay_ptr = self
+                    .builder
+                    .ins()
+                    .iadd_imm(base, i64::from(res.payload_offset));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.chan_send, self.builder.func);
+                let call = self.builder.ins().call(f, &[cptr, val_ptr, pay_ptr]);
+                let tag = self.builder.inst_results(call)[0];
+                self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                LoweredVal::Scalar(base)
+            }
+            IrInstKind::ChanRecv {
+                chan, result_id, ..
+            } => {
+                let cptr = self.scalar(*chan, &inst.span)?;
+                let res = self.ir.results()[result_id.0 as usize].clone();
+                let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    res.size,
+                    align_shift(res.align),
+                ));
+                let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                let pay_ptr = self
+                    .builder
+                    .ins()
+                    .iadd_imm(base, i64::from(res.payload_offset));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.chan_recv, self.builder.func);
+                let call = self.builder.ins().call(f, &[cptr, pay_ptr]);
+                let tag = self.builder.inst_results(call)[0];
+                self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                LoweredVal::Scalar(base)
+            }
+            IrInstKind::ChanClose { chan } => {
+                let cptr = self.scalar(*chan, &inst.span)?;
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.chan_close, self.builder.func);
+                self.builder.ins().call(f, &[cptr]);
+                LoweredVal::Void
+            }
+            IrInstKind::ChanFree { chan } => {
+                let cptr = self.scalar(*chan, &inst.span)?;
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.chan_free, self.builder.func);
+                self.builder.ins().call(f, &[cptr]);
                 LoweredVal::Void
             }
             IrInstKind::SlotMapNew {

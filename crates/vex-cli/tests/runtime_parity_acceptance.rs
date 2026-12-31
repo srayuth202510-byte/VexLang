@@ -801,6 +801,24 @@ const CONCURRENCY: &[Case] = &[
         &["scope_enter", "scope_exit", "task_spawn", "task_join"],
         "@scope {\nt := spawn spawn_div(10, 0)\nio.println(t.join())\n}",
     ),
+    case(
+        "cancel_token_and_channel",
+        &[
+            "scope_is_cancelled",
+            "scope_cancel",
+            "chan_new",
+            "chan_send",
+            "chan_recv",
+            "chan_close",
+            "chan_free",
+        ],
+        "var ch Channel[i64] = chan_new(2)\n@scope(tok) {\nio.println(tok.is_cancelled())\nval := 42\nmatch ch.send(move val) { Ok { io.println(\"sent\") } Err(e) { io.println(e) } }\nch.close()\nmatch ch.recv() { Ok(v) { io.println(v) } Err(e) { io.println(e) } }\nmatch ch.recv() { Ok(v) { io.println(v) } Err(e) { io.println(e) } }\ntok.cancel()\nio.println(tok.is_cancelled())\nval2 := 7\nmatch ch.send(move val2) { Ok { io.println(\"bad\") } Err(e) { io.println(e) } }\n}",
+    ),
+    case(
+        "chan_new_zero_fails_closed",
+        &["chan_new"],
+        "var ch Channel[i64] = chan_new(0)\n_ = ch",
+    ),
 ];
 
 #[test]

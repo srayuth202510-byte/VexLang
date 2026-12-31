@@ -79,6 +79,8 @@ pub enum Type {
     Task(Box<Type>),
     /// ชนิด Copy handle สำหรับ cooperative cancellation (`CancelToken`, `D-041`)
     CancelToken,
+    /// ชนิด bounded interior-synchronized channel (`Channel[T]`, `D-041`)
+    Channel(Box<Type>),
     /// ชนิด dynamic array built-in (`Vec[T]`, `D-022`)
     Vec(Box<Type>),
     /// ชนิด map built-in (`Map[K, V]`, `D-022`)
@@ -204,7 +206,8 @@ impl Type {
             | Self::Vec(_)
             | Self::Map { .. }
             | Self::Task(_)
-            | Self::CancelToken => true,
+            | Self::CancelToken
+            | Self::Channel(_) => true,
             Self::Result { ok, err } => {
                 ok.can_hold_region_ref(structs) || err.can_hold_region_ref(structs)
             }
@@ -243,7 +246,12 @@ impl Type {
     pub(crate) const fn is_memory_handle(&self) -> bool {
         matches!(
             self,
-            Self::Str | Self::Slice(_) | Self::Vec(_) | Self::SlotMap(_) | Self::Map { .. }
+            Self::Str
+                | Self::Slice(_)
+                | Self::Vec(_)
+                | Self::SlotMap(_)
+                | Self::Map { .. }
+                | Self::Channel(_)
         )
     }
 
@@ -278,6 +286,7 @@ impl Type {
             | Self::Vec(_)
             | Self::Map { .. }
             | Self::Task(_)
+            | Self::Channel(_)
             | Self::TestingT
             | Self::Enum(_) => false,
             Self::Result { ok, err } => ok.is_copy(structs) && err.is_copy(structs),
@@ -307,9 +316,11 @@ impl Type {
     ) -> bool {
         match self {
             Self::ConstPtr(_) | Self::MutPtr(_) => true,
-            Self::Slice(elem) | Self::Vec(elem) | Self::SlotMap(elem) | Self::Task(elem) => {
-                elem.contains_raw_pointer_inner(structs, enums, visited)
-            }
+            Self::Slice(elem)
+            | Self::Vec(elem)
+            | Self::SlotMap(elem)
+            | Self::Task(elem)
+            | Self::Channel(elem) => elem.contains_raw_pointer_inner(structs, enums, visited),
             Self::Map { key, val } => {
                 key.contains_raw_pointer_inner(structs, enums, visited)
                     || val.contains_raw_pointer_inner(structs, enums, visited)
@@ -358,7 +369,7 @@ impl Type {
     ) -> bool {
         match self {
             Self::Task(_) => true,
-            Self::Slice(elem) | Self::Vec(elem) | Self::SlotMap(elem) => {
+            Self::Slice(elem) | Self::Vec(elem) | Self::SlotMap(elem) | Self::Channel(elem) => {
                 elem.contains_task_inner(structs, enums, visited)
             }
             Self::Map { key, val } => {
@@ -410,7 +421,7 @@ impl Type {
         visited: &mut BTreeSet<String>,
     ) -> bool {
         match self {
-            Self::Vec(_) | Self::Map { .. } | Self::SlotMap(_) => true,
+            Self::Vec(_) | Self::Map { .. } | Self::SlotMap(_) | Self::Channel(_) => true,
             Self::Result { ok, err } => {
                 ok.owns_container_inner(structs, enums, visited)
                     || err.owns_container_inner(structs, enums, visited)
@@ -465,6 +476,7 @@ impl Type {
             Self::Handle(elem) => format!("Handle[{}]", elem.display_name()),
             Self::Task(elem) => format!("Task[{}]", elem.display_name()),
             Self::CancelToken => "CancelToken".to_string(),
+            Self::Channel(elem) => format!("Channel[{}]", elem.display_name()),
             Self::Vec(elem) => format!("Vec[{}]", elem.display_name()),
             Self::Map { key, val } => {
                 format!("Map[{}, {}]", key.display_name(), val.display_name())

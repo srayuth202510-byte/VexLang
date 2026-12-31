@@ -382,6 +382,18 @@ unsafe extern "C" {
     pub(crate) fn __vex_task_join(task: *mut u8, result_out: *mut u8, result_size: u64);
     pub(crate) fn __vex_live_detach(ptr: *mut u8, kind: u8);
     pub(crate) fn __vex_live_attach(ptr: *mut u8, kind: u8);
+    pub(crate) fn __vex_scope_is_cancelled(scope: *const u8) -> u8;
+    pub(crate) fn __vex_scope_cancel(scope: *mut u8);
+    pub(crate) fn __vex_chan_new(
+        cap: u64,
+        elem_size: u64,
+        elem_align: u64,
+        drop_elem_thunk: *const u8,
+    ) -> *mut u8;
+    pub(crate) fn __vex_chan_send(chan: *mut u8, val: *const u8, err_out: *mut u8) -> u8;
+    pub(crate) fn __vex_chan_recv(chan: *mut u8, out: *mut u8) -> u8;
+    pub(crate) fn __vex_chan_close(chan: *mut u8);
+    pub(crate) fn __vex_chan_free(chan: *mut u8);
     pub(crate) fn __vex_slotmap_new(cap: u64, size: u64, align: u64, zero_on_free: u8) -> *mut u8;
     pub(crate) fn __vex_slotmap_insert(
         map: *mut u8,

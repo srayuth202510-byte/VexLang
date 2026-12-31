@@ -183,6 +183,8 @@ pub enum TypeKind {
     Task(Box<TypeExpr>),
     /// ชนิด Copy token สำหรับ cooperative cancellation (`CancelToken`, `D-041`)
     CancelToken,
+    /// ชนิด bounded interior-synchronized channel (`Channel[T]`, `D-041`)
+    Channel(Box<TypeExpr>),
     /// generic ที่ผู้ใช้ประกาศ (`Box[T]`) — Phase 3 (`D-018`)
     UserGeneric { name: String, args: Vec<TypeExpr> },
 }
