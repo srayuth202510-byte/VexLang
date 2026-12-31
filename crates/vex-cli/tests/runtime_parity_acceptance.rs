@@ -435,6 +435,24 @@ const COLLECTIONS: &[Case] = &[
         }"#,
     ),
     case(
+        "map_words",
+        &["map_insert_word8", "map_get_word8"],
+        r#"
+        var m Map[i64, f64] = collections.map_new(1)
+        for var i i64 = 0; i < 20; i += 1 {
+            m.insert(i - 10, f64(i) + 0.5)
+        }
+        m.insert(-10, 99.5)
+        for var i i64 = -11; i < -8; i += 1 {
+            match m.get(i) {
+                Ok(v) { io.println(v) }
+                Err(e) { io.println(e) }
+            }
+        }
+        io.println(m.len())
+        "#,
+    ),
+    case(
         "map",
         &["map_new", "map_insert", "map_get", "map_len", "map_free"],
         r#"

@@ -323,7 +323,9 @@ declare i64 @__vex_vec_len(ptr)\n\
 declare void @__vex_vec_free(ptr)\n\
 declare ptr @__vex_map_new(i64, i8 zeroext, i64, i64, i64)\n\
 declare zeroext i8 @__vex_map_insert(ptr, ptr, ptr)\n\
+declare zeroext i8 @__vex_map_insert_word8(ptr, i64, i64)\n\
 declare zeroext i8 @__vex_map_get(ptr, ptr, ptr)\n\
+declare zeroext i8 @__vex_map_get_word8(ptr, i64, ptr)\n\
 declare i64 @__vex_map_len(ptr)\n\
 declare void @__vex_map_free(ptr)\n\
 declare ptr @__vex_scope_enter()\n\
@@ -701,6 +703,19 @@ impl FnEmitter<'_, '_> {
                 format!("คาดว่า v{} เป็นค่า scalar แต่พบ {other:?}", id.0),
             )),
         }
+    }
+
+    /// ค่าที่ `is_word8` เป็นจริง ในรูป `i64` ตามบิตเดิม
+    fn word8(&mut self, id: ValueId, span: &Span) -> Result<String, Box<Diagnostic>> {
+        let (ty, name) = self.scalar(id, span)?;
+        let op = match ty {
+            "double" => "bitcast",
+            "ptr" => "ptrtoint",
+            _ => return Ok(name),
+        };
+        let out = self.fresh();
+        let _ = writeln!(self.body, "  {out} = {op} {ty} {name} to i64");
+        Ok(out)
     }
 
     fn pair(&self, id: ValueId, span: &Span) -> Result<(String, String), Box<Diagnostic>> {
@@ -2286,27 +2301,31 @@ impl FnEmitter<'_, '_> {
                 val_ty,
             } => {
                 let (_, mp) = self.scalar(*map, &inst.span)?;
-                let (ks, ka) = key_ty.size_and_align_with(
-                    self.mod_emit.ir.structs(),
-                    self.mod_emit.ir.results(),
-                    self.mod_emit.ir.enums(),
-                );
-                let kptr = self.alloc_raw(ks, ka);
-                let kv = self.val(*key, &inst.span)?;
-                self.emit_store_ty(&kptr, &kv, *key_ty, &inst.span)?;
-                let (vs, va) = val_ty.size_and_align_with(
-                    self.mod_emit.ir.structs(),
-                    self.mod_emit.ir.results(),
-                    self.mod_emit.ir.enums(),
-                );
-                let vptr = self.alloc_raw(vs, va);
-                let vv = self.val(*val, &inst.span)?;
-                self.emit_store_ty(&vptr, &vv, *val_ty, &inst.span)?;
+                let callee = if key_ty.is_word8() && val_ty.is_word8() {
+                    let k = self.word8(*key, &inst.span)?;
+                    let v = self.word8(*val, &inst.span)?;
+                    format!("@__vex_map_insert_word8(ptr {mp}, i64 {k}, i64 {v})")
+                } else {
+                    let (ks, ka) = key_ty.size_and_align_with(
+                        self.mod_emit.ir.structs(),
+                        self.mod_emit.ir.results(),
+                        self.mod_emit.ir.enums(),
+                    );
+                    let kptr = self.alloc_raw(ks, ka);
+                    let kv = self.val(*key, &inst.span)?;
+                    self.emit_store_ty(&kptr, &kv, *key_ty, &inst.span)?;
+                    let (vs, va) = val_ty.size_and_align_with(
+                        self.mod_emit.ir.structs(),
+                        self.mod_emit.ir.results(),
+                        self.mod_emit.ir.enums(),
+                    );
+                    let vptr = self.alloc_raw(vs, va);
+                    let vv = self.val(*val, &inst.span)?;
+                    self.emit_store_ty(&vptr, &vv, *val_ty, &inst.span)?;
+                    format!("@__vex_map_insert(ptr {mp}, ptr {kptr}, ptr {vptr})")
+                };
                 let failed = self.fresh();
-                let _ = writeln!(
-                    self.body,
-                    "  {failed} = call zeroext i8 @__vex_map_insert(ptr {mp}, ptr {kptr}, ptr {vptr})"
-                );
+                let _ = writeln!(self.body, "  {failed} = call zeroext i8 {callee}");
                 let f1 = self.fresh();
                 let _ = writeln!(self.body, "  {f1} = icmp ne i8 {failed}, 0");
                 self.emit_check_i1(&f1, "out of memory", "หน่วยความจำไม่พอ", &inst.span);
@@ -2317,25 +2336,28 @@ impl FnEmitter<'_, '_> {
                 key,
                 result_id,
                 key_ty,
-                ..
+                val_ty,
             } => {
                 let (_, mp) = self.scalar(*map, &inst.span)?;
-                let (ks, ka) = key_ty.size_and_align_with(
-                    self.mod_emit.ir.structs(),
-                    self.mod_emit.ir.results(),
-                    self.mod_emit.ir.enums(),
-                );
-                let kptr = self.alloc_raw(ks, ka);
-                let kv = self.val(*key, &inst.span)?;
-                self.emit_store_ty(&kptr, &kv, *key_ty, &inst.span)?;
                 let res = self.result_def(*result_id, &inst.span)?.clone();
                 let base = self.alloc_raw(res.size, res.align);
                 let pay = self.gep_offset(&base, res.payload_offset);
+                let callee = if key_ty.is_word8() && val_ty.is_word8() {
+                    let k = self.word8(*key, &inst.span)?;
+                    format!("@__vex_map_get_word8(ptr {mp}, i64 {k}, ptr {pay})")
+                } else {
+                    let (ks, ka) = key_ty.size_and_align_with(
+                        self.mod_emit.ir.structs(),
+                        self.mod_emit.ir.results(),
+                        self.mod_emit.ir.enums(),
+                    );
+                    let kptr = self.alloc_raw(ks, ka);
+                    let kv = self.val(*key, &inst.span)?;
+                    self.emit_store_ty(&kptr, &kv, *key_ty, &inst.span)?;
+                    format!("@__vex_map_get(ptr {mp}, ptr {kptr}, ptr {pay})")
+                };
                 let tag = self.fresh();
-                let _ = writeln!(
-                    self.body,
-                    "  {tag} = call zeroext i8 @__vex_map_get(ptr {mp}, ptr {kptr}, ptr {pay})"
-                );
+                let _ = writeln!(self.body, "  {tag} = call zeroext i8 {callee}");
                 let _ = writeln!(self.body, "  store i8 {tag}, ptr {base}, align 1");
                 LlvmVal::Scalar {
                     ty: "ptr",

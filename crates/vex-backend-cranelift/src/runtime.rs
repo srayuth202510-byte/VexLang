@@ -367,6 +367,8 @@ unsafe extern "C" {
     ) -> *mut u8;
     pub(crate) fn __vex_map_insert(map: *mut u8, key: *const u8, val: *const u8) -> u8;
     pub(crate) fn __vex_map_get(map: *const u8, key: *const u8, out: *mut u8) -> u8;
+    pub(crate) fn __vex_map_insert_word8(map: *mut u8, key: u64, val: u64) -> u8;
+    pub(crate) fn __vex_map_get_word8(map: *const u8, key: u64, out: *mut u8) -> u8;
     pub(crate) fn __vex_map_len(map: *const u8) -> u64;
     pub(crate) fn __vex_map_free(map: *mut u8);
     pub(crate) fn __vex_scope_enter() -> *mut u8;

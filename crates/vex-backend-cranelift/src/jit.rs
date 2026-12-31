@@ -130,6 +130,14 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
     builder.symbol("__vex_map_new", runtime::__vex_map_new as *const u8);
     builder.symbol("__vex_map_insert", runtime::__vex_map_insert as *const u8);
     builder.symbol("__vex_map_get", runtime::__vex_map_get as *const u8);
+    builder.symbol(
+        "__vex_map_insert_word8",
+        runtime::__vex_map_insert_word8 as *const u8,
+    );
+    builder.symbol(
+        "__vex_map_get_word8",
+        runtime::__vex_map_get_word8 as *const u8,
+    );
     builder.symbol("__vex_map_len", runtime::__vex_map_len as *const u8);
     builder.symbol("__vex_map_free", runtime::__vex_map_free as *const u8);
     builder.symbol("__vex_scope_enter", runtime::__vex_scope_enter as *const u8);

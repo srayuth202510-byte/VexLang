@@ -1201,9 +1201,7 @@ const Map = struct {
     }
     inline fn hashOf(m: *const Map, comptime kind: Kind, key: []const u8) u64 {
         if (kind != .word) return std.hash.Wyhash.hash(m.secret.seed, key);
-        // คูณครั้งเดียวแล้วพับครึ่งบนลงมา ซึ่งเป็นแกนของ Wyhash แต่ตัวคูณเป็นค่าลับด้วย
-        const wide = @as(u128, readWord(key.ptr) ^ m.secret.seed) * m.secret.factor;
-        return @as(u64, @truncate(wide)) ^ @as(u64, @truncate(wide >> 64));
+        return m.hashWord(readWord(key.ptr));
     }
     inline fn readWord(ptr: [*]const u8) u64 {
         return @bitCast(ptr[0..8].*);
@@ -1280,6 +1278,7 @@ const Map = struct {
     }
     /// คืน 1 เมื่อหน่วยความจำไม่พอ
     fn insert(m: *Map, comptime kind: Kind, key: []const u8, src: [*]const u8) u8 {
+        if (kind == .word and m.val_size == 8) return m.insertWord8(readWord(key.ptr), src);
         const hash = m.hashOf(kind, key);
         if (m.find(kind, key, hash)) |pos| {
             m.copyValue(m.entry(pos), src);
@@ -1299,6 +1298,42 @@ const Map = struct {
         m.link(m.len, hash);
         m.len += 1;
         return 0;
+    }
+
+    /// `insert` เมื่อทั้ง key และค่าเป็น 8 ไบต์ จึงคัดลอกครั้งเดียวจบ
+    fn insertWord8(m: *Map, key: u64, src: [*]const u8) u8 {
+        const hash = m.hashWord(key);
+        if (m.findWord(key, hash)) |pos| {
+            @as(*align(1) u64, @ptrCast(m.entry(pos))).* = @as(*align(1) const u64, @ptrCast(src)).*;
+            return 0;
+        }
+        if (m.len == std.math.maxInt(u32)) return 1;
+        if (m.len == m.cap and !m.expand()) return 1;
+        @as(*align(1) u64, @ptrCast(m.entry(m.len))).* = @as(*align(1) const u64, @ptrCast(src)).*;
+        @as(*align(1) u64, @ptrCast(m.entry(m.len) + 8)).* = key;
+        m.link(m.len, hash);
+        m.len += 1;
+        return 0;
+    }
+
+    /// คูณครั้งเดียวแล้วพับครึ่งบนลงมา ซึ่งเป็นแกนของ Wyhash แต่ตัวคูณเป็นค่าลับด้วย
+    inline fn hashWord(m: *const Map, key: u64) u64 {
+        const wide = @as(u128, key ^ m.secret.seed) * m.secret.factor;
+        return @as(u64, @truncate(wide)) ^ @as(u64, @truncate(wide >> 64));
+    }
+
+    /// เหมือน `find` แต่ key อยู่หลังค่า 8 ไบต์เสมอ จึงไม่ต้องอ่าน `val_size`
+    inline fn findWord(m: *const Map, key: u64, hash: u64) ?usize {
+        var g = @as(usize, @truncate(hash)) & m.mask;
+        while (true) : (g = (g + 1) & m.mask) {
+            const group = &m.groups[g];
+            var same = group.match(tagOf(hash));
+            while (same != 0) : (same &= same - 1) {
+                const pos = group.pos[@ctz(same)];
+                if (@as(*align(1) const u64, @ptrCast(m.entry(pos) + 8)).* == key) return pos;
+            }
+            if (group.match(0) != 0) return null;
+        }
     }
     /// ขยายเป็นสองเท่า; เมื่อจองไม่ได้ map เดิมยังใช้ได้
     fn expand(m: *Map) bool {
@@ -1369,20 +1404,48 @@ export fn __vex_map_insert(map: ?*Map, key: ?[*]const u8, val: ?[*]const u8) u8 
         inline else => |kind| m.insert(kind, m.keyBytes(kind, k), src),
     };
 }
+export fn __vex_map_insert_word8(map: ?*Map, key: u64, val: u64) u8 {
+    const m = map orelse return 0;
+    if (!(m.kind == .word and m.val_size == 8)) return 1;
+    var v = val;
+    return m.insertWord8(key, @ptrCast(&v));
+}
 export fn __vex_map_get(map: ?*const Map, key: ?[*]const u8, out: ?[*]u8) u8 {
     const dst = out orelse return 1;
     if (map) |m| if (key) |k| {
-        const found = switch (m.kind) {
-            inline else => |kind| blk: {
-                const bytes = m.keyBytes(kind, k);
-                break :blk m.find(kind, bytes, m.hashOf(kind, bytes));
-            },
-        };
-        if (found) |pos| {
-            m.copyValue(dst, m.entry(pos));
-            return 0;
+        if (m.kind == .word and m.val_size == 8) {
+            const keyw = Map.readWord(k);
+            if (m.findWord(keyw, m.hashWord(keyw))) |pos| {
+                @as(*align(1) u64, @ptrCast(dst)).* = @as(*align(1) const u64, @ptrCast(m.entry(pos))).*;
+                return 0;
+            }
+        } else {
+            const found = switch (m.kind) {
+                inline else => |kind| blk: {
+                    const bytes = m.keyBytes(kind, k);
+                    break :blk m.find(kind, bytes, m.hashOf(kind, bytes));
+                },
+            };
+            if (found) |pos| {
+                m.copyValue(dst, m.entry(pos));
+                return 0;
+            }
         }
     };
+    writeErr(dst, "key not found");
+    return 1;
+}
+/// `__vex_map_get` เมื่อทั้ง key และค่าเป็น 8 ไบต์; compiler เลือกตาม `IrType::is_word8`
+export fn __vex_map_get_word8(map: ?*const Map, key: u64, out: ?[*]u8) u8 {
+    const dst = out orelse return 1;
+    if (map) |m| {
+        if (m.kind == .word and m.val_size == 8) {
+            if (m.findWord(key, m.hashWord(key))) |pos| {
+                @as(*align(1) u64, @ptrCast(dst)).* = @as(*align(1) const u64, @ptrCast(m.entry(pos))).*;
+                return 0;
+            }
+        }
+    }
     writeErr(dst, "key not found");
     return 1;
 }

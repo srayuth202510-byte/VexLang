@@ -113,6 +113,17 @@ impl IrType {
         self.is_int() || self.is_float()
     }
 
+    /// ตรวจว่าเป็นค่าเดี่ยวขนาด 8 ไบต์ที่ส่งในรีจิสเตอร์เดียวได้หรือไม่
+    ///
+    /// `struct` และ `enum` ขนาด 8 ไบต์ไม่นับ เพราะ backend ถือเป็นที่อยู่ ไม่ใช่ตัวค่า
+    #[must_use]
+    pub const fn is_word8(self) -> bool {
+        matches!(
+            self,
+            Self::I64 | Self::U64 | Self::Isize | Self::Usize | Self::F64 | Self::Ptr
+        )
+    }
+
     /// คำนวณ `(size, align)` หน่วยเป็นไบต์ตามการจัดวางแบบ C (เป้าหมาย 64-bit)
     #[must_use]
     pub fn size_and_align(self, structs: &[IrStruct]) -> (u32, u32) {
