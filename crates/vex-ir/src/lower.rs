@@ -376,6 +376,7 @@ impl ModuleLowerer {
                 name: "ctx".to_string(),
                 ty: IrType::Ptr,
                 val: ValueId(0),
+                inout: None,
                 span: span.clone(),
             }],
             ret: IrType::Void,
@@ -447,6 +448,7 @@ impl ModuleLowerer {
                 name: p_ast.name.clone(),
                 ty: param_ir,
                 val,
+                inout: is_indirect.then_some(inner_ir),
                 span: p_ast.span.clone(),
             });
             let slot = fl.new_slot(&p_ast.name, param_ir, &p_ast.span);

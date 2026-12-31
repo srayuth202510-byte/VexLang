@@ -57,7 +57,7 @@ impl DwarfEmitter {
     /// สร้าง `DwarfEmitter` พร้อม `!DICompileUnit` และ `!llvm.module.flags`
     pub(crate) fn new(main_file: &str, is_optimized: bool) -> Self {
         let mut emitter = Self {
-            next_id: 0,
+            next_id: crate::lower::FIRST_FREE_METADATA,
             cu_id: 0,
             dwarf_ver_id: 0,
             dbg_info_ver_id: 0,

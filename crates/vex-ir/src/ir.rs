@@ -311,6 +311,8 @@ pub struct IrParam {
     pub name: String,
     pub ty: IrType,
     pub val: ValueId,
+    /// ชนิดของค่าที่ `val` ชี้อยู่ เมื่อเป็นพารามิเตอร์ `inout`
+    pub inout: Option<IrType>,
     pub span: Span,
 }
 

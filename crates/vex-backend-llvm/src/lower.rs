@@ -74,6 +74,26 @@ fn find_main_func(ir: &IrModule<Verified>) -> Result<&IrFunction, Box<Diagnostic
 const VEC_LEN: u32 = 8;
 const VEC_CAP: u32 = 16;
 
+/// กลุ่มหน่วยความจำที่ไม่มีวันทับกัน เพื่อให้ LLVM เก็บหัวไว้ใน register ข้ามการเขียนสมาชิกได้
+///
+/// ใช้ `noalias` ที่พารามิเตอร์ `inout` แทนไม่ได้ เพราะ `b := a; f(inout a[0], b)` ถูกต้องตามภาษา
+/// ส่วนข้อนี้จริงเสมอเพราะ cast pointer เปลี่ยนชนิดที่ชี้ไม่ได้ และหน่วยความจำของ `@arena`
+/// กับ `Vec` ถูกใช้ซ้ำได้หลังเรียก runtime เท่านั้น
+const ALIAS_METADATA: &str = "
+!0 = distinct !{!0, !\"vex\"}
+!1 = distinct !{!1, !0, !\"slice header\"}
+!2 = distinct !{!2, !0, !\"Vec header\"}
+!3 = !{!1}
+!4 = !{!2}
+!5 = !{!1, !2}
+";
+/// เลข metadata แรกที่ยังว่างหลัง [`ALIAS_METADATA`]
+pub(crate) const FIRST_FREE_METADATA: u32 = 6;
+/// อ่านหรือเขียน `ptr` กับ `len` ของ slice หรือ `str` ในหน่วยความจำ
+const SLICE_HEADER: &str = ", !alias.scope !3";
+/// อ่านหรือเขียน `data`, `len` กับ `cap` ของ `Vec`
+const VEC_HEADER: &str = ", !alias.scope !4";
+
 /// รหัสชนิดที่ `formatScalar` ใน `rt/vexrt.zig` ใช้
 const fn text_kind_code(kind: TextKind) -> i64 {
     match kind {
@@ -265,7 +285,9 @@ pub(crate) fn emit_module_ir_with_options(
     out.push('\n');
     out.push_str(&emitter.funcs_ir);
     out.push_str(&entry_ir);
-    out.push_str("\nattributes #0 = { cold noreturn }\n");
+    // `nofree nosync` ทำให้ฟังก์ชันที่อาจ panic ยังย้ายการโหลดออกจากลูปได้
+    out.push_str("\nattributes #0 = { cold noreturn nofree nosync }\n");
+    out.push_str(ALIAS_METADATA);
     if let Some(dwarf) = emitter.dwarf {
         out.push('\n');
         out.push_str(&dwarf.finish());
@@ -357,6 +379,7 @@ fn emit_intrinsic_decls(
     out.push_str(
         "declare void @llvm.memcpy.p0.p0.i64(ptr writeonly, ptr readonly, i64, i1 immarg)\n\
 declare void @llvm.trap()\n\
+declare void @llvm.assume(i1)\n\
 declare i32 @llvm.fptosi.sat.i32.f32(float)\n\
 declare i32 @llvm.fptosi.sat.i32.f64(double)\n\
 declare i64 @llvm.fptosi.sat.i64.f32(float)\n\
@@ -783,10 +806,16 @@ impl FnEmitter<'_, '_> {
             IrType::Void => Ok(LlvmVal::Void),
             IrType::Str | IrType::Slice => {
                 let p = self.fresh();
-                let _ = writeln!(self.body, "  {p} = load ptr, ptr {ptr}, align 8");
+                let _ = writeln!(
+                    self.body,
+                    "  {p} = load ptr, ptr {ptr}, align 8{SLICE_HEADER}"
+                );
                 let lp = self.gep_offset(ptr, 8);
                 let l = self.fresh();
-                let _ = writeln!(self.body, "  {l} = load i64, ptr {lp}, align 8");
+                let _ = writeln!(
+                    self.body,
+                    "  {l} = load i64, ptr {lp}, align 8{SLICE_HEADER}"
+                );
                 Ok(LlvmVal::Pair { ptr: p, len: l })
             }
             IrType::Result(rid) => {
@@ -847,9 +876,15 @@ impl FnEmitter<'_, '_> {
         match (ty, val) {
             (IrType::Void, _) => Ok(()),
             (IrType::Str | IrType::Slice, LlvmVal::Pair { ptr: p, len: l }) => {
-                let _ = writeln!(self.body, "  store ptr {p}, ptr {ptr}, align 8");
+                let _ = writeln!(
+                    self.body,
+                    "  store ptr {p}, ptr {ptr}, align 8{SLICE_HEADER}"
+                );
                 let lp = self.gep_offset(ptr, 8);
-                let _ = writeln!(self.body, "  store i64 {l}, ptr {lp}, align 8");
+                let _ = writeln!(
+                    self.body,
+                    "  store i64 {l}, ptr {lp}, align 8{SLICE_HEADER}"
+                );
                 Ok(())
             }
             (IrType::Result(rid), LlvmVal::Scalar { name: src, .. }) => {
@@ -1024,7 +1059,12 @@ impl FnEmitter<'_, '_> {
                 other => {
                     if let Some(ty) = scalar_llvm_ty(other) {
                         let pn = format!("%p_{i}");
-                        params_sig.push(format!("{ty} {pn}"));
+                        // LLVM ย้ายการโหลดหัว slice ออกไปก่อนลูปได้ต่อเมื่อรู้ว่าอ่านได้เสมอ
+                        let attrs = match p.inout {
+                            Some(IrType::Slice | IrType::Str) => " align 8 dereferenceable(16)",
+                            _ => "",
+                        };
+                        params_sig.push(format!("{ty}{attrs} {pn}"));
                         self.values.insert(p.val, LlvmVal::Scalar { ty, name: pn });
                     }
                 }
@@ -1682,7 +1722,10 @@ impl FnEmitter<'_, '_> {
                     &inst.span,
                 );
                 let elem_ptr = self.emit_elem_gep(&ptr, &idx, *elem_ty);
-                self.emit_load_ty(&elem_ptr, *elem_ty, &inst.span)?
+                let start = self.body.len();
+                let elem = self.emit_load_ty(&elem_ptr, *elem_ty, &inst.span)?;
+                self.mark_elem_access(start, *elem_ty);
+                elem
             }
             IrInstKind::SliceIndexAddr {
                 slice,
@@ -1721,7 +1764,9 @@ impl FnEmitter<'_, '_> {
                 );
                 let elem_ptr = self.emit_elem_gep(&ptr, &idx, *elem_ty);
                 let lv = self.val(*val, &inst.span)?;
+                let start = self.body.len();
                 self.emit_store_ty(&elem_ptr, &lv, *elem_ty, &inst.span)?;
+                self.mark_elem_access(start, *elem_ty);
                 LlvmVal::Void
             }
             IrInstKind::SliceRange {
@@ -2254,7 +2299,10 @@ impl FnEmitter<'_, '_> {
                 let addr = self.emit_vec_len_addr(&vp, &none_lbl);
                 let made_lbl = self.current_block.clone();
                 let len = self.fresh();
-                let _ = writeln!(self.body, "  {len} = load i64, ptr {addr}, align 8");
+                let _ = writeln!(
+                    self.body,
+                    "  {len} = load i64, ptr {addr}, align 8{VEC_HEADER}"
+                );
                 let _ = writeln!(self.body, "  br label %{done_lbl}");
                 self.start_block(&none_lbl);
                 let _ = writeln!(self.body, "  br label %{done_lbl}");
@@ -2392,6 +2440,27 @@ impl FnEmitter<'_, '_> {
         p
     }
 
+    /// บอก LLVM ว่าคำสั่งตั้งแต่ `start` ใน `body` แตะเฉพาะสมาชิกของ slice หรือ `Vec` ไม่ใช่หัวของมัน
+    fn mark_elem_access(&mut self, start: usize, elem_ty: IrType) {
+        // สมาชิกที่ไม่ใช่ scalar อาจมี slice อยู่ข้างใน จึงบอกได้แค่ว่าไม่ใช่หัวของ `Vec`
+        let apart = if scalar_llvm_ty(elem_ty).is_some() {
+            ", !noalias !5"
+        } else {
+            ", !noalias !4"
+        };
+        let tail = self.body.split_off(start);
+        for line in tail.lines() {
+            self.body.push_str(line);
+            if ["= load ", "  store ", "@llvm.memcpy."]
+                .iter()
+                .any(|access| line.contains(access))
+            {
+                self.body.push_str(apart);
+            }
+            self.body.push('\n');
+        }
+    }
+
     /// `v.push(x)`: เขียนลงที่ว่างตรงๆ และเรียก runtime เมื่อเต็มหรือ `v` ยังไม่ถูกสร้าง
     fn emit_vec_push(
         &mut self,
@@ -2410,10 +2479,16 @@ impl FnEmitter<'_, '_> {
 
         let len_addr = self.emit_vec_len_addr(vec, &slow_lbl);
         let len = self.fresh();
-        let _ = writeln!(self.body, "  {len} = load i64, ptr {len_addr}, align 8");
+        let _ = writeln!(
+            self.body,
+            "  {len} = load i64, ptr {len_addr}, align 8{VEC_HEADER}"
+        );
         let cap_addr = self.gep_offset(vec, VEC_CAP);
         let cap = self.fresh();
-        let _ = writeln!(self.body, "  {cap} = load i64, ptr {cap_addr}, align 8");
+        let _ = writeln!(
+            self.body,
+            "  {cap} = load i64, ptr {cap_addr}, align 8{VEC_HEADER}"
+        );
         let full = self.fresh();
         let _ = writeln!(self.body, "  {full} = icmp eq i64 {len}, {cap}");
         let fast_lbl = self.fresh_label("push_fast");
@@ -2423,10 +2498,15 @@ impl FnEmitter<'_, '_> {
         );
         self.start_block(&fast_lbl);
         let slot = self.emit_vec_slot(vec, &len, size);
+        let start = self.body.len();
         self.emit_store_ty(&slot, val, elem_ty, span)?;
+        self.mark_elem_access(start, elem_ty);
         let next = self.fresh();
         let _ = writeln!(self.body, "  {next} = add i64 {len}, 1");
-        let _ = writeln!(self.body, "  store i64 {next}, ptr {len_addr}, align 8");
+        let _ = writeln!(
+            self.body,
+            "  store i64 {next}, ptr {len_addr}, align 8{VEC_HEADER}"
+        );
         let _ = writeln!(self.body, "  br label %{done_lbl}");
 
         self.start_block(&slow_lbl);
@@ -2466,7 +2546,10 @@ impl FnEmitter<'_, '_> {
 
         let len_addr = self.emit_vec_len_addr(vec, &slow_lbl);
         let len = self.fresh();
-        let _ = writeln!(self.body, "  {len} = load i64, ptr {len_addr}, align 8");
+        let _ = writeln!(
+            self.body,
+            "  {len} = load i64, ptr {len_addr}, align 8{VEC_HEADER}"
+        );
         let ok = self.fresh();
         let _ = match index {
             Some(i) => writeln!(self.body, "  {ok} = icmp ult i64 {i}, {len}"),
@@ -2483,11 +2566,26 @@ impl FnEmitter<'_, '_> {
         } else {
             let last = self.fresh();
             let _ = writeln!(self.body, "  {last} = sub i64 {len}, 1");
-            let _ = writeln!(self.body, "  store i64 {last}, ptr {len_addr}, align 8");
+            let _ = writeln!(
+                self.body,
+                "  store i64 {last}, ptr {len_addr}, align 8{VEC_HEADER}"
+            );
+            // หลัง `pop` มีที่ว่างเสมอ `push` ถัดไปจึงไม่ต้องตรวจว่าเต็ม
+            let cap_addr = self.gep_offset(vec, VEC_CAP);
+            let cap = self.fresh();
+            let _ = writeln!(
+                self.body,
+                "  {cap} = load i64, ptr {cap_addr}, align 8{VEC_HEADER}"
+            );
+            let has_room = self.fresh();
+            let _ = writeln!(self.body, "  {has_room} = icmp ult i64 {last}, {cap}");
+            let _ = writeln!(self.body, "  call void @llvm.assume(i1 {has_room})");
             last
         };
         let slot = self.emit_vec_slot(vec, &at, size);
+        let start = self.body.len();
         self.emit_memcpy(&pay, &slot, size);
+        self.mark_elem_access(start, res.ok);
         let _ = writeln!(self.body, "  store i8 0, ptr {base}, align 1");
         let _ = writeln!(self.body, "  br label %{done_lbl}");
 
@@ -2527,7 +2625,10 @@ impl FnEmitter<'_, '_> {
     /// ที่อยู่ของสมาชิกลำดับ `at`
     fn emit_vec_slot(&mut self, vec: &str, at: &str, size: u32) -> String {
         let data = self.fresh();
-        let _ = writeln!(self.body, "  {data} = load ptr, ptr {vec}, align 8");
+        let _ = writeln!(
+            self.body,
+            "  {data} = load ptr, ptr {vec}, align 8{VEC_HEADER}"
+        );
         let off = self.fresh();
         let _ = writeln!(self.body, "  {off} = mul i64 {at}, {size}");
         let slot = self.fresh();

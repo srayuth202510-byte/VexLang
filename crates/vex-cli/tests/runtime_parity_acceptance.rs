@@ -1410,6 +1410,188 @@ func main() Result[void, str] {
     assert!(dev.stderr.contains("inline.vex:47:12"), "{dev:?}");
 }
 
+/// `--release` บอก LLVM ว่าหัวของ slice ไม่ทับกับสมาชิกที่เป็นตัวเลข จึงต้องยังเห็นการแก้ผ่านสำเนาของหัว
+/// (`b := a; f(inout a[0], b)`), หัวที่เป็นสมาชิกของ slice อื่น และ `@arena` ที่ใช้หน่วยความจำซ้ำ
+///
+/// `nothing` เรียกตัวเอง ฟังก์ชันที่เรียกมันจึงไม่ถูกแทนด้วยเนื้อฟังก์ชันก่อนถึง LLVM
+#[test]
+fn release_sees_writes_through_copied_slice_headers() {
+    let dir = TempDir::new("slice_alias");
+    let src = r#"package main
+
+use std/collections
+use std/io
+
+type Row struct {
+    data []i64
+    used usize
+}
+
+type Item enum {
+    Many([]i64)
+    One(i64)
+}
+
+func nothing(n i64) i64 {
+    if n <= 0 { return 0 }
+    return nothing(n - 1)
+}
+
+func write_item(inout x i64, s []i64, at usize) i64 {
+    x = 1
+    before := s[at]
+    x = 2
+    return before * 10 + s[at] + nothing(0)
+}
+
+func shrink_row(inout row []i64, rows [][]i64, at usize) usize {
+    before := rows[at].len
+    row = row[1:]
+    return before * 10 + rows[at].len + usize(nothing(0))
+}
+
+func shrink_field(inout row Row, rows []Row, at usize) usize {
+    before := rows[at].data.len
+    row.data = row.data[2:]
+    row.used += 1
+    return before * 100 + rows[at].data.len * 10 + rows[at].used + usize(nothing(0))
+}
+
+func rotate(inout rows [][]i64) {
+    first := rows[0]
+    for var i usize = 0; i + 1 < rows.len; i += 1 {
+        rows[i] = rows[i + 1]
+        rows[i][0] += i64(i) + 10
+    }
+    rows[rows.len - 1] = first
+}
+
+func consume(inout a []i64) i64 {
+    var sum i64 = 0
+    for a.len > 0 {
+        a[0] = a[0] * 2
+        sum = sum * 3 + a[0]
+        a = a[1:]
+    }
+    return sum
+}
+
+func copy_all(inout a []i64, inout b []i64) {
+    for var i usize = 0; i < a.len; i += 1 { a[i] = b[i] }
+}
+
+func sum_item(item Item) i64 {
+    match item {
+        Many(s) { return s[0] + i64(s.len) }
+        One(n) { return n }
+    }
+}
+
+func refill(inout v Vec[[]i64], rows [][]i64) i64 {
+    var sum i64 = 0
+    for var i usize = 0; i < 9; i += 1 {
+        v.push(rows[i % rows.len])
+        match v.pop() {
+            Ok(s) {
+                s[0] += 1
+                sum = sum * 2 + s[0]
+                v.push(s)
+                v.push(s[1:])
+            }
+            Err(e) { io.println(e) }
+        }
+    }
+    return sum + i64(v.len())
+}
+
+func main() {
+    @arena(4KB) {
+        // LLVM ไม่รู้ว่าค่าใน `at` เป็น 0 จึงต้องคิดเองว่าสมาชิกสองตัวอาจเป็นตัวเดียวกัน
+        var at []usize = arena_alloc(3)
+        var a []i64 = arena_alloc(4)
+        same := a
+        io.println("item ", write_item(inout a[0], same, at[0]))
+
+        var rows [][]i64 = arena_alloc(3)
+        for var i usize = 0; i < rows.len; i += 1 {
+            rows[i] = arena_alloc(i + 4)
+            rows[i][0] = i64(i)
+        }
+        same_rows := rows
+        io.println("row ", shrink_row(inout rows[0], same_rows, at[1]))
+        rotate(inout rows)
+        for var i usize = 0; i < rows.len; i += 1 {
+            io.println("rotate ", rows[i].len, " ", rows[i][0])
+        }
+        var v Vec[[]i64] = collections.vec_new(1)
+        io.println("vec ", refill(inout v, rows))
+
+        var fields []Row = arena_alloc(1)
+        fields[0].data = arena_alloc(9)
+        same_fields := fields
+        io.println("field ", shrink_field(inout fields[0], same_fields, at[2]))
+
+        for var i usize = 0; i < a.len; i += 1 { a[i] = i64(i) + 1 }
+        var item = Item.Many(a)
+        first := sum_item(item)
+        item = Item.One(7)
+        io.println("enum ", first, " ", sum_item(item))
+        var rest = a
+        io.println("consume ", consume(inout rest), " ", rest.len, " ", a[3])
+    }
+    for var round i64 = 0; round < 3; round += 1 {
+        var held i64 = 0
+        @arena(64) {
+            var rows [][]i64 = arena_alloc(2)
+            rows[1] = arena_alloc(2)
+            held = i64(rows[1].len) + rows[1][0]
+        }
+        @arena(64) {
+            var a []i64 = arena_alloc(8)
+            for var i usize = 0; i < a.len; i += 1 {
+                held = held * 2 + a[i]
+                a[i] = round + 5
+            }
+        }
+        io.println("arena ", held)
+    }
+    @arena(1KB) {
+        var a []i64 = arena_alloc(8)
+        var b []i64 = arena_alloc(5)
+        copy_all(inout a, inout b)
+    }
+}
+"#;
+    must(std::fs::write(dir.0.join("alias.vex"), src), "write");
+    let vex = |args: &[&str]| {
+        observe(
+            Command::new(env!("CARGO_BIN_EXE_vex"))
+                .args(args)
+                .current_dir(&dir.0),
+            b"",
+        )
+    };
+    let dev = vex(&["run", "--lang=en", "alias.vex"]);
+    let built = vex(&[
+        "build",
+        "--release",
+        "--lang=en",
+        "alias.vex",
+        "-o",
+        "alias.bin",
+    ]);
+    assert_eq!(built.code, Some(0), "{built:?}");
+    let native = observe(Command::new("./alias.bin").current_dir(&dir.0), b"");
+    assert_eq!(native, dev);
+    assert_eq!(
+        dev.stdout,
+        "item 12\nrow 43\nrotate 5 11\nrotate 6 13\nrotate 3 0\nvec 5709\nfield 971\n\
+         enum 5 7\nconsume 116 0 8\narena 512\narena 512\narena 512\n",
+        "{dev:?}"
+    );
+    assert!(dev.stderr.contains("alias.vex:61:53"), "{dev:?}");
+}
+
 /// การจองที่โค้ดคอมไพล์ทำเองต้องได้ผลเดียวกับ runtime ซึ่ง `--trace-arena` บังคับให้ใช้ทุกครั้ง
 #[test]
 fn inline_arena_allocation_matches_the_runtime() {
