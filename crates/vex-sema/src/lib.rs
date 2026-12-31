@@ -2293,10 +2293,15 @@ impl Checker {
 
     /// ตรวจว่าเป็น literal ที่ยังไม่มีชนิดตายตัว (จำนวนเต็ม หน่วย หรือทศนิยม)
     fn is_untyped_literal(expr: &Expr) -> bool {
-        matches!(
-            expr.kind,
-            ExprKind::IntLit(_) | ExprKind::UnitLit { .. } | ExprKind::FloatLit(_)
-        )
+        match &expr.kind {
+            ExprKind::IntLit(_) | ExprKind::UnitLit { .. } | ExprKind::FloatLit(_) => true,
+            // `~0x0f & a` ให้ชนิดตาม `a` เหมือน `0x0f & a` (`D-042`)
+            ExprKind::Unary {
+                op: UnaryOp::BitNot,
+                operand,
+            } => Self::is_untyped_literal(operand),
+            _ => false,
+        }
     }
 
     /// ตรวจชนิดของนิพจน์ พร้อม contextual typing สำหรับ literal และแจ้งเตือนเมื่อมี implicit cast
@@ -2863,6 +2868,31 @@ impl Checker {
                     );
                     None
                 }
+            }
+            UnaryOp::BitNot => {
+                let ty = self.check_expr(operand, expected)?;
+                if ty.is_int() {
+                    return Some(ty);
+                }
+                let (hint_en, hint_th) = if ty == Type::Bool {
+                    ("; use `!` for `bool`", " ให้ใช้ `!` กับ `bool`")
+                } else {
+                    ("", "")
+                };
+                self.emit(
+                    "E0202",
+                    "invalid_unary_op",
+                    span.clone(),
+                    format!(
+                        "unary `~` requires integer type, found `{}`{hint_en}",
+                        ty.display_name()
+                    ),
+                    format!(
+                        "ตัวดำเนินการ `~` ใช้ได้กับจำนวนเต็มเท่านั้น (พบ `{}`){hint_th}",
+                        ty.display_name()
+                    ),
+                );
+                None
             }
             UnaryOp::Not => {
                 let ty = self.check_expr(operand, Some(&Type::Bool))?;
@@ -3796,6 +3826,10 @@ impl Checker {
                 op: UnaryOp::Neg,
                 operand,
             } => matches!(operand.kind, ExprKind::IntLit(_) | ExprKind::FloatLit(_)),
+            ExprKind::Unary {
+                op: UnaryOp::BitNot,
+                ..
+            } => Self::is_untyped_literal(expr),
             _ => false,
         }
     }

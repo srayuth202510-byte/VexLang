@@ -427,6 +427,8 @@ pub struct FieldInit {
 pub enum UnaryOp {
     Neg,
     Not,
+    /// `~x` กลับบิตของจำนวนเต็ม (`D-042`)
+    BitNot,
     Deref,
     AddrOf,
 }

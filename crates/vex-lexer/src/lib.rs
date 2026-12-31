@@ -859,6 +859,7 @@ impl<'a> Lexer<'a> {
             '&' => Some(TokenKind::Amp),
             '|' => Some(TokenKind::Pipe),
             '^' => Some(TokenKind::Caret),
+            '~' => Some(TokenKind::Tilde),
             '(' => {
                 self.paren_depth += 1;
                 Some(TokenKind::LParen)
@@ -1174,8 +1175,7 @@ mod tests {
 
     #[test]
     fn operators_and_punctuation() {
-        let src =
-            "+ - * / % = ! < > & | ^ ( ) { } [ ] , . : ; @ := == != <= >= && || +% -% *% << >> ...";
+        let src = "+ - * / % = ! < > & | ^ ~ ( ) { } [ ] , . : ; @ := == != <= >= && || +% -% *% << >> ...";
         assert_eq!(
             kinds(src),
             vec![
@@ -1191,6 +1191,7 @@ mod tests {
                 TokenKind::Amp,
                 TokenKind::Pipe,
                 TokenKind::Caret,
+                TokenKind::Tilde,
                 TokenKind::LParen,
                 TokenKind::RParen,
                 TokenKind::LBrace,

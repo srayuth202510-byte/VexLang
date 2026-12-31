@@ -94,6 +94,7 @@ pub enum TokenKind {
     Amp,
     Pipe,
     Caret,
+    Tilde,
     LParen,
     RParen,
     LBrace,

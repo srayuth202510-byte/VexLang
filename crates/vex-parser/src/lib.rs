@@ -1431,6 +1431,7 @@ impl<'a> Parser<'a> {
         let unary_op = match self.current().kind {
             TokenKind::Minus => Some(UnaryOp::Neg),
             TokenKind::Bang => Some(UnaryOp::Not),
+            TokenKind::Tilde => Some(UnaryOp::BitNot),
             TokenKind::Star => Some(UnaryOp::Deref),
             TokenKind::Amp => Some(UnaryOp::AddrOf),
             _ => None,

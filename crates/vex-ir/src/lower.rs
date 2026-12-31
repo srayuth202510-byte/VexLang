@@ -2354,10 +2354,15 @@ impl<'m> FnLowerer<'m> {
 
     /// ตรวจว่าเป็น literal ที่ยังไม่มีชนิดตายตัว (จำนวนเต็ม หน่วย หรือทศนิยม)
     fn is_untyped_literal(expr: &Expr) -> bool {
-        matches!(
-            expr.kind,
-            ExprKind::IntLit(_) | ExprKind::UnitLit { .. } | ExprKind::FloatLit(_)
-        )
+        match &expr.kind {
+            ExprKind::IntLit(_) | ExprKind::UnitLit { .. } | ExprKind::FloatLit(_) => true,
+            // `~0x0f & a` ให้ชนิดตาม `a` เหมือน `0x0f & a` (`D-042`)
+            ExprKind::Unary {
+                op: UnaryOp::BitNot,
+                operand,
+            } => Self::is_untyped_literal(operand),
+            _ => false,
+        }
     }
 
     /// คืน `(ptr_value, sema_ty, ir_ty)` ของตำแหน่งที่อยู่หน่วยความจำ (`x`, `s.f`, `*p`)
@@ -3018,6 +3023,26 @@ impl<'m> FnLowerer<'m> {
                     span.clone(),
                 );
                 Some((val, sema_ty, ir_ty))
+            }
+            UnaryOp::BitNot => {
+                let (op_val, sema_ty, ty) = self.lower_expr(operand, expected)?;
+                let ones = self.emit_val(
+                    ty,
+                    IrInstKind::ConstInt { ty, bits: u64::MAX },
+                    span.clone(),
+                );
+                let val = self.emit_val(
+                    ty,
+                    IrInstKind::BinOp {
+                        op: BinOpKind::BitXor,
+                        ty,
+                        overflow: OverflowMode::Wrap,
+                        lhs: op_val,
+                        rhs: ones,
+                    },
+                    span.clone(),
+                );
+                Some((val, sema_ty, ty))
             }
             UnaryOp::Not => {
                 let (op_val, _, _) = self.lower_expr(operand, Some(&Type::Bool))?;
@@ -4534,6 +4559,7 @@ fn format_expr_label(expr: &Expr) -> String {
             let prefix = match op {
                 UnaryOp::Neg => "-",
                 UnaryOp::Not => "!",
+                UnaryOp::BitNot => "~",
                 UnaryOp::Deref => "*",
                 UnaryOp::AddrOf => "&",
             };

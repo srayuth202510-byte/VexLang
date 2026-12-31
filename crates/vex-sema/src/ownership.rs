@@ -2999,7 +2999,7 @@ impl OwnershipVerifier {
                     Type::ConstPtr(inner) | Type::MutPtr(inner) => Some(*inner),
                     _ => None,
                 },
-                UnaryOp::Neg | UnaryOp::Not => self.infer_expr_type(operand),
+                UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot => self.infer_expr_type(operand),
             },
             ExprKind::Binary { op, lhs, .. } => match op {
                 BinaryOp::Eq

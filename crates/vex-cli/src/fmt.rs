@@ -133,6 +133,7 @@ fn is_unary_prev(kind: &TokenKind) -> bool {
                 | TokenKind::Star
                 | TokenKind::Amp
                 | TokenKind::Bang
+                | TokenKind::Tilde
                 | TokenKind::KwReturn
                 | TokenKind::KwIf
                 | TokenKind::KwFor
@@ -585,7 +586,7 @@ pub fn format_source(path: &str, bytes: &[u8]) -> Result<String, Box<Diagnostic>
         let curr_is_ptr_star = tok.kind == TokenKind::Star && is_pointer_qualifier(next_tok);
         let curr_is_unary = !curr_is_ptr_star
             && match tok.kind {
-                TokenKind::Bang => true,
+                TokenKind::Bang | TokenKind::Tilde => true,
                 TokenKind::Minus | TokenKind::Plus | TokenKind::Star | TokenKind::Amp => {
                     if had_comment_in_gap && newline_count > 0 {
                         true
