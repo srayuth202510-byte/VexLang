@@ -107,6 +107,8 @@ struct ScopeAccess {
     loops: usize,
     /// ช่วงของ slice ที่เข้าถึง ถ้าไม่ใช่ทั้งตัวแปร (`D-047`)
     range: Option<ranges::Range>,
+    /// task ได้สำเนาของตัวแปรไปแล้ว ใช้ร่วมกันแค่หน่วยความจำที่ตัวแปรชี้ (`D-048`)
+    is_copied: bool,
 }
 
 /// การเขียนที่จะเกิดซ้ำในรอบถัดไปของลูป หรือเกิดตอนจบบล็อกผ่าน `defer`
@@ -1101,6 +1103,17 @@ impl OwnershipVerifier {
 
     /// ตรวจการเข้าถึงตัวแปรในโค้ดตัวแม่เทียบกับ `spawn` ที่ยังทำงานอยู่ใน `@scope` (`05-concurrency.md` §3)
     fn check_scope_parent_access(&mut self, path: &AccessPath, is_write: bool, span: &Span) {
+        self.check_parent_access(path, is_write, false, span);
+    }
+
+    /// `is_slot` คือให้ค่าใหม่แก่ตัวแปรเอง จึงไม่กระทบ task ที่ได้สำเนาไปแล้ว (`D-048`)
+    fn check_parent_access(
+        &mut self,
+        path: &AccessPath,
+        is_write: bool,
+        is_slot: bool,
+        span: &Span,
+    ) {
         if self.scope_frames.is_empty() {
             return;
         }
@@ -1134,7 +1147,11 @@ impl OwnershipVerifier {
                 }
             }
             if is_write {
-                for other in &frame.spawn_reads {
+                for other in frame
+                    .spawn_reads
+                    .iter()
+                    .filter(|r| !(is_slot && r.is_copied))
+                {
                     let (rp, rs) = (&other.path, &other.span);
                     if self.collides(&access, other) {
                         let (why_en, why_th) = access.why_overlapping(other);
@@ -1185,6 +1202,7 @@ impl OwnershipVerifier {
                 .lookup_var(&path.root)
                 .map_or(0, |v| v.declared_loop_depth),
             range: self.ranges.view.clone(),
+            is_copied: false,
         }
     }
 
@@ -1267,7 +1285,7 @@ impl OwnershipVerifier {
                 .infer_expr_type(target)
                 .is_some_and(|t| !self.type_owns_container(&t));
         if copied {
-            self.check_scope_parent_access(&path, true, span);
+            self.check_parent_access(&path, true, true, span);
         } else {
             self.check_parent_write(&path, span);
         }
@@ -1435,10 +1453,12 @@ impl OwnershipVerifier {
                 ParamMode::Let => {
                     let mut arg_paths = Vec::new();
                     self.collect_access_paths(&arg.expr, idx, ParamMode::Let, &mut arg_paths);
-                    // ค่าที่ไม่ถือหน่วยความจำร่วมถูกคัดลอกเข้า task ไปแล้ว
-                    let shares = self
-                        .infer_expr_type(&arg.expr)
-                        .is_none_or(|t| t.can_hold_region_ref(&self.structs));
+                    let ty = self.infer_expr_type(&arg.expr);
+                    // ค่าล้วนถูกคัดลอกเข้า task ไปแล้ว จึงเป็นแค่การอ่านของตัวแม่ ณ จุดนี้ (`D-048`)
+                    let shares = ty.as_ref().is_none_or(|t| {
+                        self.type_is_owned_or_task(t) || self.type_shares_memory(t, 32, &|_| true)
+                    });
+                    let is_copied = ty.is_some_and(|t| !self.type_is_owned_or_task(&t));
                     for acc in arg_paths.into_iter().filter(|a| !a.is_popped) {
                         let whole = acc.span.byte_start == arg.expr.span.byte_start
                             && acc.span.byte_end == arg.expr.span.byte_end;
@@ -1472,7 +1492,12 @@ impl OwnershipVerifier {
                                 }
                             }
                         }
-                        new_reads.push(access);
+                        if shares {
+                            new_reads.push(ScopeAccess {
+                                is_copied,
+                                ..access
+                            });
+                        }
                     }
                 }
                 ParamMode::Move => {

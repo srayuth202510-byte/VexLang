@@ -6345,8 +6345,8 @@ func main() i32 {
                 "package main\nfunc w(inout v i64) { v += 1 }\nfunc main() { var x i64 = 0\n @scope { t1 := spawn w(inout x)\n t2 := spawn w(inout x)\n t1.join()\n t2.join() } }\n",
             ),
             (
-                "parent_assign_after_let",
-                "package main\nfunc r(v i64) i64 { return v }\nfunc main() { var x i64 = 0\n @scope { t1 := spawn r(x)\n x = 5\n _ = t1.join() } }\n",
+                "parent_assign_after_inout",
+                "package main\nfunc w(inout v i64) { v += 1 }\nfunc main() { var x i64 = 0\n @scope { t1 := spawn w(inout x)\n x = 5\n t1.join() } }\n",
             ),
             (
                 "parent_read_after_inout",
@@ -6367,6 +6367,10 @@ func main() i32 {
                 "expected E0204 for {label}, got {errs:?}"
             );
         }
+
+        // task ได้สำเนาของ `x` ไปแล้ว (`D-048`)
+        let copied = "package main\nfunc r(v i64) i64 { return v }\nfunc main() { var x i64 = 0\n @scope { t1 := spawn r(x)\n x = 5\n _ = t1.join() } }\n";
+        assert!(check_src(copied, CheckOptions::dev()).is_ok());
 
         // คนละช่วงที่พิสูจน์ได้ใช้พร้อมกันได้ (`D-047`)
         let halves = "package main\nfunc w(inout s []i64) { s[0] = 1 }\nfunc main() { @arena(1KB) { var data []i64 = arena_alloc(10)\n @scope { t1 := spawn w(inout data[0:5])\n t2 := spawn w(inout data[5:10])\n t1.join()\n t2.join() } } }\n";

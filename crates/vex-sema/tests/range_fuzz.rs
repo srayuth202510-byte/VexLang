@@ -35,6 +35,16 @@ impl Gen {
         self.rng.below(n) == 0
     }
 
+    /// task ที่ได้สำเนาของค่าไป (`D-048`)
+    fn copy(&mut self) -> String {
+        let value = match self.rng.below(5) {
+            0 => "i64(a.len)".to_string(),
+            1 => "i64(m)".to_string(),
+            _ => format!("a[{}]", self.edge()),
+        };
+        format!("spawn num({value})\n")
+    }
+
     fn task(&mut self, range: &str) -> String {
         match self.rng.below(6) {
             0 => format!("part := {range}\nspawn fill(part, 4)\n"),
@@ -57,7 +67,8 @@ impl Gen {
     /// คำสั่งที่อาจทำให้รู้ลำดับของขอบ หรือเปลี่ยนสิ่งที่รู้ไปแล้ว
     fn hint(&mut self) -> String {
         let (x, y) = (self.edge(), self.edge());
-        let code = match self.rng.below(7) {
+        let code = match self.rng.below(9) {
+            7 | 8 => self.copy(),
             0 => "m += 2\n".to_string(),
             1 => "a = b[1:]\n".to_string(),
             2 => format!("_ = n > 90 && a[{x}:{y}].len > 0\n"),
@@ -124,6 +135,9 @@ impl Gen {
             2 => "m += 1\n".to_string(),
             3 => format!("_ = a[i:i+{step}]\n"),
             4 => format!("j := i + {width}\n_ = a[i:j]\n"),
+            5 => "spawn num(a[i])\n".to_string(),
+            6 => "spawn num(i64(i))\n".to_string(),
+            7 => self.copy(),
             _ => String::new(),
         };
         let range = match self.rng.below(12) {
@@ -143,6 +157,8 @@ impl Gen {
             0 => format!("a[i+{width}] = 5\n"),
             1 => "a[i] = 5\n".to_string(),
             2 => format!("spawn fill(a[i+{width}:i+2*{step}], 1)\n"),
+            3 => "spawn num(a[i])\n".to_string(),
+            4 => self.copy(),
             _ => String::new(),
         };
         let from = self.rng.pick(&["0", "0", "0", "1", "n"]);
@@ -179,6 +195,7 @@ impl Gen {
             "package main\nfunc fill(xs []i64, v i64) i64 {{\nfor var i usize = 0; i < xs.len; i += 1 {{\nxs[i] = v\n}}\nreturn 0\n}}\n\
              func bump(inout xs []i64) i64 {{\nfor var i usize = 0; i < xs.len; i += 1 {{\nxs[i] += 1\n}}\nreturn 0\n}}\n\
              func get(xs []i64) i64 {{\nvar t = 0\nfor var i usize = 0; i < xs.len; i += 1 {{\nt += xs[i]\n}}\nreturn t\n}}\n\
+             func num(v i64) i64 {{\nreturn v\n}}\n\
              func incr(inout x i64) {{\nx += 1\n}}\n\
              func par2(xs []i64, ys []i64) {{\n@scope {{\nspawn fill(xs, 1)\nspawn fill(ys, 2)\n}}\n}}\n\
              func main() {{\n@arena(4KB) {{\n{head}@scope {{\n{work}}}\n}}\n}}\n"
@@ -329,7 +346,7 @@ impl Machine {
                     })
                     .collect::<Step<Vec<_>>>()?;
                 match (name.as_str(), values.as_slice()) {
-                    ("usize" | "i64", [v]) => *v,
+                    ("usize" | "i64" | "num", [v]) => *v,
                     ("arena_alloc", [Value::Int(n)]) => Value::Slice(0, *n),
                     ("par2", [Value::Slice(a, b), Value::Slice(c, d)]) => {
                         if a.max(c) < b.min(d) {
