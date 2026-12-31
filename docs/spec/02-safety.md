@@ -132,6 +132,7 @@ Ast<Unchecked> ──vex_sema::typecheck() (private)──► TypeCheckedAst (pr
   - ห้ามมี `move` ซ้อนทับกับ `let`/`move`/`inout` บน path เดียวกัน → **`E0204`**
   - อนุญาตให้ส่ง `let` หลายตัวที่ path เดียวกันได้ (shared immutable read)
   - อนุญาตให้อ่าน `P.len` ของ slice หรือ `str` คู่กับ `inout` ที่ซ้อนทับได้ เช่น `f(inout a, a.len)` ค่าที่ได้คือความยาวก่อนเรียก (`D-043`); ไม่รวม `move` และ `spawn`
+  - สองช่วงหรือสมาชิกของ slice ตัวเดียวกันส่งด้วยกันได้เมื่อพิสูจน์ได้ว่าไม่ทับกัน เช่น `f(inout a[:n], inout a[n:])` และ `swap(inout a[i], inout a[i + 1])` (`D-051`) วิธีพิสูจน์ตาม [05-concurrency.md](05-concurrency.md) §3.4 และขอบเป็น `var` ได้ถ้าไม่ได้ค่าใหม่ในการเรียกเดียวกัน; พิสูจน์ไม่ได้ (`a[i]` กับ `a[k]`) หรือมี `move` ยังเป็น `E0204`
 
 ### 4.4 Control-Flow Move Lattice
 แต่ละตัวแปรใน scope มีสถานะ `Live | Moved | MaybeMoved`:
@@ -159,7 +160,7 @@ Ast<Unchecked> ──vex_sema::typecheck() (private)──► TypeCheckedAst (pr
     - การส่งอาร์กิวเมนต์ที่ติด `RegionId(k)` คู่กับพารามิเตอร์ `inout` ซึ่งชนิด `can_hold_region_ref` (หรือ `m.Insert(...)` บน `SlotMap` ที่อยู่นอก region `k`) หากตัวแปรรากประกาศอยู่นอกขอบเขต `@arena` `k` → **`E0209`**
     - การเขียนผ่าน `s[i]`, `*p` หรือ `inout` เทียบกับอายุของหน่วยความจำที่ชี้จริง ไม่ใช่ scope ของตัวแปรที่ใช้เขียน (`BUG-028`)
     - ฟังก์ชันที่เก็บค่าที่มีอายุจากพารามิเตอร์หนึ่งลงในหน่วยความจำของอีกพารามิเตอร์ ต้องประกาศตัวหลังเป็น `inout` มิฉะนั้น **`E0209`** (`D-033`)
-    - การตรวจ Exclusivity ของอาร์กิวเมนต์ `inout`/`move` แมพ `s[i]` และ `*p` กลับไปยังตัวแปรรากแบบ conservative; หากระบุ place รากของ `inout` ไม่ได้ให้ fail-closed ด้วย **`E0204`**
+    - การตรวจ Exclusivity ของอาร์กิวเมนต์ `inout`/`move` แมพ `s[i]` และ `*p` กลับไปยังตัวแปรรากแบบ conservative ยกเว้นช่วงที่พิสูจน์ได้ว่าไม่ทับกัน (`D-051`); หากระบุ place รากของ `inout` ไม่ได้ให้ fail-closed ด้วย **`E0204`**
   - **อนุญาต** ให้คืนค่า **Copy scalar** ที่คำนวณจากข้อมูลใน arena ได้ (เช่น `return Ok(token.len == 64)` หรือ `return sum`)
 
 ### 4.6 Mandatory `suggested_edits` (`P4`)

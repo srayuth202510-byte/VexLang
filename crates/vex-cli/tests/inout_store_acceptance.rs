@@ -184,13 +184,13 @@ fn passes_ranges_as_inout() {
     dir.expect_output(
         &program(
             funcs,
-            "var n []i64 = arena_alloc(4)\n fill(inout n[1:3], 7)\n fill(inout n[1:][2:], 5)\n io.println(n[0], n[1], n[2], n[3])\n fill(inout o[1:], \"x\")\n fill(inout i[0:1], s)\n drop_it(inout o[0:2])\n io.println(o.len, i[0])",
+            "var n []i64 = arena_alloc(4)\n fill(inout n[1:3], 7)\n fill(inout n[1:][2:], 5)\n io.println(n[0], n[1], n[2], n[3])\n fill(inout o[1:], \"x\")\n fill(inout i[0:1], s)\n drop_it(inout o[0:2])\n io.println(o.len, i[0])\n o[1] = \"y\"\n two(inout o[0:1], o[1:])\n io.println(o[0], o[1])",
         ),
-        "0775\n3new\ncxx\n",
+        "0775\n3new\nyy\nyyx\n",
     );
     for (call, code) in [
         ("fill(inout o[1:], s)", "E0209"),
-        ("two(inout o[0:1], o[1:])", "E0204"),
+        ("two(inout o[0:2], o[1:])", "E0204"),
         ("c := o\n fill(inout c[0:1], \"x\")", "E0205"),
         ("var t str = \"abc\"\n txt(inout t[0:1])", "E0205"),
         ("fill(inout o[0:true], \"x\")", "E0202"),

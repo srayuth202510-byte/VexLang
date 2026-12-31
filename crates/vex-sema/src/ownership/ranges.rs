@@ -8,11 +8,11 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use vex_parser::{
-    BinaryOp, Block, DeferBody, ElseBranch, Expr, ExprKind, ForStmt, IfStmt, ParamMode, Stmt,
-    UnaryOp,
+    BinaryOp, Block, CallArg, DeferBody, ElseBranch, Expr, ExprKind, ForStmt, IfStmt, ParamMode,
+    Stmt, UnaryOp,
 };
 
-use super::{LoopFrame, OwnershipVerifier};
+use super::{ArgAccess, LoopFrame, OwnershipVerifier};
 use crate::types::Type;
 
 /// ความยาวของ slice น้อยกว่านี้เสมอ เพราะเกินพื้นที่ที่ CPU อ้างถึงได้
@@ -71,6 +71,10 @@ impl Term {
     }
 
     /// ข้อความที่เหมือนกันก็ต่อเมื่อเป็นสูตรเดียวกัน
+    fn has_len(&self) -> bool {
+        self.parts.keys().any(|part| part.contains("len "))
+    }
+
     fn text(&self) -> String {
         let mut out = self.constant.to_string();
         for (text, n) in &self.parts {
@@ -131,6 +135,8 @@ pub(super) struct Ranges {
     pub(super) scope_spans: Vec<(usize, usize)>,
     /// จุดที่ตัวแปรอาจได้ค่าใหม่; `None` = มีคนถือที่อยู่ จึงเปลี่ยนได้ทุกเมื่อ
     rebinds: Vec<(String, Option<usize>)>,
+    /// อาร์กิวเมนต์ของการเรียกที่กำลังเทียบ ตัวแปรที่ไม่ได้ค่าใหม่ในนี้มีค่าเดียว (`D-051`)
+    call: Option<(usize, usize)>,
 }
 
 /// พิสูจน์จากข้อเท็จจริงชุดหนึ่ง
@@ -357,7 +363,7 @@ impl OwnershipVerifier {
     pub(super) fn start_ranges(&mut self, body: &Block) {
         let next_binding = self.ranges.next_binding;
         let mut rebinds = Rebinds(Vec::new());
-        if self.races.is_enabled() {
+        if self.races.tracks_ranges() {
             rebinds.block(body);
         }
         self.ranges = Ranges {
@@ -393,6 +399,13 @@ impl OwnershipVerifier {
             .any(|(n, at)| n == name && at.is_none())
     }
 
+    /// `name` มีค่าเดียวตลอดการคำนวณอาร์กิวเมนต์ของการเรียกที่กำลังเทียบ
+    fn is_steady_in_call(&self, name: &str) -> bool {
+        self.ranges
+            .call
+            .is_some_and(|call| !self.may_rebind_within(name, call))
+    }
+
     /// ตัวแปรหรือฟิลด์ที่เก็บ slice: `(ชื่อเฉพาะ, ชื่อรากถ้าได้ค่าใหม่ได้)`
     fn slice_holder(&self, expr: &Expr) -> Option<(String, Option<String>)> {
         match &expr.kind {
@@ -415,8 +428,10 @@ impl OwnershipVerifier {
     /// `x.len` ที่เขียนซ้ำแล้วได้ค่าเดิม
     fn len_term(&self, base: &Expr) -> Option<Term> {
         let (key, root) = self.slice_holder(base)?;
-        root.is_none_or(|r| !self.may_rebind_within(&r, (0, usize::MAX)))
-            .then(|| Term::part(format!("len {key}")))
+        root.is_none_or(|r| {
+            self.is_steady_in_call(&r) || !self.may_rebind_within(&r, (0, usize::MAX))
+        })
+        .then(|| Term::part(format!("len {key}")))
     }
 
     /// ค่าของขอบ; `Err` คือตัวแปรที่เปลี่ยนค่าได้ ถ้ารู้
@@ -433,7 +448,9 @@ impl OwnershipVerifier {
                     .iter()
                     .filter_map(|f| f.induction.as_ref())
                     .any(|i| i.id == var.id);
-                if !steps && !var.is_fixed || self.has_address_taken(name) {
+                if (!steps && !var.is_fixed || self.has_address_taken(name))
+                    && !self.is_steady_in_call(name)
+                {
                     return Err(Some(name.clone()));
                 }
                 Ok(var.term.clone().unwrap_or_else(|| Term::symbol(var.id)))
@@ -487,7 +504,8 @@ impl OwnershipVerifier {
         if let ExprKind::Ident(name) = &inner.kind {
             let var = self.lookup_var(name).ok_or(None)?;
             if var.ty != Some(Type::Usize) {
-                if !var.is_fixed || self.has_address_taken(name) {
+                if (!var.is_fixed || self.has_address_taken(name)) && !self.is_steady_in_call(name)
+                {
                     return Err(Some(name.clone()));
                 }
                 return Ok(Term::part(format!("usize ${};", var.id)));
@@ -501,14 +519,14 @@ impl OwnershipVerifier {
 
     /// ค่าของตัวแปรที่ประกาศด้วย `:=`
     pub(super) fn fixed_term(&self, ty: Option<&Type>, value: &Expr) -> Option<Term> {
-        (self.races.is_enabled() && ty == Some(&Type::Usize))
+        (self.races.tracks_ranges() && ty == Some(&Type::Usize))
             .then(|| self.term(value).ok())
             .flatten()
     }
 
     /// ช่วงของ slice ที่ `expr` เข้าถึง: `a[x:y]`, `a[n]`, `a[n].f` หรือชื่อที่จำช่วงไว้
     pub(super) fn place_range(&self, expr: &Expr) -> Option<Range> {
-        if !self.races.is_enabled() {
+        if !self.races.tracks_ranges() {
             return None;
         }
         let (base, start, end) = match &expr.kind {
@@ -550,7 +568,12 @@ impl OwnershipVerifier {
             ExprKind::Index { .. } => len.clone(),
             _ => bound(end, len.clone()).0,
         };
-        let mut facts: Vec<Fact> = self.ranges.facts.iter().map(|(_, f)| f.clone()).collect();
+        let in_call = self.ranges.call.is_some();
+        // ในการเรียก `b.len` คือค่าตอนนี้ แต่สิ่งที่รู้มาก่อนอาจพูดถึง `b` ตัวเก่า
+        let mut facts: Vec<Fact> = (self.ranges.facts.iter().map(|(_, f)| f))
+            .filter(|(x, y)| !in_call || !x.has_len() && !y.has_len())
+            .cloned()
+            .collect();
         facts.push((start.clone(), end.clone()));
         facts.push((end.clone(), len));
         Some(Range {
@@ -629,7 +652,7 @@ impl OwnershipVerifier {
 
     /// เงื่อนไขของลูปเป็นจริงตลอด body
     pub(super) fn learn_from_condition(&mut self, cond: &Expr) {
-        if !self.races.is_enabled() {
+        if !self.races.tracks_ranges() {
             return;
         }
         let ExprKind::Binary { op, lhs, rhs } = &cond.kind else {
@@ -663,7 +686,7 @@ impl OwnershipVerifier {
         post: Option<&Stmt>,
         body: &Block,
     ) -> Option<Induction> {
-        if !self.races.is_enabled() {
+        if !self.races.tracks_ranges() {
             return None;
         }
         let Some(Stmt::Assign { target, value, .. }) = post else {
@@ -717,6 +740,52 @@ impl OwnershipVerifier {
         };
         let facts = a.facts.iter().chain(b.facts.iter()).collect();
         self.same_slice(a, b, &b.base, None) && Prover(facts).apart(a, b)
+    }
+
+    /// สองอาร์กิวเมนต์ของการเรียกเดียวไม่ทับกัน; `Err` คือเหตุผลที่พิสูจน์ไม่ได้ ถ้ามี (`D-051`)
+    pub(super) fn compare_in_call(
+        &mut self,
+        a: &ArgAccess<'_>,
+        b: &ArgAccess<'_>,
+        args: &[CallArg],
+    ) -> Result<(), Option<(String, String)>> {
+        // ชื่อเปล่าส่งตัว slice เองไปด้วย ไม่ใช่แค่สมาชิกในช่วง
+        fn is_part(expr: &Expr) -> bool {
+            match &expr.kind {
+                ExprKind::Slice { .. } | ExprKind::Index { .. } => true,
+                ExprKind::Field { base, .. } => is_part(base),
+                _ => false,
+            }
+        }
+        let moves = a.mode == ParamMode::Move || b.mode == ParamMode::Move;
+        if moves || !is_part(a.expr) || !is_part(b.expr) {
+            return Err(None);
+        }
+        if !self.races.tracks_ranges() {
+            self.races.wants_ranges = true;
+            return Err(None);
+        }
+        let known = (self.place_range(a.expr), self.place_range(b.expr));
+        if self.ranges_apart(known.0.as_ref(), known.1.as_ref()) {
+            return Ok(());
+        }
+        let (Some(first), Some(last)) = (args.first(), args.last()) else {
+            return Err(None);
+        };
+        let call = (first.span.byte_start, last.span.byte_end);
+        self.ranges.call = Some(call);
+        let (x, y) = (self.place_range(a.expr), self.place_range(b.expr));
+        self.ranges.call = None;
+        let (Some(x), Some(y)) = (x, y) else {
+            return Err(None);
+        };
+        let same = x.base == y.base
+            && (x.mutable_base.as_ref()).is_none_or(|name| !self.may_rebind_within(name, call));
+        let facts = x.facts.iter().chain(y.facts.iter()).collect();
+        if same && Prover(facts).apart(&x, &y) {
+            return Ok(());
+        }
+        Err(Range::note(Some(&x), Some(&y)))
     }
 
     /// `task` ของรอบหนึ่งไม่ทับกับ `later` ของรอบใดๆ หลังจากนั้นของลูป `frame`

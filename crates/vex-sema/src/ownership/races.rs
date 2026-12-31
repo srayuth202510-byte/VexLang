@@ -99,6 +99,9 @@ pub(super) struct Touch {
 pub(super) struct Races {
     /// รอบแรกปิดไว้ โปรแกรมที่ไม่มี `spawn` จึงไม่เสียเวลาและได้ผลเหมือนเดิม
     enabled: bool,
+    /// ฟังก์ชันนี้ส่งสองช่วงในการเรียกเดียว จึงต้องตรวจซ้ำพร้อมคิดช่วง (`D-051`)
+    pub(super) wants_ranges: bool,
+    tracks_ranges: bool,
     pub(super) saw_spawn: bool,
     effects: BTreeMap<String, Effects>,
     callers: BTreeMap<String, BTreeSet<String>>,
@@ -193,8 +196,9 @@ impl Races {
         self.name_errors.clear();
     }
 
-    pub(super) fn is_enabled(&self) -> bool {
-        self.enabled
+    /// คิดช่วงของ slice อยู่ ทั้งเพื่อเทียบข้าม task และในการเรียกเดียว
+    pub(super) fn tracks_ranges(&self) -> bool {
+        self.enabled || self.tracks_ranges
     }
 
     pub(super) fn note_name_error(&mut self, span: &Span) {
@@ -231,6 +235,13 @@ impl OwnershipVerifier {
             first_region.push(self.next_region_id);
             self.races.current_name.clone_from(&func.name);
             self.check_func(func);
+            if std::mem::take(&mut self.races.wants_ranges) {
+                self.next_region_id = first_region.last().copied().unwrap_or_default();
+                self.diagnostics.clear();
+                self.races.tracks_ranges = true;
+                self.check_func(func);
+                self.races.tracks_ranges = false;
+            }
             found.push(std::mem::take(&mut self.diagnostics));
         }
         if self.races.saw_spawn {

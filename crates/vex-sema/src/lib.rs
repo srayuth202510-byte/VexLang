@@ -6065,7 +6065,12 @@ func bad() {
     }
 }
 "#;
-        let errs = check_src(slice_diff_idx, CheckOptions::dev()).unwrap_err();
+        // `s[0]` กับ `s[1]` ไม่ทับกัน (`D-051`)
+        assert!(check_src(slice_diff_idx, CheckOptions::dev()).is_ok());
+        let slice_unknown_idx = slice_diff_idx
+            .replace("bad()", "bad(i usize, j usize)")
+            .replace("inout s[0], inout s[1]", "inout s[i], inout s[j]");
+        let errs = check_src(&slice_unknown_idx, CheckOptions::dev()).unwrap_err();
         assert_eq!(errs[0].code, "E0204");
 
         let deref_same = r#"package main

@@ -169,8 +169,9 @@ impl ScopeAccess {
 
 /// ข้อมูลการเข้าถึงในหนึ่งอาร์กิวเมนต์ของจุดเรียกฟังก์ชัน
 #[derive(Debug, Clone)]
-struct ArgAccess {
+struct ArgAccess<'e> {
     arg_idx: usize,
+    expr: &'e Expr,
     mode: ParamMode,
     path: AccessPath,
     span: Span,
@@ -2955,6 +2956,7 @@ impl OwnershipVerifier {
                     if let Some(path) = Self::extract_place_path(&arg.expr) {
                         accesses.push(ArgAccess {
                             arg_idx: idx,
+                            expr: &arg.expr,
                             mode: arg.mode,
                             path,
                             span: arg.span.clone(),
@@ -2989,6 +2991,7 @@ impl OwnershipVerifier {
                     if let Some(path) = Self::extract_place_path(&arg.expr) {
                         accesses.push(ArgAccess {
                             arg_idx: idx,
+                            expr: &arg.expr,
                             mode: arg.mode,
                             path,
                             span: arg.span.clone(),
@@ -3030,6 +3033,11 @@ impl OwnershipVerifier {
                     continue;
                 }
                 if a.path.overlaps(&b.path) {
+                    // สองช่วงของ slice เดียวกันที่พิสูจน์ได้ว่าไม่ทับกัน (`D-051`)
+                    let (why_en, why_th) = match self.compare_in_call(a, b, args) {
+                        Ok(()) => continue,
+                        Err(why) => why.unwrap_or_default(),
+                    };
                     let a_desc = a.path.display();
                     let b_desc = b.path.display();
                     self.emit_with_edit(
@@ -3037,12 +3045,12 @@ impl OwnershipVerifier {
                         "exclusivity_violation",
                         b.span.clone(),
                         format!(
-                            "exclusivity violation in call to `{name}`: `{}` ({a_desc}) overlaps with `{}` ({b_desc})",
+                            "exclusivity violation in call to `{name}`: `{}` ({a_desc}) overlaps with `{}` ({b_desc}){why_en}",
                             Self::mode_name(a.mode),
                             Self::mode_name(b.mode),
                         ),
                         format!(
-                            "ละเมิดกฎ Exclusivity ในการเรียก `{name}`: `{}` ({a_desc}) ซ้อนทับกับ `{}` ({b_desc})",
+                            "ละเมิดกฎ Exclusivity ในการเรียก `{name}`: `{}` ({a_desc}) ซ้อนทับกับ `{}` ({b_desc}){why_th}",
                             Self::mode_name(a.mode),
                             Self::mode_name(b.mode),
                         ),
@@ -3146,12 +3154,12 @@ impl OwnershipVerifier {
     }
 
     /// เก็บการเข้าถึงใน `[...]` ของตำแหน่ง `expr` ซึ่ง `extract_place_path` ข้ามไป
-    fn collect_index_paths(
+    fn collect_index_paths<'e>(
         &self,
-        expr: &Expr,
+        expr: &'e Expr,
         arg_idx: usize,
         mode: ParamMode,
-        out: &mut Vec<ArgAccess>,
+        out: &mut Vec<ArgAccess<'e>>,
     ) {
         match &expr.kind {
             ExprKind::Field { base, .. } | ExprKind::Unary { operand: base, .. } => {
@@ -3172,17 +3180,18 @@ impl OwnershipVerifier {
     }
 
     /// เก็บทุก `AccessPath` ที่ถูกเข้าถึงภายใน expression ของอาร์กิวเมนต์
-    fn collect_access_paths(
+    fn collect_access_paths<'e>(
         &self,
-        expr: &Expr,
+        expr: &'e Expr,
         arg_idx: usize,
         mode: ParamMode,
-        out: &mut Vec<ArgAccess>,
+        out: &mut Vec<ArgAccess<'e>>,
     ) {
         if let Some(path) = Self::extract_place_path(expr) {
             let is_len = self.is_view_len(expr);
             out.push(ArgAccess {
                 arg_idx,
+                expr,
                 mode,
                 path,
                 span: expr.span.clone(),
@@ -3209,6 +3218,7 @@ impl OwnershipVerifier {
                 {
                     out.push(ArgAccess {
                         arg_idx,
+                        expr,
                         mode,
                         path,
                         span: expr.span.clone(),
