@@ -9,6 +9,7 @@ extern fn calloc(count: usize, size: usize) ?*anyopaque;
 extern fn free(ptr: ?*anyopaque) void;
 extern fn write(fd: c_int, ptr: [*]const u8, len: usize) isize;
 extern fn exit(code: c_int) noreturn;
+extern fn getentropy(out: *anyopaque, len: usize) c_int;
 extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 extern fn clock_gettime(clock: c_int, out: *std.c.timespec) c_int;
 extern fn getline(line: *?[*]u8, cap: *usize, stream: *File) isize;
@@ -1133,7 +1134,26 @@ const Map = struct {
     val_size: usize,
     /// ขนาดของหนึ่งรายการ
     stride: usize,
+    /// ค่าลับของแฮช เพื่อไม่ให้คนที่ส่ง key มาเลือก key ที่ชนกันได้
+    secret: Secret,
 
+    /// `factor` เป็นเลขคี่
+    const Secret = struct { seed: u64, factor: u64 };
+    /// สุ่มจากระบบปฏิบัติการครั้งเดียวต่อ thread
+    threadlocal var random: ?Secret = null;
+
+    /// ค่าลับของ map ที่ `m`; ผสมที่อยู่เพื่อให้แต่ละ map เรียง key ต่างกัน
+    fn newSecret(m: *const Map) Secret {
+        const base = random orelse blk: {
+            var fresh: Secret = undefined;
+            // ไม่มีค่าสุ่มก็หยุด ดีกว่าใช้แฮชที่เดาได้โดยไม่บอก
+            if (getentropy(&fresh, @sizeOf(Secret)) != 0) @panic("no random source for `Map`");
+            fresh.factor |= 1;
+            random = fresh;
+            break :blk fresh;
+        };
+        return .{ .seed = base.seed ^ @intFromPtr(m), .factor = base.factor };
+    }
     /// `word` คือ key ขนาด 8 ไบต์ที่ไม่ใช่ข้อความ เช่น `i64`; แยกไว้เพื่อให้การค้นสั้นพอที่ CPU
     /// จะเริ่มอ่านหน่วยความจำของการค้นครั้งถัดไปได้ระหว่างรอครั้งนี้
     const Kind = enum { word, bytes, str };
@@ -1168,12 +1188,10 @@ const Map = struct {
     fn tagOf(hash: u64) u8 {
         return @as(u8, @truncate(hash >> 57)) | 0x80;
     }
-    /// ใช้ที่อยู่ของ map เป็น seed เพื่อให้เดา key ที่ชนกันล่วงหน้าได้ยากขึ้น
     inline fn hashOf(m: *const Map, comptime kind: Kind, key: []const u8) u64 {
-        const seed = @intFromPtr(m);
-        if (kind != .word) return std.hash.Wyhash.hash(seed, key);
-        // คูณครั้งเดียวแล้วพับครึ่งบนลงมา ซึ่งเป็นแกนของ Wyhash
-        const wide = @as(u128, readWord(key.ptr) ^ seed) * 0x9E3779B97F4A7C15;
+        if (kind != .word) return std.hash.Wyhash.hash(m.secret.seed, key);
+        // คูณครั้งเดียวแล้วพับครึ่งบนลงมา ซึ่งเป็นแกนของ Wyhash แต่ตัวคูณเป็นค่าลับด้วย
+        const wide = @as(u128, readWord(key.ptr) ^ m.secret.seed) * m.secret.factor;
         return @as(u64, @truncate(wide)) ^ @as(u64, @truncate(wide >> 64));
     }
     inline fn readWord(ptr: [*]const u8) u64 {
@@ -1326,6 +1344,7 @@ export fn __vex_map_new(cap: u64, key_is_str: u8, key_size: u64, val_size: u64, 
         .key_size = key_bytes,
         .val_size = val_bytes,
         .stride = stride,
+        .secret = Map.newSecret(m),
     };
     m.live.link();
     return m;
