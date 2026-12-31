@@ -4397,6 +4397,23 @@ impl<'m> FnLowerer<'m> {
                     );
                     Some((n, Type::Usize, IrType::Usize))
                 }
+                "pop" => {
+                    let res_id = self.module.intern_result(elem_ir, IrType::Str);
+                    let res_val = self.emit_val(
+                        IrType::Result(res_id),
+                        IrInstKind::VecPop {
+                            vec: map_val,
+                            result_id: res_id,
+                            elem_ty: elem_ir,
+                        },
+                        span.clone(),
+                    );
+                    let res_sema = Type::Result {
+                        ok: elem_sema,
+                        err: Box::new(Type::Str),
+                    };
+                    Some((res_val, res_sema, IrType::Result(res_id)))
+                }
                 "get" => {
                     let (index, _, _) = self.lower_expr(&args.first()?.expr, Some(&Type::Usize))?;
                     let res_id = self.module.intern_result(elem_ir, IrType::Str);

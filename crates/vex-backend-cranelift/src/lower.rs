@@ -341,6 +341,7 @@ struct RuntimeIds {
     vec_new: ClFuncId,
     vec_push: ClFuncId,
     vec_get: ClFuncId,
+    vec_pop: ClFuncId,
     vec_len: ClFuncId,
     vec_free: ClFuncId,
     map_new: ClFuncId,
@@ -887,6 +888,10 @@ fn declare_runtime_helpers<M: Module>(
     vec_get_sig.params.push(AbiParam::new(types::I64));
     vec_get_sig.params.push(AbiParam::new(ptr_ty));
     vec_get_sig.returns.push(AbiParam::new(types::I8));
+    let mut vec_pop_sig = module.make_signature();
+    vec_pop_sig.params.push(AbiParam::new(ptr_ty));
+    vec_pop_sig.params.push(AbiParam::new(ptr_ty));
+    vec_pop_sig.returns.push(AbiParam::new(types::I8));
 
     let mut ptr_to_u64_sig = module.make_signature();
     ptr_to_u64_sig.params.push(AbiParam::new(ptr_ty));
@@ -1033,6 +1038,7 @@ fn declare_runtime_helpers<M: Module>(
         vec_new: decl(module, "__vex_vec_new", &vec_new_sig)?,
         vec_push: decl(module, "__vex_vec_push", &vec_push_sig)?,
         vec_get: decl(module, "__vex_vec_get", &vec_get_sig)?,
+        vec_pop: decl(module, "__vex_vec_pop", &vec_pop_sig)?,
         vec_len: decl(module, "__vex_vec_len", &ptr_to_u64_sig)?,
         vec_free: decl(module, "__vex_vec_free", &ptr_void_sig)?,
         map_new: decl(module, "__vex_map_new", &map_new_sig)?,
@@ -3684,6 +3690,27 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     .module
                     .declare_func_in_func(self.rt.vec_get, self.builder.func);
                 let call = self.builder.ins().call(f, &[vptr, idx64, pay_ptr]);
+                let tag = self.builder.inst_results(call)[0];
+                self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                LoweredVal::Scalar(base)
+            }
+            IrInstKind::VecPop { vec, result_id, .. } => {
+                let vptr = self.scalar(*vec, &inst.span)?;
+                let res = self.ir.results()[result_id.0 as usize].clone();
+                let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    res.size,
+                    align_shift(res.align),
+                ));
+                let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                let pay_ptr = self
+                    .builder
+                    .ins()
+                    .iadd_imm(base, i64::from(res.payload_offset));
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.vec_pop, self.builder.func);
+                let call = self.builder.ins().call(f, &[vptr, pay_ptr]);
                 let tag = self.builder.inst_results(call)[0];
                 self.builder.ins().store(MemFlags::new(), tag, base, 0);
                 LoweredVal::Scalar(base)

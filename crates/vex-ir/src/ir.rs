@@ -812,6 +812,12 @@ pub enum IrInstKind {
         result_id: ResultId,
         elem_ty: IrType,
     },
+    /// เอาตัวท้ายของ `Vec[T]` ออก คืน `Result[T, str]`
+    VecPop {
+        vec: ValueId,
+        result_id: ResultId,
+        elem_ty: IrType,
+    },
     /// คืนความยาวของ `Vec[T]`
     VecLen {
         vec: ValueId,
@@ -1216,6 +1222,13 @@ impl IrInstKind {
             } => {
                 f(vec);
                 f(index);
+            }
+            Self::VecPop {
+                vec,
+                result_id: _,
+                elem_ty: _,
+            } => {
+                f(vec);
             }
             Self::VecLen { vec } => {
                 f(vec);

@@ -4460,7 +4460,7 @@ impl Checker {
     ) -> Option<Type> {
         let is_mut_method = matches!(
             method,
-            "Insert" | "Remove" | "Fail" | "Assert" | "eq" | "must" | "push" | "insert"
+            "Insert" | "Remove" | "Fail" | "Assert" | "eq" | "must" | "push" | "insert" | "pop"
         );
         let base_ty = if is_mut_method {
             self.check_assign_target(base)?
@@ -4759,6 +4759,22 @@ impl Checker {
                         return None;
                     }
                     Some(Type::Usize)
+                }
+                "pop" => {
+                    if !args.is_empty() {
+                        self.emit(
+                            "E0202",
+                            "wrong_arity",
+                            span.clone(),
+                            format!("`Vec.pop` expects 0 arguments, found {}", args.len()),
+                            format!("`Vec.pop` ไม่รับอาร์กิวเมนต์ แต่พบ {}", args.len()),
+                        );
+                        return None;
+                    }
+                    Some(Type::Result {
+                        ok: elem,
+                        err: Box::new(Type::Str),
+                    })
                 }
                 "get" => {
                     if args.len() != 1 {

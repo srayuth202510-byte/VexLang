@@ -1110,6 +1110,17 @@ export fn __vex_vec_get(vec: ?*const Vec, idx: u64, out: ?[*]u8) u8 {
     writeErr(dst, "index out of bounds");
     return 1;
 }
+/// ย้ายตัวท้ายลง `out`; คืน 1 พร้อมข้อความเมื่อว่าง
+export fn __vex_vec_pop(vec: ?*Vec, out: ?[*]u8) u8 {
+    const dst = out orelse return 1;
+    if (vec) |v| if (v.len > 0) {
+        v.len -= 1;
+        @memcpy(dst, v.at(v.len));
+        return 0;
+    };
+    writeErr(dst, "vec is empty");
+    return 1;
+}
 export fn __vex_vec_len(vec: ?*const Vec) u64 {
     return if (vec) |v| v.len else 0;
 }

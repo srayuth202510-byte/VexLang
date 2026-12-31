@@ -124,6 +124,7 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
     builder.symbol("__vex_vec_new", runtime::__vex_vec_new as *const u8);
     builder.symbol("__vex_vec_push", runtime::__vex_vec_push as *const u8);
     builder.symbol("__vex_vec_get", runtime::__vex_vec_get as *const u8);
+    builder.symbol("__vex_vec_pop", runtime::__vex_vec_pop as *const u8);
     builder.symbol("__vex_vec_len", runtime::__vex_vec_len as *const u8);
     builder.symbol("__vex_vec_free", runtime::__vex_vec_free as *const u8);
     builder.symbol("__vex_map_new", runtime::__vex_map_new as *const u8);

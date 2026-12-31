@@ -1450,6 +1450,26 @@ impl<'a> Verifier<'a> {
                     "VecGet.result",
                 );
             }
+            IrInstKind::VecPop { vec, result_id, .. } => {
+                if let Some(vt) = self.check_value_use(ctx, *vec, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Ptr, span, "VecPop.vec");
+                }
+                if (result_id.0 as usize) >= self.raw.results.len() {
+                    self.emit(
+                        "E0301",
+                        "ir_invalid_result_id",
+                        span,
+                        format!("result id {} out of bounds", result_id.0),
+                        format!("result id {} เกินขอบเขต", result_id.0),
+                    );
+                }
+                self.verify_type_eq(
+                    inst.result_ty,
+                    IrType::Result(*result_id),
+                    span,
+                    "VecPop.result",
+                );
+            }
             IrInstKind::VecLen { vec } => {
                 if let Some(vt) = self.check_value_use(ctx, *vec, b_idx, use_pos, span) {
                     self.verify_type_eq(vt, IrType::Ptr, span, "VecLen.vec");

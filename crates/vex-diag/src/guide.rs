@@ -407,14 +407,14 @@ func main() i32 {
         rules_en: &[
             "`std/io`: `print`, `println`, `eprint` take one or more `str`, number or `bool` values and add no spaces. Floats print the shortest text that reads back exactly: `1.0`, `0.1`, `1e+16`. `read_line()` returns `Result[str, str]`.",
             "`std/text`: `utf8_byte_len`, `utf8_codepoint_count`, `utf8_grapheme_count`, `grapheme_next(s, i)`, `nfc`, `is_valid_utf8`, and `from_utf8(buf, start, end)` for `[]u8` (inside `@arena`).",
-            "`std/collections`: `var v Vec[T] = collections.vec_new(cap)` with `push`, `get`, `len`; `var m Map[K, V] = collections.map_new(cap)` with `insert`, `get`, `len`. `get` returns `Result[T, str]`.",
+            "`std/collections`: `var v Vec[T] = collections.vec_new(cap)` with `push`, `pop`, `get`, `len`; `var m Map[K, V] = collections.map_new(cap)` with `insert`, `get`, `len`. `get` and `pop` (last element) return `Result[T, str]`.",
             "`std/os`: `args()`, `getenv(name)`, `exit(code)`. `args()[0]` is the program; pass the rest with `vex run app.vex -- a b`. `std/clock`: `now_ms()`. `std/net`: `tcp_connect(addr)` always fails for now.",
             "`str` has `.len` (bytes), `s[i]` (`u8`) and `s[a:b]` (byte offsets, no copy; a range that is out of bounds or splits a character is E0910). There is no `+`: join or convert values with `arena_str(\"n = \", n)` inside `@arena`.",
         ],
         rules_th: &[
             "`std/io`: `print`, `println`, `eprint` รับ `str`, ตัวเลข หรือ `bool` ตั้งแต่ 1 ค่า และไม่เติมช่องว่าง ทศนิยมพิมพ์สั้นที่สุดที่อ่านกลับได้ค่าเดิม: `1.0`, `0.1`, `1e+16` ส่วน `read_line()` คืน `Result[str, str]`",
             "`std/text`: `utf8_byte_len`, `utf8_codepoint_count`, `utf8_grapheme_count`, `grapheme_next(s, i)`, `nfc`, `is_valid_utf8` และ `from_utf8(buf, start, end)` สำหรับ `[]u8` (ใน `@arena`)",
-            "`std/collections`: `var v Vec[T] = collections.vec_new(cap)` มี `push`, `get`, `len`; `var m Map[K, V] = collections.map_new(cap)` มี `insert`, `get`, `len` โดย `get` คืน `Result[T, str]`",
+            "`std/collections`: `var v Vec[T] = collections.vec_new(cap)` มี `push`, `pop`, `get`, `len`; `var m Map[K, V] = collections.map_new(cap)` มี `insert`, `get`, `len` โดย `get` และ `pop` (ตัวท้าย) คืน `Result[T, str]`",
             "`std/os`: `args()`, `getenv(name)`, `exit(code)` โดย `args()[0]` คือตัวโปรแกรม และส่งตัวที่เหลือด้วย `vex run app.vex -- a b` · `std/clock`: `now_ms()` · `std/net`: `tcp_connect(addr)` ยังคืน `Err` เสมอ",
             "`str` มี `.len` (ไบต์), `s[i]` (`u8`) และ `s[a:b]` (นับเป็นไบต์ ไม่คัดลอก ช่วงที่เกินขอบเขตหรือตัดกลางตัวอักษรเป็น `E0910`) ไม่มี `+` ให้ต่อหรือแปลงค่าด้วย `arena_str(\"n = \", n)` ใน `@arena`",
         ],

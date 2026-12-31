@@ -318,6 +318,7 @@ declare i32 @__vex_net_tcp_connect(ptr, i64, ptr, ptr)\n\
 declare ptr @__vex_vec_new(i64, i64, i64)\n\
 declare zeroext i8 @__vex_vec_push(ptr, ptr)\n\
 declare zeroext i8 @__vex_vec_get(ptr, i64, ptr)\n\
+declare zeroext i8 @__vex_vec_pop(ptr, ptr)\n\
 declare i64 @__vex_vec_len(ptr)\n\
 declare void @__vex_vec_free(ptr)\n\
 declare ptr @__vex_map_new(i64, i8 zeroext, i64, i64, i64)\n\
@@ -2224,6 +2225,22 @@ impl FnEmitter<'_, '_> {
                 let _ = writeln!(
                     self.body,
                     "  {tag} = call zeroext i8 @__vex_vec_get(ptr {vp}, i64 {idx}, ptr {pay})"
+                );
+                let _ = writeln!(self.body, "  store i8 {tag}, ptr {base}, align 1");
+                LlvmVal::Scalar {
+                    ty: "ptr",
+                    name: base,
+                }
+            }
+            IrInstKind::VecPop { vec, result_id, .. } => {
+                let (_, vp) = self.scalar(*vec, &inst.span)?;
+                let res = self.result_def(*result_id, &inst.span)?.clone();
+                let base = self.alloc_raw(res.size, res.align);
+                let pay = self.gep_offset(&base, res.payload_offset);
+                let tag = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {tag} = call zeroext i8 @__vex_vec_pop(ptr {vp}, ptr {pay})"
                 );
                 let _ = writeln!(self.body, "  store i8 {tag}, ptr {base}, align 1");
                 LlvmVal::Scalar {

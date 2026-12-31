@@ -412,7 +412,9 @@ const PRINT: &[Case] = &[
 const COLLECTIONS: &[Case] = &[
     case(
         "vec",
-        &["vec_new", "vec_push", "vec_get", "vec_len", "vec_free"],
+        &[
+            "vec_new", "vec_push", "vec_get", "vec_pop", "vec_len", "vec_free",
+        ],
         r#"
         var v Vec[P] = collections.vec_new(0)
         for var i i32 = 0; i < 40; i += 1 {
@@ -424,7 +426,13 @@ const COLLECTIONS: &[Case] = &[
                 Err(e) { io.println(e) }
             }
         }
-        io.println(v.len())"#,
+        io.println(v.len())
+        for var i = 0; i < 42; i += 1 {
+            match v.pop() {
+                Ok(p) { io.println(p.n, p.s) }
+                Err(e) { io.println(e, v.len()) }
+            }
+        }"#,
     ),
     case(
         "map",

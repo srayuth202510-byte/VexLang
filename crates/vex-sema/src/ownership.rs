@@ -154,6 +154,8 @@ struct ArgAccess {
     span: Span,
     /// อ่านแค่ความยาวของ slice หรือ `str` ซึ่งถูกคัดลอกก่อนเรียก จึง alias กับ `inout` ไม่ได้ (`D-043`)
     is_len: bool,
+    /// `v` ใน `v.pop()`: ผลถูกคัดลอกแล้ว ชนได้เฉพาะกับ `inout v` ในการเรียกเดียวกัน (`D-044`)
+    is_popped: bool,
 }
 
 /// ตัวแปรต้นทางที่ `match` กำลังแกะ container ออกมาอ่านอยู่ (ห้ามแก้หรือย้ายจนกว่าจะจบ `match`)
@@ -1315,7 +1317,7 @@ impl OwnershipVerifier {
                     let shares = self
                         .infer_expr_type(&arg.expr)
                         .is_none_or(|t| t.can_hold_region_ref(&self.structs));
-                    for acc in arg_paths {
+                    for acc in arg_paths.into_iter().filter(|a| !a.is_popped) {
                         let access = self.scope_access(&acc.path, &acc.span);
                         if shares && self.later_parent_write(&access) {
                             errors.push(Self::later_use_error(&access));
@@ -2113,9 +2115,12 @@ impl OwnershipVerifier {
                 }
                 return;
             }
-            let written = matches!(name.as_str(), "Insert" | "Remove" | "push" | "insert")
-                .then(|| Self::extract_place_path(base))
-                .flatten();
+            let written = matches!(
+                name.as_str(),
+                "Insert" | "Remove" | "push" | "pop" | "insert"
+            )
+            .then(|| Self::extract_place_path(base))
+            .flatten();
             // นับเป็นการเขียนอย่างเดียว จะได้ไม่รายงานซ้ำว่าอ่านด้วย
             let prev = self.suppress_scope_read;
             self.suppress_scope_read |= written.is_some();
@@ -2724,6 +2729,7 @@ impl OwnershipVerifier {
                             path,
                             span: arg.span.clone(),
                             is_len: false,
+                            is_popped: false,
                         });
                     } else {
                         // Fail-closed (`P1`, `D-016`): `inout` ที่ระบุตัวแปรรากไม่ได้ต้องปฏิเสธ
@@ -2757,6 +2763,7 @@ impl OwnershipVerifier {
                             path,
                             span: arg.span.clone(),
                             is_len: false,
+                            is_popped: false,
                         });
                     }
                 }
@@ -2771,7 +2778,7 @@ impl OwnershipVerifier {
             for acc in &accesses {
                 if acc.mode != ParamMode::Let {
                     self.check_parent_write(&acc.path, &acc.span);
-                } else if !self.in_spawn_args {
+                } else if !self.in_spawn_args && !acc.is_popped {
                     self.check_scope_parent_access(&acc.path, false, &acc.span);
                 }
             }
@@ -2950,6 +2957,7 @@ impl OwnershipVerifier {
                 path,
                 span: expr.span.clone(),
                 is_len,
+                is_popped: false,
             });
             if is_len {
                 self.collect_index_paths(expr, arg_idx, mode, out);
@@ -2964,7 +2972,20 @@ impl OwnershipVerifier {
                 self.collect_access_paths(lhs, arg_idx, mode, out);
                 self.collect_access_paths(rhs, arg_idx, mode, out);
             }
-            ExprKind::Call { args, .. } => {
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Field { base, name } = &callee.kind
+                    && name == "pop"
+                    && let Some(path) = Self::extract_place_path(base)
+                {
+                    out.push(ArgAccess {
+                        arg_idx,
+                        mode,
+                        path,
+                        span: expr.span.clone(),
+                        is_len: false,
+                        is_popped: true,
+                    });
+                }
                 for a in args {
                     self.collect_access_paths(&a.expr, arg_idx, mode, out);
                 }
@@ -3347,7 +3368,7 @@ impl OwnershipVerifier {
                     Type::Vec(elem) => match name.as_str() {
                         "push" => Some(Type::Void),
                         "len" => Some(Type::Usize),
-                        "get" => Some(Type::Result {
+                        "get" | "pop" => Some(Type::Result {
                             ok: elem,
                             err: Box::new(Type::Str),
                         }),
@@ -4105,10 +4126,10 @@ impl OwnershipVerifier {
         match &result.kind {
             ExprKind::Dbg { expr: inner } => return self.error_sources(inner),
             ExprKind::Call { callee, args } => match &callee.kind {
-                // ข้อความผิดพลาดของ std, `Get`/`get` และ `Channel.send`/`recv` เป็นข้อความคงที่ มีแต่ `Ok` ที่อาจอยู่ใน arena
+                // ข้อความผิดพลาดของ std, `Get`/`get`/`pop` และ `Channel.send`/`recv` เป็นข้อความคงที่ มีแต่ `Ok` ที่อาจอยู่ใน arena
                 ExprKind::Field { base, name }
                     if self.std_module_alias(base).is_some()
-                        || matches!(name.as_str(), "Get" | "get")
+                        || matches!(name.as_str(), "Get" | "get" | "pop")
                         || (matches!(name.as_str(), "send" | "recv")
                             && matches!(self.infer_expr_type(base), Some(Type::Channel(_)))) =>
                 {
