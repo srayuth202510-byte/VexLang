@@ -1138,12 +1138,14 @@ const Map = struct {
     data: [*]u8,
     len: usize = 0,
     cap: usize,
-    /// ตารางแฮชชี้ไปยัง `data`; ยาวเป็นกำลังของ 2 และมีช่องว่างเสมอ
-    groups: [*]Group,
-    /// จำนวนกลุ่มลบ 1 ใช้ตัดแฮชให้อยู่ในตาราง
+    /// tag ของแต่ละช่องในตารางแฮช ต่อท้ายด้วยสำเนา `window` ช่องแรกเพื่อให้อ่านข้ามปลายตารางได้
+    /// แยกจาก `places` เพื่อให้อยู่ใน cache ได้มาก การค้น key ที่ไม่มีจึงมักไม่ต้องรอหน่วยความจำ
+    /// 0 คือว่าง มิฉะนั้นคือ 7 บิตบนของแฮชกับบิตสูงสุด
+    tags: [*]u8,
+    /// ลำดับใน `data` ของแต่ละช่อง และเป็นต้นก้อนที่ `tags` อยู่ข้างใน สำหรับคืน
+    places: [*]u32,
+    /// จำนวนช่องลบ 1; จำนวนช่องเป็นกำลังของ 2
     mask: usize,
-    /// ก้อนที่ `groups` อยู่ข้างใน สำหรับคืน
-    table: *anyopaque,
     kind: Kind,
     key_size: usize,
     val_size: usize,
@@ -1174,38 +1176,33 @@ const Map = struct {
     const Kind = enum { word, bytes, str };
     /// key แบบ `str` ที่คัดลอกไว้; เก็บแฮชเพื่อให้ขยายตารางได้โดยไม่ต้องอ่านข้อความซ้ำ
     const StrKey = extern struct { ptr: u64, len: u64, hash: u64 };
-    /// 12 ช่องที่ตรวจพร้อมกันและอยู่ใน cache line เดียว การค้นจึงรอหน่วยความจำครั้งเดียวก่อนถึง `data`
-    /// tag 0 คือว่าง มิฉะนั้นคือ 7 บิตบนของแฮชกับบิตสูงสุด; `pos` คือลำดับใน `data`
-    const Group = extern struct {
-        tags: [16]u8 align(64),
-        pos: [size]u32,
-
-        const size = 12;
-        /// ขยายก่อนเต็ม เพื่อให้มีช่องว่างที่ทำให้การค้นหยุด
-        const limit = 10;
-
-        fn match(g: *const Group, tag: u8) u16 {
-            const tags: @Vector(16, u8) = g.tags;
-            const same: u16 = @bitCast(tags == @as(@Vector(16, u8), @splat(tag)));
-            return same & ((1 << size) - 1);
-        }
-    };
+    /// จำนวนช่องที่ตรวจพร้อมกัน
+    const window = 16;
+    const Tags = @Vector(window, u8);
+    const Table = struct { places: [*]u32, tags: [*]u8, mask: usize };
 
     /// ตารางว่างที่ใส่ได้อย่างน้อย `cap` รายการ
-    /// ใช้ `calloc` แล้วจัดแนวเอง เพื่อไม่ให้ `cap` ที่ใหญ่ใช้หน่วยความจำจริงก่อนใส่ของ
-    fn newTable(cap: usize) ?struct { raw: *anyopaque, groups: [*]Group, mask: usize } {
-        const count = std.math.ceilPowerOfTwo(usize, (cap - 1) / Group.limit + 1) catch return null;
-        const spare = std.math.add(usize, count, 1) catch return null;
-        const raw = calloc(spare, @sizeOf(Group)) orelse return null;
-        const first = std.mem.alignForward(usize, @intFromPtr(raw), @alignOf(Group));
-        return .{ .raw = raw, .groups = @ptrFromInt(first), .mask = count - 1 };
+    /// ใช้ `calloc` เพื่อไม่ให้ `cap` ที่ใหญ่ใช้หน่วยความจำจริงก่อนใส่ของ
+    fn newTable(cap: usize) ?Table {
+        const wanted = std.math.add(usize, cap, cap / 7 + 1) catch return null;
+        const slots = std.math.ceilPowerOfTwo(usize, @max(wanted, window)) catch return null;
+        const bytes = std.math.mul(usize, slots, @sizeOf(u32) + 1) catch return null;
+        const raw = calloc(std.math.add(usize, bytes, window) catch return null, 1) orelse return null;
+        const places: [*]u32 = @ptrCast(@alignCast(raw));
+        return .{ .places = places, .tags = @ptrCast(places + slots), .mask = slots - 1 };
+    }
+    /// ขยายเมื่อเต็ม 7/8 เพื่อให้มีช่องว่างที่ทำให้การค้นหยุดเสมอ
+    fn limit(m: *const Map) usize {
+        return (m.mask + 1) / 8 * 7;
+    }
+    inline fn match(tags: Tags, tag: u8) u16 {
+        return @bitCast(tags == @as(Tags, @splat(tag)));
     }
     fn tagOf(hash: u64) u8 {
         return @as(u8, @truncate(hash >> 57)) | 0x80;
     }
-    inline fn hashOf(m: *const Map, comptime kind: Kind, key: []const u8) u64 {
-        if (kind != .word) return std.hash.Wyhash.hash(m.secret.seed, key);
-        return m.hashWord(readWord(key.ptr));
+    inline fn hashOf(m: *const Map, comptime kind: Kind, key: Key(kind)) u64 {
+        return if (kind == .word) m.hashWord(key) else std.hash.Wyhash.hash(m.secret.seed, key);
     }
     inline fn readWord(ptr: [*]const u8) u64 {
         return @bitCast(ptr[0..8].*);
@@ -1222,23 +1219,31 @@ const Map = struct {
     fn strKey(m: *const Map, pos: usize) *align(1) StrKey {
         return @ptrCast(m.storedKey(pos));
     }
-    inline fn hasKey(m: *const Map, comptime kind: Kind, pos: usize, key: []const u8) bool {
+    /// key ที่ส่งไปมาภายใน; `word` อยู่ใน register
+    fn Key(comptime kind: Kind) type {
+        return if (kind == .word) u64 else []const u8;
+    }
+    inline fn hasKey(m: *const Map, comptime kind: Kind, at: [*]const u8, size: usize, key: Key(kind)) bool {
         switch (kind) {
-            .word => return readWord(m.entry(pos) + m.val_size) == readWord(key.ptr),
-            .bytes => return std.mem.eql(u8, m.storedKey(pos), key),
+            .word => return readWord(at + size) == key,
+            .bytes => return std.mem.eql(u8, (at + size)[0..m.key_size], key),
             .str => {
-                const stored = m.strKey(pos).*;
+                const stored = @as(*align(1) const StrKey, @ptrCast(at + size)).*;
                 return std.mem.eql(u8, view(@ptrFromInt(@as(usize, @intCast(stored.ptr))), stored.len), key);
             },
         }
     }
     fn storedHash(m: *const Map, comptime kind: Kind, pos: usize) u64 {
-        return if (kind == .str) m.strKey(pos).hash else m.hashOf(kind, m.storedKey(pos));
+        return switch (kind) {
+            .word => m.hashWord(readWord(m.entry(pos) + m.val_size)),
+            .bytes => m.hashOf(kind, m.storedKey(pos)),
+            .str => m.strKey(pos).hash,
+        };
     }
     /// key แบบ `str` ส่งมาเป็นที่อยู่ของ `{ ptr, len }`
-    inline fn keyBytes(m: *const Map, comptime kind: Kind, key: [*]const u8) []const u8 {
+    inline fn keyAt(m: *const Map, comptime kind: Kind, key: [*]const u8) Key(kind) {
         switch (kind) {
-            .word => return key[0..8],
+            .word => return readWord(key),
             .bytes => return key[0..m.key_size],
             .str => {
                 const pair = @as(*align(1) const [2]u64, @ptrCast(key)).*;
@@ -1246,114 +1251,127 @@ const Map = struct {
             },
         }
     }
-    /// ลำดับใน `data` ของ `key`; inline เพื่อให้ผลอยู่ใน register
-    inline fn find(m: *const Map, comptime kind: Kind, key: []const u8, hash: u64) ?usize {
-        var g = @as(usize, @truncate(hash)) & m.mask;
-        while (true) : (g = (g + 1) & m.mask) {
-            const group = &m.groups[g];
-            var same = group.match(tagOf(hash));
+    /// รายการของ `key`; `size` คือขนาดค่า ซึ่งผู้เรียกมักรู้ตอนคอมไพล์
+    /// inline และสั้นไว้ เพื่อให้ CPU เริ่มอ่านหน่วยความจำของการค้นครั้งถัดๆ ไปได้ระหว่างรอครั้งนี้
+    inline fn find(m: *const Map, comptime kind: Kind, size: usize, key: Key(kind), hash: u64) ?[*]u8 {
+        const stride = size + if (kind == .word) 8 else m.key_size;
+        var slot = @as(usize, @truncate(hash)) & m.mask;
+        while (true) : (slot = (slot +% window) & m.mask) {
+            const tags: Tags = m.tags[slot..][0..window].*;
+            var same = match(tags, tagOf(hash));
             while (same != 0) : (same &= same - 1) {
-                const pos = group.pos[@ctz(same)];
-                if (m.hasKey(kind, pos, key)) return pos;
+                const pos: usize = m.places[(slot +% @ctz(same)) & m.mask];
+                std.debug.assert(pos < m.cap);
+                const at = m.data + pos *% stride;
+                if (m.hasKey(kind, at, size, key)) return at;
             }
-            // ไม่มีการลบ กลุ่มที่ยังมีช่องว่างจึงเป็นกลุ่มสุดท้ายที่ `key` อยู่ได้
-            if (group.match(0) != 0) return null;
+            // ไม่มีการลบ ช่วงที่ยังมีช่องว่างจึงเป็นช่วงสุดท้ายที่ `key` อยู่ได้
+            if (match(tags, 0) != 0) return null;
         }
     }
     /// ชี้ช่องว่างแรกไปที่ `pos` สำหรับ key ที่รู้แล้วว่ายังไม่มี
-    fn link(m: *Map, pos: usize, hash: u64) void {
-        var g = @as(usize, @truncate(hash)) & m.mask;
-        while (true) : (g = (g + 1) & m.mask) {
-            const group = &m.groups[g];
-            const empty = group.match(0);
+    inline fn link(table: Table, pos: usize, hash: u64) void {
+        var slot = @as(usize, @truncate(hash)) & table.mask;
+        while (true) : (slot = (slot +% window) & table.mask) {
+            const empty = match(table.tags[slot..][0..window].*, 0);
             if (empty == 0) continue;
-            group.pos[@ctz(empty)] = @intCast(pos);
-            group.tags[@ctz(empty)] = tagOf(hash);
+            const free_slot = (slot +% @ctz(empty)) & table.mask;
+            table.places[free_slot] = @intCast(pos);
+            table.tags[free_slot] = tagOf(hash);
+            if (free_slot < window) table.tags[table.mask + 1 + free_slot] = tagOf(hash);
             return;
         }
     }
     /// ค่าขนาด 1 และ 8 ไบต์ใช้บ่อย จึงไม่ต้องเรียก `memcpy`
-    fn copyValue(m: *const Map, dst: [*]u8, src: [*]const u8) void {
-        switch (m.val_size) {
+    inline fn copyValue(dst: [*]u8, src: [*]const u8, size: usize) void {
+        switch (size) {
             1 => dst[0] = src[0],
             8 => dst[0..8].* = src[0..8].*,
-            else => |n| @memcpy(dst[0..n], src),
+            else => @memcpy(dst[0..size], src),
         }
     }
     /// คืน 1 เมื่อหน่วยความจำไม่พอ
-    fn insert(m: *Map, comptime kind: Kind, key: []const u8, src: [*]const u8) u8 {
-        if (kind == .word and m.val_size == 8) return m.insertWord8(readWord(key.ptr), src);
+    inline fn insert(m: *Map, comptime kind: Kind, size: usize, key: Key(kind), src: [*]const u8) u8 {
         const hash = m.hashOf(kind, key);
-        if (m.find(kind, key, hash)) |pos| {
-            m.copyValue(m.entry(pos), src);
+        if (m.find(kind, size, key, hash)) |at| {
+            copyValue(at, src, size);
             return 0;
         }
-        // `Group.pos` เป็น `u32`
-        if (m.len == std.math.maxInt(u32)) return 1;
-        if (m.len == m.cap and !m.expand()) return 1;
-        if (kind == .str) {
-            const copy = alloc(u8, key.len) orelse return 1;
-            @memcpy(copy, key);
-            m.strKey(m.len).* = .{ .ptr = @intFromPtr(copy.ptr), .len = key.len, .hash = hash };
-        } else {
-            @memcpy(m.storedKey(m.len), key);
+        const pos = m.len;
+        // `places` เป็น `u32`
+        if (pos == std.math.maxInt(u32)) return 1;
+        if (pos == m.cap and !m.growData()) return 1;
+        if (pos == m.limit() and !m.growTable()) return 1;
+        const at = m.entry(pos);
+        switch (kind) {
+            .word => at[size..][0..8].* = @bitCast(key),
+            .bytes => @memcpy((at + size)[0..m.key_size], key),
+            .str => {
+                const copy = alloc(u8, key.len) orelse return 1;
+                @memcpy(copy, key);
+                m.strKey(pos).* = .{ .ptr = @intFromPtr(copy.ptr), .len = key.len, .hash = hash };
+            },
         }
-        m.copyValue(m.entry(m.len), src);
-        m.link(m.len, hash);
-        m.len += 1;
+        copyValue(at, src, size);
+        link(.{ .places = m.places, .tags = m.tags, .mask = m.mask }, pos, hash);
+        m.len = pos + 1;
         return 0;
     }
-
-    /// `insert` เมื่อทั้ง key และค่าเป็น 8 ไบต์ จึงคัดลอกครั้งเดียวจบ
-    fn insertWord8(m: *Map, key: u64, src: [*]const u8) u8 {
-        const hash = m.hashWord(key);
-        if (m.findWord(key, hash)) |pos| {
-            @as(*align(1) u64, @ptrCast(m.entry(pos))).* = @as(*align(1) const u64, @ptrCast(src)).*;
-            return 0;
-        }
-        if (m.len == std.math.maxInt(u32)) return 1;
-        if (m.len == m.cap and !m.expand()) return 1;
-        @as(*align(1) u64, @ptrCast(m.entry(m.len))).* = @as(*align(1) const u64, @ptrCast(src)).*;
-        @as(*align(1) u64, @ptrCast(m.entry(m.len) + 8)).* = key;
-        m.link(m.len, hash);
-        m.len += 1;
+    /// `insert` ของ key แบบ `word` เมื่อไม่รู้ขนาดค่าตอนคอมไพล์
+    inline fn insertWord(m: *Map, key: u64, src: [*]const u8) u8 {
+        return switch (m.val_size) {
+            inline 1, 8 => |size| m.insert(.word, size, key, src),
+            else => |size| m.insert(.word, size, key, src),
+        };
+    }
+    /// คัดลอกค่าของ `key` ลง `dst`; คืน 1 เมื่อไม่มี
+    inline fn get(m: *const Map, comptime kind: Kind, size: usize, key: Key(kind), dst: [*]u8) u8 {
+        const at = m.find(kind, size, key, m.hashOf(kind, key)) orelse return missing(dst);
+        copyValue(dst, at, size);
         return 0;
+    }
+    noinline fn missing(dst: [*]u8) u8 {
+        writeErr(dst, "key not found");
+        return 1;
     }
 
     /// คูณครั้งเดียวแล้วพับครึ่งบนลงมา ซึ่งเป็นแกนของ Wyhash แต่ตัวคูณเป็นค่าลับด้วย
     inline fn hashWord(m: *const Map, key: u64) u64 {
-        const wide = @as(u128, key ^ m.secret.seed) * m.secret.factor;
+        return mix(m.secret, key);
+    }
+    inline fn mix(secret: Secret, key: u64) u64 {
+        const wide = @as(u128, key ^ secret.seed) * secret.factor;
         return @as(u64, @truncate(wide)) ^ @as(u64, @truncate(wide >> 64));
     }
 
-    /// เหมือน `find` แต่ key อยู่หลังค่า 8 ไบต์เสมอ จึงไม่ต้องอ่าน `val_size`
-    inline fn findWord(m: *const Map, key: u64, hash: u64) ?usize {
-        var g = @as(usize, @truncate(hash)) & m.mask;
-        while (true) : (g = (g + 1) & m.mask) {
-            const group = &m.groups[g];
-            var same = group.match(tagOf(hash));
-            while (same != 0) : (same &= same - 1) {
-                const pos = group.pos[@ctz(same)];
-                if (@as(*align(1) const u64, @ptrCast(m.entry(pos) + 8)).* == key) return pos;
-            }
-            if (group.match(0) != 0) return null;
-        }
-    }
-    /// ขยายเป็นสองเท่า; เมื่อจองไม่ได้ map เดิมยังใช้ได้
-    fn expand(m: *Map) bool {
+    /// เพิ่มที่เก็บรายการเป็นสองเท่า; เมื่อจองไม่ได้ map เดิมยังใช้ได้
+    noinline fn growData(m: *Map) bool {
         const cap = std.math.mul(usize, m.cap, 2) catch return false;
-        const table = newTable(cap) orelse return false;
-        m.data = @ptrCast(grow(m.data, cap, m.stride) orelse {
-            free(table.raw);
-            return false;
-        });
+        m.data = @ptrCast(grow(m.data, cap, m.stride) orelse return false);
         m.cap = cap;
-        free(m.table);
-        m.table = table.raw;
-        m.groups = table.groups;
+        return true;
+    }
+    /// ใส่ key แบบ `word` ทุกตัวลง `table`; ไม่อ่านอะไรจาก `m` ในลูป เพราะลูปนี้เป็นงานส่วนใหญ่ของการขยาย
+    inline fn relinkWords(m: *const Map, size: usize, table: Table) void {
+        const secret = m.secret;
+        const entries = m.data[0 .. m.len * (size + 8)];
+        for (0..m.len) |pos| link(table, pos, mix(secret, readWord(entries.ptr + pos *% (size + 8) + size)));
+    }
+    /// ขยายตารางแฮช; เมื่อจองไม่ได้ map เดิมยังใช้ได้
+    noinline fn growTable(m: *Map) bool {
+        // ตารางเล็กกระโดดทีละสี่เท่า เพราะการเรียงใหม่บ่อยแพงกว่าหน่วยความจำไม่กี่ KB
+        const factor: usize = if (m.mask < 4096) 2 else 1;
+        const table = newTable(std.math.mul(usize, m.limit() + 1, factor) catch return false) orelse return false;
+        free(m.places);
+        m.places = table.places;
+        m.tags = table.tags;
         m.mask = table.mask;
         switch (m.kind) {
-            inline else => |kind| for (0..m.len) |pos| m.link(pos, m.storedHash(kind, pos)),
+            .word => switch (m.val_size) {
+                inline 1, 8 => |size| m.relinkWords(size, table),
+                else => |size| m.relinkWords(size, table),
+            },
+            inline .bytes, .str => |kind| for (0..m.len) |pos| link(table, pos, m.storedHash(kind, pos)),
         }
         return true;
     }
@@ -1364,7 +1382,7 @@ const Map = struct {
             for (0..m.len) |pos| free(@ptrFromInt(@as(usize, @intCast(m.strKey(pos).ptr))));
         }
         free(m.data);
-        free(m.table);
+        free(m.places);
         free(m);
     }
 };
@@ -1381,15 +1399,15 @@ export fn __vex_map_new(cap: u64, key_is_str: u8, key_size: u64, val_size: u64, 
     };
     const m = &(alloc(Map, 1) orelse {
         free(data);
-        free(table.raw);
+        free(table.places);
         return null;
     })[0];
     m.* = .{
         .data = @ptrCast(data),
         .cap = count,
-        .groups = table.groups,
+        .places = table.places,
+        .tags = table.tags,
         .mask = table.mask,
-        .table = table.raw,
         .kind = if (key_is_str != 0) .str else if (key_bytes == 8) .word else .bytes,
         .key_size = key_bytes,
         .val_size = val_bytes,
@@ -1405,53 +1423,35 @@ export fn __vex_map_insert(map: ?*Map, key: ?[*]const u8, val: ?[*]const u8) u8 
     const k = key orelse return 0;
     const src = val orelse return 0;
     return switch (m.kind) {
-        inline else => |kind| m.insert(kind, m.keyBytes(kind, k), src),
+        .word => m.insertWord(Map.readWord(k), src),
+        inline .bytes, .str => |kind| m.insert(kind, m.val_size, m.keyAt(kind, k), src),
     };
 }
-export fn __vex_map_insert_word8(map: ?*Map, key: u64, val: u64) u8 {
+/// `__vex_map_insert` เมื่อ key เป็น `IrType::is_word8`; ค่าขนาดใดก็ได้
+export fn __vex_map_insert_word8(map: ?*Map, key: u64, val: ?[*]const u8) u8 {
     const m = map orelse return 0;
-    if (!(m.kind == .word and m.val_size == 8)) return 1;
-    var v = val;
-    return m.insertWord8(key, @ptrCast(&v));
+    const src = val orelse return 0;
+    if (m.kind != .word) return 1;
+    return m.insertWord(key, src);
 }
 export fn __vex_map_get(map: ?*const Map, key: ?[*]const u8, out: ?[*]u8) u8 {
     const dst = out orelse return 1;
-    if (map) |m| if (key) |k| {
-        if (m.kind == .word and m.val_size == 8) {
-            const keyw = Map.readWord(k);
-            if (m.findWord(keyw, m.hashWord(keyw))) |pos| {
-                @as(*align(1) u64, @ptrCast(dst)).* = @as(*align(1) const u64, @ptrCast(m.entry(pos))).*;
-                return 0;
-            }
-        } else {
-            const found = switch (m.kind) {
-                inline else => |kind| blk: {
-                    const bytes = m.keyBytes(kind, k);
-                    break :blk m.find(kind, bytes, m.hashOf(kind, bytes));
-                },
-            };
-            if (found) |pos| {
-                m.copyValue(dst, m.entry(pos));
-                return 0;
-            }
-        }
+    const m = map orelse return Map.missing(dst);
+    const k = key orelse return Map.missing(dst);
+    return switch (m.kind) {
+        .word => __vex_map_get_word8(m, Map.readWord(k), dst),
+        inline .bytes, .str => |kind| m.get(kind, m.val_size, m.keyAt(kind, k), dst),
     };
-    writeErr(dst, "key not found");
-    return 1;
 }
-/// `__vex_map_get` เมื่อทั้ง key และค่าเป็น 8 ไบต์; compiler เลือกตาม `IrType::is_word8`
+/// `__vex_map_get` เมื่อ key เป็น `IrType::is_word8`; ค่าขนาดใดก็ได้
 export fn __vex_map_get_word8(map: ?*const Map, key: u64, out: ?[*]u8) u8 {
     const dst = out orelse return 1;
-    if (map) |m| {
-        if (m.kind == .word and m.val_size == 8) {
-            if (m.findWord(key, m.hashWord(key))) |pos| {
-                @as(*align(1) u64, @ptrCast(dst)).* = @as(*align(1) const u64, @ptrCast(m.entry(pos))).*;
-                return 0;
-            }
-        }
-    }
-    writeErr(dst, "key not found");
-    return 1;
+    const m = map orelse return Map.missing(dst);
+    if (m.kind != .word) return Map.missing(dst);
+    return switch (m.val_size) {
+        inline 1, 8 => |size| m.get(.word, size, key, dst),
+        else => |size| m.get(.word, size, key, dst),
+    };
 }
 export fn __vex_map_len(map: ?*const Map) u64 {
     return if (map) |m| m.len else 0;
@@ -2350,7 +2350,7 @@ export fn __vex_chan_free(chan: ?*Channel) void {
 
 // --- เทสต์ (`zig test`; เรียกจาก `tests/runtime_zig.rs`) ---
 
-/// ใส่ key ที่เลือกให้ตกกลุ่มเดียวกันโดยรู้แค่ที่อยู่ของ map แล้วคืนจำนวนกลุ่มที่ key ถูกดันไปไกลที่สุด
+/// ใส่ key ที่เลือกให้เริ่มค้นที่ช่องเดียวกันโดยรู้แค่ที่อยู่ของ map แล้วคืนจำนวนช่องที่ key ถูกดันไปไกลที่สุด
 /// `weak` ให้ map ใช้แฮชที่ผู้โจมตีเดาไว้จริงๆ
 fn worstShift(comptime kind: Map.Kind, weak: bool) !usize {
     const m = __vex_map_new(10240, @intFromBool(kind == .str), 8, 1, 1) orelse return error.OutOfMemory;
@@ -2362,25 +2362,69 @@ fn worstShift(comptime kind: Map.Kind, weak: bool) !usize {
 
     var word: u64 = 0;
     while (m.len < 7000) : (word += 1) {
-        const key = std.mem.asBytes(&word);
+        const key = if (kind == .word) word else @as([]const u8, std.mem.asBytes(&word));
         if (guess.hashOf(kind, key) & m.mask != 77) continue;
-        try std.testing.expectEqual(0, m.insert(kind, key, "v"));
+        try std.testing.expectEqual(0, m.insert(kind, 1, key, "v"));
     }
     var worst: usize = 0;
-    for (0..m.mask + 1) |g| {
-        const group = &m.groups[g];
-        for (group.tags[0..Map.Group.size], group.pos) |tag, pos| {
-            if (tag != 0) worst = @max(worst, (g -% @as(usize, @truncate(m.storedHash(kind, pos)))) & m.mask);
-        }
+    for (m.tags[0 .. m.mask + 1], m.places, 0..) |tag, pos, slot| {
+        if (tag != 0) worst = @max(worst, (slot -% @as(usize, @truncate(m.storedHash(kind, pos)))) & m.mask);
     }
     return worst;
 }
 
 test "keys chosen from the address of a map do not pile up" {
     inline for (.{ Map.Kind.word, Map.Kind.str }) |kind| {
-        // ตัวควบคุม: key ชุดนี้ต้องกองรวมกันจริงเมื่อแฮชเดาได้ (7000 key ต้องใช้อย่างน้อย 583 กลุ่ม)
-        try std.testing.expect(try worstShift(kind, true) > 500);
-        try std.testing.expect(try worstShift(kind, false) < 32);
+        // ตัวควบคุม: key ชุดนี้ต้องกองรวมกันจริงเมื่อแฮชเดาได้
+        try std.testing.expectEqual(6999, try worstShift(kind, true));
+        try std.testing.expect(try worstShift(kind, false) < 32 * Map.window);
+    }
+}
+
+fn expectEntries(m: *Map, kind: Map.Kind, count: usize) !void {
+    // ค้นเลยจำนวนที่ใส่ไปเท่าตัว เพื่อตรวจ key ที่ไม่มีด้วย
+    for (0..2 * count) |i| {
+        const key = TestKey.init(i);
+        var out: [2]u64 = undefined;
+        try std.testing.expectEqual(@intFromBool(i >= count), __vex_map_get(m, key.ptr(kind), @ptrCast(&out)));
+        if (i < count) try std.testing.expectEqual(i, out[0]);
+    }
+}
+
+const TestKey = struct {
+    word: u64,
+    fn init(i: usize) TestKey {
+        return .{ .word = i * 64 };
+    }
+    fn ptr(key: *const TestKey, kind: Map.Kind) [*]const u8 {
+        const Pair = struct {
+            threadlocal var value: [2]u64 = undefined;
+        };
+        if (kind != .str) return @ptrCast(&key.word);
+        Pair.value = .{ @intFromPtr(&key.word), 8 };
+        return @ptrCast(&Pair.value);
+    }
+};
+
+test "map keeps every entry while it grows" {
+    for ([_]Map.Kind{ .word, .bytes, .str }) |kind| {
+        // ความจุเริ่มต้นรอบขอบของตาราง และจำนวนที่ผ่านการขยายทั้งสองแบบ
+        for ([_]u64{ 0, 1, 14, 15, 16, 28, 29, 3584, 3585 }) |cap| {
+            const m = __vex_map_new(cap, @intFromBool(kind == .str), if (kind == .bytes) 4 else 8, 8, 8) orelse return error.OutOfMemory;
+            defer __vex_map_free(m);
+            const count = 9_000;
+            for (0..count) |i| {
+                const key = TestKey.init(i);
+                try std.testing.expectEqual(0, __vex_map_insert(m, key.ptr(kind), @ptrCast(&i)));
+                try std.testing.expect(m.len <= m.limit() and m.len <= m.cap);
+                // สำเนาท้ายตารางต้องตรงกับช่องแรกๆ เสมอ
+                try std.testing.expectEqualSlices(u8, m.tags[0..Map.window], (m.tags + m.mask + 1)[0..Map.window]);
+                // ตารางเล็กที่เกือบเต็มมีรายการที่ล้นข้ามปลายตารางไปช่องแรกๆ แทบทุกครั้ง
+                if (i < 64) try expectEntries(m, kind, i + 1);
+            }
+            try std.testing.expectEqual(count, m.len);
+            try expectEntries(m, kind, count);
+        }
     }
 }
 

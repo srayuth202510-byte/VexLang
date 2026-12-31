@@ -323,7 +323,7 @@ declare i64 @__vex_vec_len(ptr)\n\
 declare void @__vex_vec_free(ptr)\n\
 declare ptr @__vex_map_new(i64, i8 zeroext, i64, i64, i64)\n\
 declare zeroext i8 @__vex_map_insert(ptr, ptr, ptr)\n\
-declare zeroext i8 @__vex_map_insert_word8(ptr, i64, i64)\n\
+declare zeroext i8 @__vex_map_insert_word8(ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_map_get(ptr, ptr, ptr)\n\
 declare zeroext i8 @__vex_map_get_word8(ptr, i64, ptr)\n\
 declare i64 @__vex_map_len(ptr)\n\
@@ -716,6 +716,24 @@ impl FnEmitter<'_, '_> {
         let out = self.fresh();
         let _ = writeln!(self.body, "  {out} = {op} {ty} {name} to i64");
         Ok(out)
+    }
+
+    /// เก็บ key ของ `Map` ลงสแตกแล้วคืนที่อยู่
+    fn map_key_slot(
+        &mut self,
+        key: ValueId,
+        key_ty: IrType,
+        span: &Span,
+    ) -> Result<String, Box<Diagnostic>> {
+        let (size, align) = key_ty.size_and_align_with(
+            self.mod_emit.ir.structs(),
+            self.mod_emit.ir.results(),
+            self.mod_emit.ir.enums(),
+        );
+        let ptr = self.alloc_raw(size, align);
+        let value = self.val(key, span)?;
+        self.emit_store_ty(&ptr, &value, key_ty, span)?;
+        Ok(ptr)
     }
 
     fn pair(&self, id: ValueId, span: &Span) -> Result<(String, String), Box<Diagnostic>> {
@@ -2301,27 +2319,19 @@ impl FnEmitter<'_, '_> {
                 val_ty,
             } => {
                 let (_, mp) = self.scalar(*map, &inst.span)?;
-                let callee = if key_ty.is_word8() && val_ty.is_word8() {
+                let (vs, va) = val_ty.size_and_align_with(
+                    self.mod_emit.ir.structs(),
+                    self.mod_emit.ir.results(),
+                    self.mod_emit.ir.enums(),
+                );
+                let vptr = self.alloc_raw(vs, va);
+                let vv = self.val(*val, &inst.span)?;
+                self.emit_store_ty(&vptr, &vv, *val_ty, &inst.span)?;
+                let callee = if key_ty.is_word8() {
                     let k = self.word8(*key, &inst.span)?;
-                    let v = self.word8(*val, &inst.span)?;
-                    format!("@__vex_map_insert_word8(ptr {mp}, i64 {k}, i64 {v})")
+                    format!("@__vex_map_insert_word8(ptr {mp}, i64 {k}, ptr {vptr})")
                 } else {
-                    let (ks, ka) = key_ty.size_and_align_with(
-                        self.mod_emit.ir.structs(),
-                        self.mod_emit.ir.results(),
-                        self.mod_emit.ir.enums(),
-                    );
-                    let kptr = self.alloc_raw(ks, ka);
-                    let kv = self.val(*key, &inst.span)?;
-                    self.emit_store_ty(&kptr, &kv, *key_ty, &inst.span)?;
-                    let (vs, va) = val_ty.size_and_align_with(
-                        self.mod_emit.ir.structs(),
-                        self.mod_emit.ir.results(),
-                        self.mod_emit.ir.enums(),
-                    );
-                    let vptr = self.alloc_raw(vs, va);
-                    let vv = self.val(*val, &inst.span)?;
-                    self.emit_store_ty(&vptr, &vv, *val_ty, &inst.span)?;
+                    let kptr = self.map_key_slot(*key, *key_ty, &inst.span)?;
                     format!("@__vex_map_insert(ptr {mp}, ptr {kptr}, ptr {vptr})")
                 };
                 let failed = self.fresh();
@@ -2336,24 +2346,17 @@ impl FnEmitter<'_, '_> {
                 key,
                 result_id,
                 key_ty,
-                val_ty,
+                ..
             } => {
                 let (_, mp) = self.scalar(*map, &inst.span)?;
                 let res = self.result_def(*result_id, &inst.span)?.clone();
                 let base = self.alloc_raw(res.size, res.align);
                 let pay = self.gep_offset(&base, res.payload_offset);
-                let callee = if key_ty.is_word8() && val_ty.is_word8() {
+                let callee = if key_ty.is_word8() {
                     let k = self.word8(*key, &inst.span)?;
                     format!("@__vex_map_get_word8(ptr {mp}, i64 {k}, ptr {pay})")
                 } else {
-                    let (ks, ka) = key_ty.size_and_align_with(
-                        self.mod_emit.ir.structs(),
-                        self.mod_emit.ir.results(),
-                        self.mod_emit.ir.enums(),
-                    );
-                    let kptr = self.alloc_raw(ks, ka);
-                    let kv = self.val(*key, &inst.span)?;
-                    self.emit_store_ty(&kptr, &kv, *key_ty, &inst.span)?;
+                    let kptr = self.map_key_slot(*key, *key_ty, &inst.span)?;
                     format!("@__vex_map_get(ptr {mp}, ptr {kptr}, ptr {pay})")
                 };
                 let tag = self.fresh();

@@ -64,6 +64,9 @@ use std/net
 use std/os
 use std/text
 
+type One struct {
+    v i64
+}
 type P struct {
     n i32
     s str
@@ -450,6 +453,50 @@ const COLLECTIONS: &[Case] = &[
             }
         }
         io.println(m.len())
+        "#,
+    ),
+    // ค่าทุกขนาด: 1, 4, 8 (`struct`), 16 และ 24 ไบต์
+    case(
+        "map_word_keys",
+        &["map_insert_word8", "map_get_word8"],
+        r#"
+        var b Map[i64, bool] = collections.map_new(1)
+        var w Map[u64, i32] = collections.map_new(1)
+        var o Map[usize, One] = collections.map_new(1)
+        var t Map[i64, str] = collections.map_new(1)
+        var p Map[i64, P] = collections.map_new(1)
+        for var i i32 = 0; i < 50; i += 1 {
+            b.insert(i64(i) - 5, i % 3 == 0)
+            w.insert(u64(i), i * 7)
+            o.insert(usize(i), One { v: i64(i) * 11 })
+            t.insert(i64(i), arena_str("t", i))
+            p.insert(i64(i), P { n: i, s: "p" })
+        }
+        b.insert(-5, false)
+        p.insert(3, P { n: 300, s: "new" })
+        for var i i64 = -6; i < 60; i += 13 {
+            match b.get(i) {
+                Ok(v) { io.println(v) }
+                Err(e) { io.println(e) }
+            }
+            match w.get(u64(i + 6)) {
+                Ok(v) { io.println(v) }
+                Err(e) { io.println(e) }
+            }
+            match o.get(usize(i + 6)) {
+                Ok(v) { io.println(v.v) }
+                Err(e) { io.println(e) }
+            }
+            match t.get(i) {
+                Ok(v) { io.println(v) }
+                Err(e) { io.println(e) }
+            }
+        }
+        match p.get(3) {
+            Ok(v) { io.println(v.n, v.s) }
+            Err(e) { io.println(e) }
+        }
+        io.println(b.len(), " ", w.len(), " ", o.len(), " ", t.len(), " ", p.len())
         "#,
     ),
     case(

@@ -963,7 +963,7 @@ fn declare_runtime_helpers<M: Module>(
     let mut map_insert_word8_sig = module.make_signature();
     map_insert_word8_sig.params.push(AbiParam::new(ptr_ty));
     map_insert_word8_sig.params.push(AbiParam::new(types::I64));
-    map_insert_word8_sig.params.push(AbiParam::new(types::I64));
+    map_insert_word8_sig.params.push(AbiParam::new(ptr_ty));
     map_insert_word8_sig.returns.push(AbiParam::new(types::I8));
 
     let mut map_get_sig = module.make_signature();
@@ -1206,6 +1206,29 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             return Ok(self.builder.ins().bitcast(types::I64, MemFlags::new(), v));
         }
         Ok(v)
+    }
+
+    /// เก็บ key ของ `Map` ลงสแตกแล้วคืนที่อยู่
+    fn map_key_slot(
+        &mut self,
+        key: ValueId,
+        key_ty: IrType,
+        span: &Span,
+    ) -> Result<ClValue, Box<Diagnostic>> {
+        let (size, align) =
+            key_ty.size_and_align_with(self.ir.structs(), self.ir.results(), self.ir.enums());
+        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            size.max(1),
+            align_shift(align),
+        ));
+        let ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+        let value =
+            self.values.get(&key).copied().ok_or_else(|| {
+                backend_err(span, "undefined key in Map op", "ไม่พบ key ใน Map op")
+            })?;
+        self.emit_store_ty(ptr, value, key_ty, span)?;
+        Ok(ptr)
     }
 
     /// ดึงคู่ `(ptr, len)` ของค่า `str` หรือ `[]T`
@@ -3801,50 +3824,34 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 val_ty,
             } => {
                 let mptr = self.scalar(*map, &inst.span)?;
-                let call = if key_ty.is_word8() && val_ty.is_word8() {
+                let (vs, va) = val_ty.size_and_align_with(
+                    self.ir.structs(),
+                    self.ir.results(),
+                    self.ir.enums(),
+                );
+                let vslot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    vs.max(1),
+                    align_shift(va),
+                ));
+                let vptr = self.builder.ins().stack_addr(self.ptr_ty, vslot, 0);
+                let vlv = self.values.get(val).copied().ok_or_else(|| {
+                    backend_err(
+                        &inst.span,
+                        "undefined val in MapInsert",
+                        "ไม่พบ value ใน MapInsert",
+                    )
+                })?;
+                self.emit_store_ty(vptr, vlv, *val_ty, &inst.span)?;
+
+                let call = if key_ty.is_word8() {
                     let k = self.word8(*key, &inst.span)?;
-                    let v = self.word8(*val, &inst.span)?;
                     let f = self
                         .module
                         .declare_func_in_func(self.rt.map_insert_word8, self.builder.func);
-                    self.builder.ins().call(f, &[mptr, k, v])
+                    self.builder.ins().call(f, &[mptr, k, vptr])
                 } else {
-                    let (ks, ka) = key_ty.size_and_align_with(
-                        self.ir.structs(),
-                        self.ir.results(),
-                        self.ir.enums(),
-                    );
-                    let kslot = self.builder.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        ks.max(1),
-                        align_shift(ka),
-                    ));
-                    let kptr = self.builder.ins().stack_addr(self.ptr_ty, kslot, 0);
-                    let klv = self.values.get(key).copied().ok_or_else(|| {
-                        backend_err(&inst.span, "undefined key in Map op", "ไม่พบ key ใน Map op")
-                    })?;
-                    self.emit_store_ty(kptr, klv, *key_ty, &inst.span)?;
-
-                    let (vs, va) = val_ty.size_and_align_with(
-                        self.ir.structs(),
-                        self.ir.results(),
-                        self.ir.enums(),
-                    );
-                    let vslot = self.builder.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        vs.max(1),
-                        align_shift(va),
-                    ));
-                    let vptr = self.builder.ins().stack_addr(self.ptr_ty, vslot, 0);
-                    let vlv = self.values.get(val).copied().ok_or_else(|| {
-                        backend_err(
-                            &inst.span,
-                            "undefined val in MapInsert",
-                            "ไม่พบ value ใน MapInsert",
-                        )
-                    })?;
-                    self.emit_store_ty(vptr, vlv, *val_ty, &inst.span)?;
-
+                    let kptr = self.map_key_slot(*key, *key_ty, &inst.span)?;
                     let f = self
                         .module
                         .declare_func_in_func(self.rt.map_insert, self.builder.func);
@@ -3859,7 +3866,7 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 key,
                 result_id,
                 key_ty,
-                val_ty,
+                ..
             } => {
                 let mptr = self.scalar(*map, &inst.span)?;
                 let res = self.ir.results()[result_id.0 as usize].clone();
@@ -3873,28 +3880,14 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     .builder
                     .ins()
                     .iadd_imm(base, i64::from(res.payload_offset));
-                let call = if key_ty.is_word8() && val_ty.is_word8() {
+                let call = if key_ty.is_word8() {
                     let k = self.word8(*key, &inst.span)?;
                     let f = self
                         .module
                         .declare_func_in_func(self.rt.map_get_word8, self.builder.func);
                     self.builder.ins().call(f, &[mptr, k, pay_ptr])
                 } else {
-                    let (ks, ka) = key_ty.size_and_align_with(
-                        self.ir.structs(),
-                        self.ir.results(),
-                        self.ir.enums(),
-                    );
-                    let kslot = self.builder.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        ks.max(1),
-                        align_shift(ka),
-                    ));
-                    let kptr = self.builder.ins().stack_addr(self.ptr_ty, kslot, 0);
-                    let klv = self.values.get(key).copied().ok_or_else(|| {
-                        backend_err(&inst.span, "undefined key in Map op", "ไม่พบ key ใน Map op")
-                    })?;
-                    self.emit_store_ty(kptr, klv, *key_ty, &inst.span)?;
+                    let kptr = self.map_key_slot(*key, *key_ty, &inst.span)?;
                     let f = self
                         .module
                         .declare_func_in_func(self.rt.map_get, self.builder.func);
