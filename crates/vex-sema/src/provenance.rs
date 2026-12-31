@@ -11,6 +11,9 @@ use crate::types::Type;
 const MAX_STEPS: usize = 6;
 const MAX_SKIP: u8 = 6;
 
+/// `held` ที่ยาวกว่านี้ถือว่าไม่รู้ตำแหน่ง
+const MAX_HELD: usize = 4;
+
 /// อายุของหน่วยความจำ: `0` = ของผู้เรียกหรืออยู่ตลอดโปรแกรม, `d + 1` = หมดอายุเมื่อ scope ลำดับ `d` จบ
 ///
 /// ค่าน้อยอยู่นานกว่า
@@ -49,6 +52,12 @@ pub(crate) struct Source {
     pub(crate) reach: Reach,
     /// ชนิดของค่า ใช้แยกฟิลด์ของ struct ออกจาก struct ที่ห่อค่านี้อยู่ (`None` = ไม่รู้)
     ty: Option<Type>,
+    /// ต้องเดินผ่านขั้นใดจากค่านี้จึงจะเจอ เช่น `C { xs: a }` มี `a` ที่ `[Field("xs")]` (ว่าง = ไม่รู้)
+    ///
+    /// ใช้เฉพาะการตรวจ data race (`D-045`) กฎอายุไม่ดูค่านี้
+    held: Vec<Step>,
+    /// พิสูจน์แล้วว่าค่านี้ไม่มีที่มานี้ เก็บไว้ให้กฎอายุซึ่งตรวจหยาบกว่าใช้ต่อ (`D-045`)
+    absent: bool,
 }
 
 /// เซตของที่มาที่เป็นไปได้ทั้งหมดของค่าหนึ่งค่า
@@ -66,6 +75,8 @@ impl Sources {
             memory,
             reach,
             ty,
+            held: Vec::new(),
+            absent: false,
         }]))
     }
 
@@ -103,6 +114,10 @@ impl Sources {
     /// `x[i]`, `*x` เมื่อ `x` มีชนิด `from` และผลมีชนิด `to`
     pub(crate) fn element(self, from: Option<&Type>, to: Option<&Type>) -> Self {
         let read = |mut s: Source| {
+            match s.held.first() {
+                Some(Step::Elem) => drop(s.held.remove(0)),
+                _ => s.held.clear(),
+            }
             if s.skip > 0 {
                 s.skip -= 1;
                 return Some(s);
@@ -120,12 +135,19 @@ impl Sources {
 
     /// `x.name` เมื่อ `x` มีชนิด `from` และผลมีชนิด `to`
     pub(crate) fn field(self, name: &str, from: Option<&Type>, to: Option<&Type>) -> Self {
+        // `a.ptr` ชี้หน่วยความจำก้อนเดียวกับ `a`
+        let is_ptr = name == "ptr" && matches!(from, Some(Type::Slice(_) | Type::Str));
         self.map(|mut s| {
+            s.enter_field(name);
             // ค่าที่ชนิดไม่ตรงกับ `x` คือสิ่งที่เก็บไว้ใน `x` จึงยังเป็นค่าเดิมหลังอ่านฟิลด์
             if s.skip > 0 || s.ty.is_some() && from.is_some() && s.ty.as_ref() != from {
                 return s;
             }
             s.vague |= s.ty.is_none() || from.is_none();
+            if is_ptr {
+                s.ty = to.cloned();
+                return s;
+            }
             s.push(Step::Field(name.to_string()), to)
         })
     }
@@ -133,6 +155,7 @@ impl Sources {
     /// แปลงชนิด pointer: ชนิดเดิมใช้ตามต่อไม่ได้
     pub(crate) fn untyped(self) -> Self {
         self.map(|mut s| {
+            s.held.clear();
             if s.skip == 0 {
                 s.ty = None;
                 s.vague = true;
@@ -157,6 +180,35 @@ impl Sources {
             let skip = usize::from(s.skip) + levels;
             s.vague |= skip > usize::from(MAX_SKIP);
             s.skip = u8::try_from(skip).map_or(MAX_SKIP, |n| n.min(MAX_SKIP));
+            if !s.held.is_empty() {
+                for _ in 0..levels {
+                    s.hold(Step::Elem);
+                }
+            }
+            s
+        })
+    }
+
+    /// ค่าที่ใส่ไว้ในฟิลด์ `name` ของ struct ที่กำลังสร้าง
+    pub(crate) fn in_field(self, name: &str) -> Self {
+        self.map(|mut s| {
+            s.hold(Step::Field(name.to_string()));
+            s
+        })
+    }
+
+    /// ค่าที่ถูกเก็บลงในที่ซึ่งไม่ได้จดว่าเป็นฟิลด์ใด
+    pub(crate) fn unplaced(self) -> Self {
+        self.map(|mut s| {
+            s.held.clear();
+            s
+        })
+    }
+
+    /// คงไว้ให้กฎอายุใช้ แต่ไม่นับว่าชี้หน่วยความจำนี้ตอนตรวจ data race
+    pub(crate) fn absent(self) -> Self {
+        self.map(|mut s| {
+            s.absent = true;
             s
         })
     }
@@ -180,6 +232,7 @@ impl Sources {
             for skip in 0..=s.skip {
                 let mut found = s.clone();
                 found.skip = skip;
+                found.held.clear();
                 if !keep_type {
                     found.vague = true;
                     found.ty = None;
@@ -240,6 +293,49 @@ impl Source {
     /// การจองของฟังก์ชันนี้เอง จึงรู้ทุกอย่างที่ถูกเก็บลงไป
     fn is_allocation(&self) -> bool {
         self.root.starts_with('#')
+    }
+
+    /// `x.name` ของค่าที่จดตำแหน่งไว้
+    fn enter_field(&mut self, name: &str) {
+        // payload ของ `match` และ `?` เช่น `Ok.0` ไม่มีตำแหน่งจดไว้
+        if name.contains('.') {
+            return;
+        }
+        match self.held.first() {
+            Some(Step::Field(at)) if at == name => drop(self.held.remove(0)),
+            Some(Step::Field(_)) => self.absent = true,
+            _ => self.held.clear(),
+        }
+    }
+
+    /// ค่านี้ไปอยู่ใต้ `step`
+    fn hold(&mut self, step: Step) {
+        if self.held.len() < MAX_HELD {
+            self.held.insert(0, step);
+        } else {
+            self.held.clear();
+        }
+    }
+
+    pub(crate) fn is_absent(&self) -> bool {
+        self.absent
+    }
+
+    /// ค่านี้เองหรือสิ่งที่ต้องอ่านผ่านหน่วยความจำอีกชั้น
+    pub(crate) fn is_direct(&self) -> bool {
+        self.skip == 0
+    }
+
+    pub(crate) fn is_vague(&self) -> bool {
+        self.vague
+    }
+
+    pub(crate) fn path(&self) -> &[Step] {
+        &self.path
+    }
+
+    pub(crate) fn ty(&self) -> Option<&Type> {
+        self.ty.as_ref()
     }
 
     /// ต่อ `step` เข้ากับเส้นทาง (หากยาวถึง `MAX_STEPS` จะตั้ง `vague = true` เพื่อให้จบในลูป)

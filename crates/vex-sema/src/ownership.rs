@@ -16,6 +16,8 @@ use crate::provenance::{OS_ARGS, REACH_NONE, Reach, Source, Sources, UNKNOWN};
 use crate::types::{FuncSig, StructInfo, Type, is_place_expr};
 use crate::{BuildProfile, TypeCheckedAst, TypedAst};
 
+mod races;
+
 /// สถานะความเป็นเจ้าของของตัวแปรตาม Control-Flow Move Lattice
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MoveState {
@@ -83,6 +85,8 @@ struct ScopeExclusivity {
     spawn_writes: Vec<ScopeAccess>,
     /// การเขียนของตัวแม่ที่อาจเกิดหลัง `spawn` ซึ่งอยู่ถัดไปในโค้ด (`BUG-036`)
     parent_writes: Vec<ParentWrite>,
+    /// การเข้าถึงหน่วยความจำ ใช้จับชื่ออื่นของข้อมูลเดียวกัน (`D-045`)
+    touches: Vec<races::Touch>,
 }
 
 /// การเข้าถึงตัวแปรหนึ่งครั้งภายใน `@scope`
@@ -92,13 +96,15 @@ struct ScopeAccess {
     span: Span,
     /// ความลึกของ scope ที่ประกาศตัวแปรราก ใช้แยกตัวแปรชื่อซ้ำ
     depth: usize,
+    /// จำนวนลูปที่ครอบการประกาศ ลูปเหล่านั้นสร้างตัวแปรใหม่ทุกรอบ
+    loops: usize,
 }
 
 /// การเขียนที่จะเกิดซ้ำในรอบถัดไปของลูป หรือเกิดตอนจบบล็อกผ่าน `defer`
 #[derive(Debug, Clone)]
 struct ParentWrite {
     access: ScopeAccess,
-    /// ลูปนอกสุดภายใน `@scope` ที่ครอบการเขียนนี้
+    /// ลูปนอกสุดภายใน `@scope` ที่ครอบการเขียนนี้และไม่ได้สร้างตัวแปรใหม่ทุกรอบ
     outer_loop: Option<Span>,
     /// จำนวน scope ขณะลงทะเบียน `defer` ของบล็อกข้างใน `@scope`
     defer_block: Option<usize>,
@@ -205,22 +211,28 @@ pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<
         is_dev: checked.program.profile() == BuildProfile::Dev,
         ensures: Vec::new(),
         diagnostics: Vec::new(),
+        races: races::Races::default(),
     };
 
-    for decl in checked.ast.decls() {
-        if let TopDecl::Func(func) = decl {
-            verifier.check_func(func);
-        }
-    }
+    let funcs: Vec<&FuncDecl> = checked
+        .ast
+        .decls()
+        .iter()
+        .filter_map(|decl| match decl {
+            TopDecl::Func(func) => Some(func),
+            _ => None,
+        })
+        .collect();
+    let mut diagnostics = verifier.check_all(&funcs);
 
-    if verifier.diagnostics.is_empty() {
+    if diagnostics.is_empty() {
         Ok(TypedAst {
             ast: checked.ast,
             program: checked.program,
         })
     } else {
-        crate::dedupe_diagnostics(&mut verifier.diagnostics);
-        Err(verifier.diagnostics)
+        crate::dedupe_diagnostics(&mut diagnostics);
+        Err(diagnostics)
     }
 }
 
@@ -256,6 +268,7 @@ struct OwnershipVerifier {
     /// เงื่อนไข `ensures` ของฟังก์ชันปัจจุบัน ซึ่ง `?` ต้องตรวจด้วย (ว่างเสมอใน `--release`)
     ensures: Vec<Expr>,
     diagnostics: Vec<Diagnostic>,
+    races: races::Races,
 }
 
 impl OwnershipVerifier {
@@ -304,6 +317,7 @@ impl OwnershipVerifier {
         let _ = self.scopes.pop();
         let _ = self.defer_reads.pop();
         let _ = self.defer_moves.pop();
+        self.forget_unreachable(closed);
     }
 
     /// ผูกตัวแปรใหม่ลง scope ปัจจุบันด้วยสถานะ `MoveState::Live`
@@ -494,6 +508,7 @@ impl OwnershipVerifier {
                     // ตรวจ RHS ก่อนเสมอเพื่อให้ `x = use(x)` หลัง `move` ยังถูกจับ E0208
                     self.check_expr(value);
                     self.check_assign_race(target, span);
+                    self.touch_assign(target, value, span);
                     let tainted = self.expr_zero_on_free_tainted(value);
                     let task_meta = self.expr_task_meta(value);
                     let value_sources = self.expr_sources(value);
@@ -534,7 +549,12 @@ impl OwnershipVerifier {
                     return false;
                 }
                 // การกำหนดค่าให้ฟิลด์หรือผ่าน pointer ต้องมี place ต้นทางที่ยัง Live
+                let outer_target = self
+                    .races
+                    .assign_target
+                    .replace((target.span.byte_start, target.span.byte_end));
                 self.check_place_read(target);
+                self.races.assign_target = outer_target;
                 match &value.kind {
                     // ตำแหน่งของ `op=` ถูกหาครั้งเดียวและตรวจไปแล้วข้างบน (`D-038`)
                     ExprKind::Binary { rhs, .. } if *compound => self.check_expr(rhs),
@@ -562,6 +582,7 @@ impl OwnershipVerifier {
                     self.consume_owned(value);
                 }
                 self.check_assign_race(target, span);
+                self.touch_assign(target, value, span);
                 let root = Self::extract_place_path(target).map(|p| p.root);
                 let label = root.clone().unwrap_or_else(|| Self::expr_snippet(target));
                 // ตัดสินจากหน่วยความจำที่เขียนถึงจริง ไม่ใช่จากตัวแปรที่ใช้เขียน (`BUG-028`)
@@ -766,6 +787,7 @@ impl OwnershipVerifier {
                     spawn_reads: Vec::new(),
                     spawn_writes: Vec::new(),
                     parent_writes: Vec::new(),
+                    touches: Vec::new(),
                 });
                 let term = self.check_block(body, false);
                 let _ = self.scope_frames.pop();
@@ -1107,6 +1129,9 @@ impl OwnershipVerifier {
             depth: self
                 .lookup_var(&path.root)
                 .map_or(0, |v| v.declared_scope_depth),
+            loops: self
+                .lookup_var(&path.root)
+                .map_or(0, |v| v.declared_loop_depth),
         }
     }
 
@@ -1121,7 +1146,10 @@ impl OwnershipVerifier {
     /// จำการเขียนไว้ใน `@scope` ชั้นนอกสุด `frames` ชั้น
     fn record_parent_write(&mut self, access: &ScopeAccess, frames: usize) {
         for frame in self.scope_frames.iter_mut().take(frames) {
-            let outer_loop = self.loop_spans.get(frame.loop_depth_at_entry).cloned();
+            let outer_loop = self
+                .loop_spans
+                .get(frame.loop_depth_at_entry.max(access.loops))
+                .cloned();
             // `defer` ของ `@scope` เองทำงานหลังรอทุก task แล้ว
             let defer_block = self.defer_block.filter(|d| *d > frame.scope_depth);
             if outer_loop.is_some() || defer_block.is_some() {
@@ -1170,7 +1198,9 @@ impl OwnershipVerifier {
     fn later_parent_write(&self, access: &ScopeAccess) -> bool {
         // task จบก่อนออกจาก `@scope` ที่ครอบมัน จึงไม่ชนกับรอบถัดไปของลูปข้างนอก
         self.scope_frames.last().is_some_and(|frame| {
-            let current = self.loop_spans.get(frame.loop_depth_at_entry);
+            let current = self
+                .loop_spans
+                .get(frame.loop_depth_at_entry.max(access.loops));
             frame.parent_writes.iter().any(|w| {
                 (w.defer_block.is_some() || (current.is_some() && w.outer_loop.as_ref() == current))
                     && w.access.overlaps(access)
@@ -1225,6 +1255,7 @@ impl OwnershipVerifier {
 
     /// ตรวจ `spawn f(args...)` ใน Stage 2: รันกฎ call ปกติ + กฎ data-race ข้าม `spawn` ใน `@scope`
     fn check_spawn_ownership(&mut self, inner: &Expr, span: &Span) {
+        self.races.saw_spawn = true;
         let prev = self.in_spawn_args;
         self.in_spawn_args = true;
         self.is_spawned_call = true;
@@ -1782,6 +1813,7 @@ impl OwnershipVerifier {
             break_snapshots: Vec::new(),
         });
 
+        let first_touch = self.next_touch();
         let body_term = self.check_block(body, true);
         let body_after = self.scopes.clone();
 
@@ -1806,6 +1838,7 @@ impl OwnershipVerifier {
                 self.check_expr(c);
             }
             self.check_loop_back_edge(&frame.pre_live_outer);
+            self.check_next_iteration(first_touch);
             back_edge_snap = Some(self.scopes.clone());
         }
         self.loop_depth -= 1;
@@ -1949,6 +1982,7 @@ impl OwnershipVerifier {
 
     /// เดินตรวจ ownership, taint และ escape ภายใน expression
     fn check_expr(&mut self, expr: &Expr) {
+        self.touch_read(expr);
         match &expr.kind {
             ExprKind::IntLit(_)
             | ExprKind::UnitLit { .. }
@@ -2113,6 +2147,7 @@ impl OwnershipVerifier {
                 for arg in args {
                     self.check_expr(&arg.expr);
                 }
+                self.touch_opaque_args(args);
                 return;
             }
             let written = matches!(
@@ -2128,6 +2163,10 @@ impl OwnershipVerifier {
             self.suppress_scope_read = prev;
             if let Some(path) = written {
                 self.check_parent_write(&path, &base.span);
+                self.touch_place(base, &base.span);
+                if args.iter().any(|a| self.expr_shares_memory(&a.expr)) {
+                    self.note_rebind(base);
+                }
             }
             self.consume_temporary(base);
             let is_chan_send =
@@ -2464,6 +2503,7 @@ impl OwnershipVerifier {
                 self.check_expr(&arg.expr);
             }
             if sig_opt.is_some_and(|s| s.is_extern) {
+                self.touch_opaque_args(args);
                 for arg in args {
                     self.consume_temporary(&arg.expr);
                 }
@@ -2592,6 +2632,8 @@ impl OwnershipVerifier {
             any_arg_zero_tainted |= self.expr_zero_on_free_tainted(&arg.expr);
         }
 
+        self.touch_call(name, &sig, args, is_spawned);
+
         let args_sources = self.args_sources(args);
 
         // 2.5) Local O(n) Type-Directed (`D-016`): ป้องกัน region escape / ref escape และส่งต่อ taint ผ่านพารามิเตอร์ `inout` หรือ `Channel[T]`
@@ -2708,6 +2750,11 @@ impl OwnershipVerifier {
                 stored.absorb(&picked.clone().nested(1));
                 if !plain {
                     stored.absorb(&picked.clone().nested(2));
+                }
+                let mut picked = picked;
+                if is_inout && !self.may_rebind(name, idx) {
+                    picked = picked.absent();
+                    stored = stored.absent();
                 }
                 self.store_sources(Some(&root), Some(&memory), &picked, any_arg_zero_tainted);
                 let place = self
@@ -3789,7 +3836,8 @@ impl OwnershipVerifier {
                 for f in fields {
                     // `arena_alloc` ได้ชนิดจากฟิลด์ที่รับมัน
                     let decl = info.and_then(|i| i.fields.iter().find(|d| d.name == f.name));
-                    out.absorb(&self.expr_sources(&f.value).typed(decl.map(|d| &d.ty)));
+                    let value = self.expr_sources(&f.value).typed(decl.map(|d| &d.ty));
+                    out.absorb(&value.in_field(&f.name));
                 }
                 out
             }
@@ -3956,6 +4004,7 @@ impl OwnershipVerifier {
         values: &Sources,
         tainted: bool,
     ) {
+        let values = &values.clone().unplaced();
         let Some(memory) = memory.filter(|m| m.iter().next().is_some()) else {
             // เขียนลงตัวแปรเอง หรือผ่านค่าที่ไม่รู้ว่าชี้ที่ใด เช่น pointer จาก C
             let levels = usize::from(memory.is_some());
