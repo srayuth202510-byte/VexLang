@@ -342,7 +342,7 @@ declare void @__vex_os_exit(i32)\n\
 declare i64 @__vex_clock_now_ms()\n\
 declare i32 @__vex_net_tcp_connect(ptr, i64, ptr, ptr)\n\
 declare ptr @__vex_vec_new(i64, i64, i64)\n\
-declare zeroext i8 @__vex_vec_push(ptr, ptr)\n\
+declare zeroext i8 @__vex_vec_grow(ptr)\n\
 declare zeroext i8 @__vex_vec_get(ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_vec_pop(ptr, ptr)\n\
 declare i64 @__vex_vec_len(ptr)\n\
@@ -2461,7 +2461,9 @@ impl FnEmitter<'_, '_> {
         }
     }
 
-    /// `v.push(x)`: เขียนลงที่ว่างตรงๆ และเรียก runtime เมื่อเต็มหรือ `v` ยังไม่ถูกสร้าง
+    /// `v.push(x)`: เมื่อเต็มให้ runtime ขยายที่เก็บก่อน แล้วเขียนลงที่ว่างที่จุดเดียว
+    ///
+    /// runtime ไม่เปลี่ยน `len` LLVM จึงรู้ความยาวหลัง `push` โดยไม่ต้องอ่านใหม่
     fn emit_vec_push(
         &mut self,
         vec: &str,
@@ -2469,15 +2471,15 @@ impl FnEmitter<'_, '_> {
         elem_ty: IrType,
         span: &Span,
     ) -> Result<(), Box<Diagnostic>> {
-        let (size, align) = elem_ty.size_and_align_with(
+        let (size, _) = elem_ty.size_and_align_with(
             self.mod_emit.ir.structs(),
             self.mod_emit.ir.results(),
             self.mod_emit.ir.enums(),
         );
-        let slow_lbl = self.fresh_label("push_slow");
+        let grow_lbl = self.fresh_label("push_grow");
         let done_lbl = self.fresh_label("push_done");
 
-        let len_addr = self.emit_vec_len_addr(vec, &slow_lbl);
+        let len_addr = self.emit_vec_len_addr(vec, &done_lbl);
         let len = self.fresh();
         let _ = writeln!(
             self.body,
@@ -2494,8 +2496,19 @@ impl FnEmitter<'_, '_> {
         let fast_lbl = self.fresh_label("push_fast");
         let _ = writeln!(
             self.body,
-            "  br i1 {full}, label %{slow_lbl}, label %{fast_lbl}"
+            "  br i1 {full}, label %{grow_lbl}, label %{fast_lbl}"
         );
+        self.start_block(&grow_lbl);
+        let failed = self.fresh();
+        let _ = writeln!(
+            self.body,
+            "  {failed} = call zeroext i8 @__vex_vec_grow(ptr {vec})"
+        );
+        let is_failed = self.fresh();
+        let _ = writeln!(self.body, "  {is_failed} = icmp ne i8 {failed}, 0");
+        self.emit_check_i1(&is_failed, "out of memory", "หน่วยความจำไม่พอ", span);
+        let _ = writeln!(self.body, "  br label %{fast_lbl}");
+
         self.start_block(&fast_lbl);
         let slot = self.emit_vec_slot(vec, &len, size);
         let start = self.body.len();
@@ -2509,18 +2522,6 @@ impl FnEmitter<'_, '_> {
         );
         let _ = writeln!(self.body, "  br label %{done_lbl}");
 
-        self.start_block(&slow_lbl);
-        let tmp = self.alloc_raw(size, align);
-        self.emit_store_ty(&tmp, val, elem_ty, span)?;
-        let failed = self.fresh();
-        let _ = writeln!(
-            self.body,
-            "  {failed} = call zeroext i8 @__vex_vec_push(ptr {vec}, ptr {tmp})"
-        );
-        let is_failed = self.fresh();
-        let _ = writeln!(self.body, "  {is_failed} = icmp ne i8 {failed}, 0");
-        self.emit_check_i1(&is_failed, "out of memory", "หน่วยความจำไม่พอ", span);
-        let _ = writeln!(self.body, "  br label %{done_lbl}");
         self.start_block(&done_lbl);
         Ok(())
     }

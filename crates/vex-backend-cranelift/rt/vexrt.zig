@@ -1097,15 +1097,20 @@ export fn __vex_vec_new(cap: u64, size: u64, _: u64) ?*Vec {
     v.live.link();
     return v;
 }
+/// เพิ่มที่เก็บเป็นสองเท่าโดยไม่แตะ `len`; คืน 1 เมื่อหน่วยความจำไม่พอ
+///
+/// `vex-backend-llvm` เรียกเมื่อเต็ม แล้วเขียนสมาชิกเอง
+export fn __vex_vec_grow(v: *Vec) u8 {
+    const cap = std.math.mul(usize, v.cap, 2) catch return 1;
+    v.data = @ptrCast(grow(v.data, cap, v.size) orelse return 1);
+    v.cap = cap;
+    return 0;
+}
 /// คืน 1 เมื่อหน่วยความจำไม่พอ
 export fn __vex_vec_push(vec: ?*Vec, val: ?[*]const u8) u8 {
     const v = vec orelse return 0;
     const src = val orelse return 0;
-    if (v.len == v.cap) {
-        const cap = std.math.mul(usize, v.cap, 2) catch return 1;
-        v.data = @ptrCast(grow(v.data, cap, v.size) orelse return 1);
-        v.cap = cap;
-    }
+    if (v.len == v.cap and __vex_vec_grow(v) != 0) return 1;
     v.len += 1;
     @memcpy(v.at(v.len - 1), src);
     return 0;
