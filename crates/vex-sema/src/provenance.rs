@@ -17,7 +17,7 @@ const MAX_VAGUE_STEPS: usize = 2;
 /// `held` ที่ยาวกว่านี้ถือว่าไม่รู้ตำแหน่ง
 const MAX_HELD: usize = 2;
 
-/// จำนวนที่มาสูงสุดต่อรากเดียวกัน (แยกตาม `absent` และ `skip`) ก่อนยุบเป็นสรุป (`BUG-039`)
+/// จำนวนที่มาสูงสุดต่อรากเดียวกัน (แยกตาม `absent`, `skip` และ `reach`) ก่อนยุบเป็นสรุป (`BUG-039`)
 ///
 /// แยกตาม `skip` เพื่อไม่ให้ `not_memory` หรือ `memory(false)` เสียความแม่นยำเมื่อยุบข้ามชั้น
 const MAX_PER_ROOT: usize = 4;
@@ -124,27 +124,31 @@ impl Sources {
     }
 
     /// จำกัดจำนวนที่มาของแต่ละราก (`BUG-039`): ถ้าเกิน `MAX_PER_ROOT` หรือเคยยุบแล้ว
-    /// ให้รวมเป็นสรุป `vague` ที่ยังคงอายุสั้นสุด ขอบเขตหน่วยความจำกว้างสุด และอายุสั้นสุด
-    /// เพื่อไม่ให้กฎอายุหรือ data race หลุด (`P1`)
+    /// ให้รวมเป็นสรุป `vague` ที่ขอบเขตหน่วยความจำกว้างสุด เพื่อไม่ให้กฎอายุหรือ data race หลุด (`P1`)
+    ///
+    /// ไม่ยุบข้าม `reach` เพราะข้อความจากทุก `@arena` ใช้ราก `#` ร่วมกัน: เก็บอายุสั้นไว้ทำให้การเขียนหลุด
+    /// เก็บอายุยืนไว้ทำให้การพาออกหลุด
     ///
     /// สถานะ `summary` ติดอยู่ถาวรและค่าทุกช่องยุบไปทางเดียว จึง monotone ภายใต้ `absorb`
     /// และลูป fixpoint ของลูป `for` จบเสมอ
     fn compact_set(items: Vec<Source>) -> Self {
         let base = Self::sorted(items);
-        if base.0.len() <= MAX_PER_ROOT {
+        if base.0.len() <= MAX_PER_ROOT && !base.0.iter().any(|s| s.summary) {
             return base;
         }
-        // เรียงตามกุญแจกลุ่ม `(root, absent, skip)` แล้วรวมทีละกลุ่มติดกัน ไม่ต้องสร้าง BTreeMap
+        // เรียงตามกุญแจกลุ่ม `(root, absent, skip, reach)` แล้วรวมทีละกลุ่มติดกัน ไม่ต้องสร้าง BTreeMap
         let mut items = base.0;
-        items.sort_by(|a, b| (&a.root, a.absent, a.skip).cmp(&(&b.root, b.absent, b.skip)));
+        let key = |s: &Source| (s.absent, s.skip, s.reach);
+        items.sort_by(|a, b| (&a.root, key(a)).cmp(&(&b.root, key(b))));
         let mut out = Vec::with_capacity(items.len());
         let mut iter = items.into_iter().peekable();
         while let Some(first) = iter.next() {
-            let key = (first.root.clone(), first.absent, first.skip);
+            let root = first.root.clone();
+            let (absent, skip, reach) = key(&first);
             let mut group = vec![first];
             while iter
                 .peek()
-                .is_some_and(|s| s.root == key.0 && s.absent == key.1 && s.skip == key.2)
+                .is_some_and(|s| s.root == root && key(s) == (absent, skip, reach))
             {
                 if let Some(s) = iter.next() {
                     group.push(s);
@@ -161,15 +165,15 @@ impl Sources {
                 .flatten()
                 .cloned();
             out.push(Source {
-                skip: key.2,
-                root: key.0,
+                skip,
+                root,
                 path: Vec::new(),
                 vague: true,
                 memory: group.iter().any(|s| s.memory),
-                reach: group.iter().map(|s| s.reach).min().unwrap_or(REACH_NONE),
+                reach,
                 ty,
                 held: Vec::new(),
-                absent: key.1,
+                absent,
                 summary: true,
             });
         }
@@ -391,6 +395,7 @@ impl Sources {
         self.0
             .iter()
             .flat_map(|seen| memory.0.iter().filter_map(|m| seen.levels_to(m)))
+            .flatten()
             .collect()
     }
 }
@@ -488,14 +493,20 @@ impl Source {
     }
 
     /// ค่าที่อ่านเจอหลังเขียนลง `target` อยู่ลึกกี่ชั้นเมื่อเริ่มจากค่านี้
-    fn levels_to(&self, target: &Self) -> Option<usize> {
+    ///
+    /// ค่าที่ `vague` อาจอยู่ลึกกว่า `path` ที่จดไว้ จึงอาจเป็น `target` เอง ต้องนับชั้นแรกด้วย
+    /// มิฉะนั้น race หลุดเมื่อเส้นทางถูกตัดหรือยุบ (`BUG-039`)
+    fn levels_to(&self, target: &Self) -> Option<[usize; 2]> {
         if self.root != target.root {
             return None;
         }
         let base = usize::from(self.skip) + 1;
         match target.path.strip_prefix(self.path.as_slice()) {
-            Some(rest) => Some(base + rest.iter().filter(|s| **s == Step::Elem).count()),
-            None if self.vague || target.vague => Some(base),
+            Some(rest) => {
+                let exact = base + rest.iter().filter(|s| **s == Step::Elem).count();
+                Some([if self.vague { base } else { exact }, exact])
+            }
+            None if self.vague || target.vague => Some([base; 2]),
             None => None,
         }
     }

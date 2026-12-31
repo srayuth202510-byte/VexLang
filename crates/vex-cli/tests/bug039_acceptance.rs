@@ -7,8 +7,8 @@ use std::process::{Command, Output};
 struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("vex_bug039_{}", std::process::id()));
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("vex_bug039_{}_{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         must(std::fs::create_dir_all(&dir), "create temp dir");
         Self(dir)
@@ -283,7 +283,7 @@ pub func main() {
 
 #[test]
 fn complex_random_shape_checks_quickly_without_losing_diagnostics() {
-    let dir = TempDir::new();
+    let dir = TempDir::new("quick");
     must(std::fs::write(dir.0.join("a.vex"), SOURCE), "write");
     let start = std::time::Instant::now();
     let out = dir.vex(&["check", "a.vex", "--format=json"]);
@@ -303,4 +303,82 @@ fn complex_random_shape_checks_quickly_without_losing_diagnostics() {
         log.contains("spawned task in this `@scope`"),
         "กฎ data race ของ spawn หายไป: {log}"
     );
+}
+
+/// `v` มีที่มาได้ 8 ทางจึงถูกยุบ แต่ยังต้องเห็นว่า `w[0] = q` ทำให้ `v[0]` เป็น `q`
+const MANY_ALIASES: &str = r#"package main
+use std/io
+type T struct {
+    a [][][]i64
+    b [][][]i64
+    c [][][]i64
+    d [][][]i64
+    e [][][]i64
+    f [][][]i64
+    g [][][]i64
+    h [][][]i64
+}
+func fill(x []i64) i64 {
+    x[0] = 7
+    return 0
+}
+func f(inout t T, move q []i64, n i64) {
+    var w = t.a[0]
+    var v = t.a[0]
+    if n > 0 { v = t.a[0] }
+    if n > 1 { v = t.b[0] }
+    if n > 2 { v = t.c[0] }
+    if n > 3 { v = t.d[0] }
+    if n > 4 { v = t.e[0] }
+    if n > 5 { v = t.f[0] }
+    if n > 6 { v = t.g[0] }
+    if n > 7 { v = t.h[0] }
+    w[0] = q
+    var z = v[0]
+    @scope {
+        spawn fill(q)
+        z[0] = 1
+    }
+}
+func main() { }
+"#;
+
+/// ข้อความจาก `@arena` สองชั้นอยู่ใน struct เดียวกัน ต้องไม่ยุบอายุสั้นรวมกับอายุยาว
+const MIXED_LIFETIMES: &str = r#"package main
+use std/io
+type S struct {
+    a str
+    b str
+    c str
+    d str
+    e str
+}
+func main() {
+    @arena(1KB) {
+        var x = arena_str("outer")
+        var out = S { a: x, b: x, c: x, d: x, e: x }
+        @arena(1KB) {
+            var y = arena_str("inner")
+            var u = S { a: y, b: x, c: x, d: x, e: x }
+            out = u
+        }
+        io.println(out.a)
+    }
+}
+"#;
+
+#[test]
+fn summaries_keep_races_and_short_lifetimes() {
+    let dir = TempDir::new("summary");
+    for (code, src) in [("E0204", MANY_ALIASES), ("E0209", MIXED_LIFETIMES)] {
+        must(std::fs::write(dir.0.join("a.vex"), src), "write");
+        let out = dir.vex(&["check", "a.vex"]);
+        let log = text(&out.stdout) + &text(&out.stderr);
+        assert_eq!(
+            log.matches(&format!("error[{code}]")).count(),
+            1,
+            "{src}\n=> {log}"
+        );
+        assert_eq!(log.matches("error[").count(), 1, "{src}\n=> {log}");
+    }
 }
