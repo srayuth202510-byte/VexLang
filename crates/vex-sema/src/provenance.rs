@@ -11,8 +11,11 @@ use crate::types::Type;
 const MAX_STEPS: usize = 6;
 const MAX_SKIP: u8 = 6;
 
+/// ค่าที่อาจเป็นส่วนใดก็ได้ของเส้นทาง จำแค่ช่วงต้นก็พอ
+const MAX_VAGUE_STEPS: usize = 2;
+
 /// `held` ที่ยาวกว่านี้ถือว่าไม่รู้ตำแหน่ง
-const MAX_HELD: usize = 4;
+const MAX_HELD: usize = 2;
 
 /// อายุของหน่วยความจำ: `0` = ของผู้เรียกหรืออยู่ตลอดโปรแกรม, `d + 1` = หมดอายุเมื่อ scope ลำดับ `d` จบ
 ///
@@ -27,6 +30,9 @@ pub(crate) const UNKNOWN: &str = "memory of unknown origin";
 
 /// รากของ `os.args()` ซึ่งเป็นอาร์เรย์ชุดเดียวตลอดโปรแกรม
 pub(crate) const OS_ARGS: &str = "os.args()";
+
+/// หน้าชื่อรากของค่าที่ได้จาก `recv` ซึ่งเป็นของผู้รับคนเดียว (`D-046`)
+pub(crate) const RECEIVED: &str = "@recv:";
 
 /// ขั้นตอนการเดินเข้าสู่ตำแหน่งย่อยจากราก (`x[i]` / `*x` หรือ `x.field`)
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,8 +97,8 @@ impl Sources {
     }
 
     /// แปลงทุกรายการ `Source` ในเซตด้วยฟังก์ชัน `f`
-    fn map(self, f: impl FnMut(Source) -> Source) -> Self {
-        Self(self.0.into_iter().map(f).collect())
+    fn map(self, mut f: impl FnMut(Source) -> Source) -> Self {
+        Self(self.0.into_iter().map(|s| f(s).compact()).collect())
     }
 
     /// คืน iterator ไล่ดูทุกรายการ `Source` ในเซต
@@ -130,7 +136,13 @@ impl Sources {
             s.vague |= !known;
             Some(s.push(Step::Elem, to))
         };
-        Self(self.0.into_iter().filter_map(read).collect())
+        Self(
+            self.0
+                .into_iter()
+                .filter_map(read)
+                .map(Source::compact)
+                .collect(),
+        )
     }
 
     /// `x.name` เมื่อ `x` มีชนิด `from` และผลมีชนิด `to`
@@ -205,10 +217,18 @@ impl Sources {
         })
     }
 
+    /// ค่าที่ `recv` คืน: การตรวจ data race เห็นเป็นก้อนใหม่ ส่วนกฎอายุยังเห็นที่มาเดิม
+    pub(crate) fn received(self, at: usize, ty: Option<Type>) -> Self {
+        let mut out = self.absent();
+        out.absorb(&Self::root(&format!("{RECEIVED}{at}"), ty, false, 0));
+        out
+    }
+
     /// คงไว้ให้กฎอายุใช้ แต่ไม่นับว่าชี้หน่วยความจำนี้ตอนตรวจ data race
     pub(crate) fn absent(self) -> Self {
         self.map(|mut s| {
             s.absent = true;
+            s.held.clear();
             s
         })
     }
@@ -237,7 +257,7 @@ impl Sources {
                     found.vague = true;
                     found.ty = None;
                 }
-                let _ = out.0.insert(found);
+                let _ = out.0.insert(found.compact());
             }
         }
         out
@@ -270,12 +290,16 @@ impl Sources {
     pub(crate) fn escaping(&self, target: Reach) -> impl Iterator<Item = &Source> {
         self.0
             .iter()
-            .filter(move |s| s.reach > target || s.root == UNKNOWN)
+            .filter(move |s| s.has_reach() && (s.reach > target || s.root == UNKNOWN))
     }
 
     /// อายุที่ยืนที่สุดในบรรดาหน่วยความจำเหล่านี้
     pub(crate) fn reach(&self) -> Option<Reach> {
-        self.0.iter().map(|s| s.reach).min()
+        self.0
+            .iter()
+            .filter(|s| s.has_reach())
+            .map(|s| s.reach)
+            .min()
     }
 
     /// `values` ถูกเขียนลงใน `memory` แล้ว: ค่านี้มองเห็น `values` ที่ความลึกใดบ้าง
@@ -295,6 +319,21 @@ impl Source {
         self.root.starts_with('#')
     }
 
+    /// ทิ้งเส้นทางที่ไม่ได้บอกอะไรแล้ว ไม่เช่นนั้นลูปที่สลับ struct กับ slice ทำให้เซตโตเป็นเท่าตัวทุกชั้น
+    ///
+    /// ของที่ฟังก์ชันนี้จองเองแยกด้วยรากก็พอเมื่อไม่รู้ตำแหน่งแน่ชัด และทุกชั้นที่เก็บลงไปมีรายการของตัวเอง
+    fn compact(mut self) -> Self {
+        if self.vague {
+            let keep = if self.is_allocation() {
+                0
+            } else {
+                MAX_VAGUE_STEPS
+            };
+            self.path.truncate(keep);
+        }
+        self
+    }
+
     /// `x.name` ของค่าที่จดตำแหน่งไว้
     fn enter_field(&mut self, name: &str) {
         // payload ของ `match` และ `?` เช่น `Ok.0` ไม่มีตำแหน่งจดไว้
@@ -303,18 +342,29 @@ impl Source {
         }
         match self.held.first() {
             Some(Step::Field(at)) if at == name => drop(self.held.remove(0)),
-            Some(Step::Field(_)) => self.absent = true,
+            Some(Step::Field(_)) => {
+                self.absent = true;
+                self.held.clear();
+            }
             _ => self.held.clear(),
         }
     }
 
     /// ค่านี้ไปอยู่ใต้ `step`
     fn hold(&mut self, step: Step) {
+        if self.absent {
+            return;
+        }
         if self.held.len() < MAX_HELD {
             self.held.insert(0, step);
         } else {
             self.held.clear();
         }
+    }
+
+    /// รากของค่าจาก `recv` มีไว้ตรวจ data race เท่านั้น อายุดูจากที่มาเดิมซึ่งอยู่ในเซตเดียวกัน
+    fn has_reach(&self) -> bool {
+        !self.root.starts_with(RECEIVED)
     }
 
     pub(crate) fn is_absent(&self) -> bool {

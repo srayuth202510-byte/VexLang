@@ -3,6 +3,8 @@
 //! กฎชื่อใน `ownership.rs` (`BUG-036`) รายงานกรณีที่ชื่อซ้อนทับกันไปแล้ว ที่นี่จึงรายงานเฉพาะ
 //! สิ่งที่กฎนั้นมองไม่เห็น: ชื่ออื่นของข้อมูลเดิม และฟังก์ชันที่แก้ slice โดยไม่ประกาศ `inout`
 //!
+//! ข้อมูลที่ส่งเข้า `Channel` ถือว่าผู้รับกำลังเขียนอยู่ จึงใช้ผ่านชื่ออื่นต่อไม่ได้ (`D-046`)
+//!
 //! แต่ละฟังก์ชันสรุปเป็น [`Effects`] แล้วตรวจผู้เรียกซ้ำจนสรุปไม่เปลี่ยน ทำเฉพาะโปรแกรมที่มี `spawn`
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use vex_diag::{Diagnostic, Span, SuggestedEdit};
 use vex_parser::{CallArg, Expr, ExprKind, FuncDecl, ParamMode, UnaryOp};
 
-use super::{ArgAccess, OwnershipVerifier, ScopeAccess};
+use super::{ArgAccess, MoveState, OwnershipVerifier, ScopeAccess};
 use crate::provenance::{OS_ARGS, Sources, Step, UNKNOWN};
 use crate::types::{FuncSig, Type};
 
@@ -46,9 +48,28 @@ struct Effects {
     rebinds: BTreeSet<usize>,
     /// คู่ที่ต้องไม่ใช่หน่วยความจำก้อนเดียวกัน เพราะฟังก์ชันใช้พร้อมกันคนละ task
     distinct: BTreeSet<(ParamCell, ParamCell)>,
+    /// สิ่งที่ส่งเข้า `Channel` ซึ่งผู้รับอาจใช้อยู่แม้ฟังก์ชันนี้จบแล้ว
+    sends: BTreeSet<ParamCell>,
 }
 
-/// การเข้าถึงหนึ่งครั้งภายใน `@scope`
+/// ข้อมูลที่ส่งเข้า `Channel` แล้ว
+#[derive(Debug, Clone)]
+struct Sent {
+    /// คืนให้ใช้ได้เมื่อ scope ลำดับนี้จบ; `0` = ไม่คืนจนจบฟังก์ชัน
+    until: usize,
+    /// ชื่อและ scope ของ `ch`
+    channel: Option<(String, usize)>,
+}
+
+/// การเข้าถึงภายใน `@scope` หนึ่งบล็อก หรือทั้งฟังก์ชัน (ตัวแรกเสมอ)
+#[derive(Debug, Clone, Default)]
+pub(super) struct Frame {
+    scope_depth: usize,
+    loop_depth_at_entry: usize,
+    touches: Vec<Touch>,
+}
+
+/// การเข้าถึงหนึ่งครั้ง
 #[derive(Debug, Clone)]
 pub(super) struct Touch {
     cells: Vec<Cell>,
@@ -61,6 +82,9 @@ pub(super) struct Touch {
     names: Vec<ScopeAccess>,
     name_write: bool,
     is_task: bool,
+    sent: Option<Sent>,
+    /// `move` ตัวแปรที่ประกาศในลูปชั้นนี้ การใช้ชื่อเดิมต่อเป็น `E0208` อยู่แล้ว
+    moved: Option<usize>,
     /// ลำดับการเกิดในโค้ด
     seq: usize,
     /// อยู่ใน `defer` ของบล็อกข้างใน `@scope` ซึ่งยังไม่จบ
@@ -78,6 +102,7 @@ pub(super) struct Races {
     current_name: String,
     current: Effects,
     param_names: Vec<String>,
+    frames: Vec<Frame>,
     /// ลำดับของการเข้าถึงล่าสุด; `0` คือยังไม่ได้จดไว้
     last_seq: usize,
     /// เป้าหมายของ `=` ที่กำลังตรวจ ซึ่งนับเป็นการเขียนแทนการอ่าน
@@ -94,7 +119,7 @@ enum Overlap {
 
 impl Cell {
     fn is_param(&self) -> bool {
-        !self.root.starts_with(['#', '&']) && self.root != OS_ARGS && self.root != UNKNOWN
+        !self.root.starts_with(['#', '&', '@']) && self.root != OS_ARGS && self.root != UNKNOWN
     }
 
     fn overlap(&self, other: &Self) -> Overlap {
@@ -143,13 +168,41 @@ impl Cell {
 }
 
 impl Touch {
-    /// กฎชื่อตรวจคู่นี้ไปแล้ว
+    /// กฎชื่อตรวจคู่นี้ไปแล้ว (`self` มาทีหลัง)
     fn covered_by_names(&self, other: &Self) -> bool {
-        (self.name_write || other.name_write)
+        // หลัง `move` กฎชื่อไม่จำอะไรไว้ ตัวแปรเดิมอาจได้ค่าใหม่ที่ชี้ข้อมูลเดิม
+        other.moved.is_none()
+            && (self.name_write || other.name_write)
             && self
                 .names
                 .iter()
                 .any(|a| other.names.iter().any(|b| a.overlaps(b)))
+    }
+}
+
+impl Races {
+    pub(super) fn start_function(&mut self) {
+        self.frames = vec![Frame::default()];
+    }
+
+    pub(super) fn open_frame(&mut self, scope_depth: usize, loop_depth_at_entry: usize) {
+        self.frames.push(Frame {
+            scope_depth,
+            loop_depth_at_entry,
+            touches: Vec::new(),
+        });
+    }
+
+    pub(super) fn close_frame(&mut self) {
+        let _ = self.frames.pop();
+    }
+
+    pub(super) fn save_frames(&self) -> Vec<Frame> {
+        self.frames.clone()
+    }
+
+    pub(super) fn restore_frames(&mut self, saved: &[Frame]) {
+        self.frames = saved.to_vec();
     }
 }
 
@@ -423,7 +476,14 @@ impl OwnershipVerifier {
         }
     }
 
-    fn touch(&self, cells: Vec<Cell>, write: bool, expr: &Expr, span: &Span) -> Touch {
+    fn touch(&self, mut cells: Vec<Cell>, write: bool, expr: &Expr, span: &Span) -> Touch {
+        // ใช้ตัวแปรที่ `move` ไปแล้วรายงานเป็น `E0208` อยู่แล้ว
+        if Self::extract_place_path(expr)
+            .and_then(|p| self.lookup_var(&p.root))
+            .is_some_and(|v| v.state != MoveState::Live)
+        {
+            cells.clear();
+        }
         Touch {
             cells,
             write,
@@ -436,6 +496,8 @@ impl OwnershipVerifier {
                 .collect(),
             name_write: write,
             is_task: false,
+            sent: None,
+            moved: None,
             seq: 0,
             defer_block: None,
         }
@@ -452,17 +514,20 @@ impl OwnershipVerifier {
                 .collect();
             self.races.current.writes.extend(written);
         }
-        if self.scope_frames.is_empty() || touch.cells.is_empty() {
-            return false;
+        if touch.cells.is_empty() {
+            return quiet;
         }
-        let mut frames = std::mem::take(&mut self.scope_frames);
+        let mut frames = std::mem::take(&mut self.races.frames);
         let last = frames.len() - 1;
         let mut reported = quiet;
         for (i, frame) in frames.iter().enumerate().rev() {
             for old in &frame.touches {
-                // `defer` ของบล็อกข้างในทำงานก่อนรอ task
-                let concurrent =
-                    old.is_task || (touch.is_task && i == last && old.defer_block.is_some());
+                // `defer` ของบล็อกข้างในทำงานก่อนรอ task หรือก่อนได้ข้อมูลที่ส่งไปคืน
+                let concurrent = old.is_task
+                    || match &touch.sent {
+                        Some(sent) => i == 0 && old.defer_block.is_some_and(|d| d > sent.until),
+                        None => touch.is_task && i == last && old.defer_block.is_some(),
+                    };
                 if concurrent && self.touches_conflict(&touch, old) && !reported {
                     self.report_race(&touch, old);
                     reported = true;
@@ -473,15 +538,22 @@ impl OwnershipVerifier {
         touch.seq = self.races.last_seq;
         for (i, frame) in frames.iter_mut().enumerate() {
             let mut kept = touch.clone();
-            // `@scope` ชั้นนอกเห็น task นี้เป็นส่วนหนึ่งของตัวแม่
-            kept.is_task &= i == last;
+            if touch.sent.is_some() {
+                // ผู้รับอาจอยู่ใน `@scope` ชั้นใดก็ได้
+                if i > 0 {
+                    break;
+                }
+            } else {
+                // `@scope` ชั้นนอกเห็น task นี้เป็นส่วนหนึ่งของตัวแม่
+                kept.is_task &= i == last;
+            }
             kept.defer_block = self.defer_block.filter(|d| *d > frame.scope_depth);
             let repeats = self.loop_depth > frame.loop_depth_at_entry;
             if kept.is_task || repeats || kept.defer_block.is_some() {
                 frame.touches.push(kept);
             }
         }
-        self.scope_frames = frames;
+        self.races.frames = frames;
         reported
     }
 
@@ -503,6 +575,15 @@ impl OwnershipVerifier {
                     "data race: every loop iteration spawns a task that writes the memory of `{a}`"
                 ),
                 format!("เกิด data race: ทุกรอบของลูป `spawn` task ที่เขียนหน่วยความจำของ `{a}`"),
+            )
+        } else if old.sent.is_some() {
+            (
+                format!(
+                    "data race: `{a}` may share memory with `{b}`, which was sent to a `Channel` and may be in use by its receiver"
+                ),
+                format!(
+                    "เกิด data race: `{a}` อาจใช้หน่วยความจำเดียวกับ `{b}` ซึ่งส่งเข้า `Channel` ไปแล้ว ผู้รับอาจกำลังใช้อยู่"
+                ),
             )
         } else if a == b {
             (
@@ -553,7 +634,7 @@ impl OwnershipVerifier {
 
     /// อ่านหน่วยความจำด้วย `b[i]`, `*p` หรือ `p.x` หรืออ่านพารามิเตอร์ `inout`
     pub(super) fn touch_read(&mut self, expr: &Expr) {
-        if !self.races.enabled || self.scope_frames.is_empty() {
+        if !self.races.enabled {
             return;
         }
         if self.races.assign_target == Some((expr.span.byte_start, expr.span.byte_end)) {
@@ -651,6 +732,7 @@ impl OwnershipVerifier {
         self.check_distinct(name, sig, args, &effects);
 
         let mut touches = Vec::new();
+        let mut sends = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             let mut accesses: Vec<ArgAccess> = Vec::new();
             self.collect_access_paths(&arg.expr, i, arg.mode, &mut accesses);
@@ -660,6 +742,7 @@ impl OwnershipVerifier {
                 .map(|a| self.scope_access(&a.path, &a.span))
                 .collect();
             read.name_write = arg.mode != ParamMode::Let;
+            read.moved = self.moved_loops(arg);
             read.is_task = is_task;
             let mut write = read.clone();
             write.write = true;
@@ -670,6 +753,19 @@ impl OwnershipVerifier {
                 .filter(|w| w.param == i)
                 .flat_map(|w| self.arg_cells(sig, args, w))
                 .collect();
+            let sent: Vec<Cell> = effects
+                .sends
+                .iter()
+                .filter(|s| s.param == i)
+                .flat_map(|s| self.arg_cells(sig, args, s))
+                .collect();
+            if !sent.is_empty() {
+                let mut touch = write.clone();
+                touch.cells = sent;
+                touch.is_task = true;
+                touch.sent = Some(self.sent_through(args));
+                sends.push((touch, i));
+            }
             touches.push([write, read]);
             if effects.rebinds.contains(&i) {
                 self.note_rebind(&arg.expr);
@@ -677,26 +773,176 @@ impl OwnershipVerifier {
         }
         // อาร์กิวเมนต์ของการเรียกเดียวกันไม่ทำงานพร้อมกัน จึงเทียบกับของเดิมก่อนแล้วค่อยจำ
         let known = self.next_touch();
-        for [write, read] in touches {
-            let reported = self.add_call_touch(write, known, false);
-            let _ = self.add_call_touch(read, known, reported);
+        let mut reported = vec![false; args.len()];
+        for (i, [write, read]) in touches.into_iter().enumerate() {
+            let wrote = self.add_call_touch(write, known, false);
+            reported[i] = self.add_call_touch(read, known, wrote);
+        }
+        for (touch, i) in sends {
+            self.add_sent(touch, &args[i], known, reported[i]);
         }
     }
 
     /// เพิ่ม `touch` โดยไม่เทียบกับอาร์กิวเมนต์อื่นของการเรียกเดียวกัน (ลำดับตั้งแต่ `known`)
     fn add_call_touch(&mut self, touch: Touch, known: usize, quiet: bool) -> bool {
         let mut siblings = Vec::new();
-        for frame in &mut self.scope_frames {
+        for frame in &mut self.races.frames {
             let at = frame.touches.partition_point(|t| t.seq < known);
             siblings.push(frame.touches.split_off(at));
         }
         let reported = self.add_touch(touch, quiet);
-        for (frame, mut own) in self.scope_frames.iter_mut().zip(siblings) {
+        for (frame, mut own) in self.races.frames.iter_mut().zip(siblings) {
             let at = frame.touches.partition_point(|t| t.seq < known);
             own.append(&mut frame.touches.split_off(at));
             frame.touches.append(&mut own);
         }
         reported
+    }
+
+    fn moved_loops(&self, arg: &CallArg) -> Option<usize> {
+        let ExprKind::Ident(name) = &arg.expr.kind else {
+            return None;
+        };
+        let var = self
+            .lookup_var(name)
+            .filter(|_| arg.mode == ParamMode::Move)?;
+        Some(var.declared_loop_depth)
+    }
+
+    /// `ch.send(move v)`
+    pub(super) fn touch_send(&mut self, channel: &Expr, arg: &CallArg) {
+        if !self.races.enabled {
+            return;
+        }
+        let mut touch = self.touch(self.value_cells(&arg.expr), true, &arg.expr, &arg.span);
+        touch.moved = self.moved_loops(arg);
+        touch.is_task = true;
+        touch.sent = Some(self.sent_to(channel));
+        let known = self.next_touch();
+        self.add_sent(touch, arg, known, false);
+    }
+
+    /// ผู้รับจาก `channel` ใช้ข้อมูลได้ถึงเมื่อใด
+    fn sent_to(&self, channel: &Expr) -> Sent {
+        let forever = Sent {
+            until: 0,
+            channel: None,
+        };
+        let ExprKind::Ident(name) = &channel.kind else {
+            return forever;
+        };
+        let Some(var) = self.lookup_var(name) else {
+            return forever;
+        };
+        if self.params.contains_key(name) && var.declared_scope_depth == 0 || var.is_match_payload {
+            return forever;
+        }
+        // task ที่ถือ `ch` จบเมื่อ `@scope` ที่ครอบการประกาศจบ แม้บล็อกของ `ch` จะจบก่อน
+        let block = var.declared_scope_depth + 1;
+        let joined = self
+            .races
+            .frames
+            .iter()
+            .skip(1)
+            .map(|f| f.scope_depth)
+            .rfind(|d| *d <= block);
+        Sent {
+            until: joined.unwrap_or(block),
+            channel: Some((name.clone(), var.declared_scope_depth)),
+        }
+    }
+
+    /// ฟังก์ชันที่ถูกเรียกอาจส่งเข้า `Channel` ใดก็ได้ในอาร์กิวเมนต์
+    fn sent_through(&self, args: &[CallArg]) -> Sent {
+        let mut out: Option<Sent> = None;
+        for arg in args {
+            let ty = self.infer_expr_type(&arg.expr);
+            if ty.as_ref().is_some_and(|t| !self.type_contains_channel(t)) {
+                continue;
+            }
+            let sent = self.sent_to(&arg.expr);
+            if out.as_ref().is_none_or(|o| sent.until < o.until) {
+                out = Some(sent);
+            }
+        }
+        out.unwrap_or(Sent {
+            until: 0,
+            channel: None,
+        })
+    }
+
+    /// จดว่าส่งข้อมูลไปแล้ว และห้ามส่งของที่ผู้เรียกยังถืออยู่
+    fn add_sent(&mut self, touch: Touch, arg: &CallArg, known: usize, quiet: bool) {
+        let mut borrowed = None;
+        for cell in &touch.cells {
+            let Some(param) = self.param_cell(cell) else {
+                continue;
+            };
+            let name = &cell.root;
+            if self
+                .params
+                .get(name)
+                .is_some_and(|p| p.mode != ParamMode::Move)
+            {
+                borrowed = Some(name.clone());
+            } else {
+                let _ = self.races.current.sends.insert(param);
+            }
+        }
+        // `ch.send(move x)` ตรงๆ รายงานตาม `D-017` ไปแล้ว
+        let reported = matches!(&arg.expr.kind, ExprKind::Ident(n)
+            if self.lookup_var(n).is_some_and(|v| v.is_inout_param
+                || v.is_let_param && v.ty.as_ref().is_none_or(|t| !t.is_copy(&self.structs))));
+        if let Some(name) = borrowed.filter(|_| !reported)
+            && let Some(param) = self.params.get(&name)
+        {
+            let mut insert_at = param.span.clone();
+            insert_at.byte_end = insert_at.byte_start;
+            let text = touch.text.clone();
+            self.emit_with_edit(
+                "E0204",
+                "cannot_send_borrowed_param",
+                touch.span.clone(),
+                format!(
+                    "`{text}` points to memory of parameter `{name}`, which the caller still owns; sending it to a `Channel` requires `move {name}`"
+                ),
+                format!(
+                    "`{text}` ชี้ข้อมูลของพารามิเตอร์ `{name}` ซึ่งผู้เรียกยังเป็นเจ้าของ จะส่งเข้า `Channel` ได้ต้องประกาศ `move {name}`"
+                ),
+                SuggestedEdit {
+                    span: insert_at,
+                    replacement: "move ".to_string(),
+                    description: format!("ประกาศ `move {name}` ในหัวฟังก์ชัน และส่ง `move` ที่จุดเรียก"),
+                },
+            );
+        }
+        let _ = self.add_call_touch(touch, known, quiet);
+    }
+
+    /// ก่อน scope ลำดับ `closed` จบ: ผู้รับทุกตัวจบแล้วจึงใช้ข้อมูลที่ส่งไปได้อีก
+    pub(super) fn release_sent(&mut self, closed: usize) {
+        let Some(mut frame) = self.races.frames.first_mut().map(std::mem::take) else {
+            return;
+        };
+        frame.touches.retain_mut(|t| {
+            let Some(sent) = &mut t.sent else {
+                return true;
+            };
+            // `ch` ถูกย้ายออกไปแล้ว จึงไม่รู้ว่าผู้รับจบเมื่อใด
+            let left = sent.channel.as_ref().is_some_and(|(name, depth)| {
+                depth + 1 == closed
+                    && self
+                        .scopes
+                        .get(*depth)
+                        .and_then(|s| s.get(name))
+                        .is_none_or(|v| v.state != MoveState::Live)
+            });
+            if left {
+                sent.until = 0;
+            }
+            sent.until != closed
+        });
+        self.races.frames[0] = frame;
     }
 
     /// ฟังก์ชันใช้สองพารามิเตอร์คนละ task จึงส่งหน่วยความจำก้อนเดียวกันมาไม่ได้
@@ -746,7 +992,7 @@ impl OwnershipVerifier {
 
     /// จบ scope: ลืมการจองที่ไม่มีตัวแปรใดเข้าถึงได้แล้ว รอบถัดไปของลูปจึงได้ก้อนใหม่
     pub(super) fn forget_unreachable(&mut self, closed: usize) {
-        if self.scope_frames.iter().all(|f| f.touches.is_empty()) {
+        if self.races.frames.iter().all(|f| f.touches.is_empty()) {
             return;
         }
         let mut live: BTreeSet<&str> = BTreeSet::new();
@@ -755,19 +1001,21 @@ impl OwnershipVerifier {
             .iter()
             .flat_map(|f| f.continue_snapshots.iter().chain(&f.break_snapshots));
         for scopes in snapshots.chain([&self.scopes]) {
-            for var in scopes.iter().flat_map(BTreeMap::values) {
+            // สิ่งที่อยู่ใน `Channel` กลับมาได้ทาง `recv` ซึ่งนับเป็นก้อนใหม่
+            let holds = |v: &&super::OwnVar| !matches!(v.ty, Some(Type::Channel(_)));
+            for var in scopes.iter().flat_map(BTreeMap::values).filter(holds) {
                 for s in var.sources.iter().chain(
                     var.task_join_sources
                         .iter()
                         .flat_map(crate::provenance::Sources::iter),
                 ) {
-                    if s.root.starts_with('#') && !s.is_absent() {
+                    if s.root.starts_with(['#', '@']) && !s.is_absent() {
                         let _ = live.insert(&s.root);
                     }
                 }
             }
         }
-        for frame in &mut self.scope_frames {
+        for frame in &mut self.races.frames {
             frame.touches.retain_mut(|t| {
                 t.names.retain(|n| n.depth + 1 < closed);
                 if t.defer_block == Some(closed) {
@@ -778,7 +1026,7 @@ impl OwnershipVerifier {
                         let depth = var.split_once(':').and_then(|(d, _)| d.parse().ok());
                         return depth.is_none_or(|d: usize| d + 1 < closed);
                     }
-                    !c.root.starts_with('#') || live.contains(c.root.as_str())
+                    !c.root.starts_with(['#', '@']) || live.contains(c.root.as_str())
                 });
                 !t.cells.is_empty()
             });
@@ -795,12 +1043,14 @@ impl OwnershipVerifier {
             return;
         }
         let mut pairs = Vec::new();
-        for frame in &self.scope_frames {
+        for frame in &self.races.frames {
             if frame.loop_depth_at_entry >= self.loop_depth {
                 continue;
             }
             let body: Vec<&Touch> = frame.touches.iter().filter(|t| t.seq >= start).collect();
-            for task in body.iter().filter(|t| t.is_task) {
+            // `move` ตัวแปรนอกลูปทุกรอบเป็น `E0208` อยู่แล้ว
+            let again = |t: &&&Touch| t.is_task && t.moved.is_none_or(|l| l >= self.loop_depth);
+            for task in body.iter().filter(again) {
                 for other in &body {
                     if other.seq == task.seq || (!other.is_task && other.seq < task.seq) {
                         pairs.push(((*task).clone(), (*other).clone()));

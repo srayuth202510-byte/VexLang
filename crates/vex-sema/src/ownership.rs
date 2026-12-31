@@ -85,8 +85,6 @@ struct ScopeExclusivity {
     spawn_writes: Vec<ScopeAccess>,
     /// การเขียนของตัวแม่ที่อาจเกิดหลัง `spawn` ซึ่งอยู่ถัดไปในโค้ด (`BUG-036`)
     parent_writes: Vec<ParentWrite>,
-    /// การเข้าถึงหน่วยความจำ ใช้จับชื่ออื่นของข้อมูลเดียวกัน (`D-045`)
-    touches: Vec<races::Touch>,
 }
 
 /// การเข้าถึงตัวแปรหนึ่งครั้งภายใน `@scope`
@@ -314,6 +312,7 @@ impl OwnershipVerifier {
                 w.access.depth + 1 < closed && (w.outer_loop.is_some() || w.defer_block.is_some())
             });
         }
+        self.release_sent(closed);
         let _ = self.scopes.pop();
         let _ = self.defer_reads.pop();
         let _ = self.defer_moves.pop();
@@ -385,6 +384,7 @@ impl OwnershipVerifier {
         self.match_sources.clear();
         self.params.clear();
         self.ensures.clear();
+        self.races.start_function();
         if self.is_dev {
             let ensures = func
                 .contracts
@@ -787,10 +787,11 @@ impl OwnershipVerifier {
                     spawn_reads: Vec::new(),
                     spawn_writes: Vec::new(),
                     parent_writes: Vec::new(),
-                    touches: Vec::new(),
                 });
+                self.races.open_frame(scope_depth, self.loop_depth);
                 let term = self.check_block(body, false);
                 let _ = self.scope_frames.pop();
+                self.races.close_frame();
                 if !term {
                     let top_idx = self.defer_reads.len().saturating_sub(1);
                     self.check_defer_reads_down_to(top_idx);
@@ -1768,6 +1769,7 @@ impl OwnershipVerifier {
         let diagnostics_before = self.diagnostics.len();
         let region_before = self.next_region_id;
         let scope_frames_before = self.scope_frames.clone();
+        let race_frames_before = self.races.save_frames();
         let mut entry = pre_entry.clone();
         let (mut exit_snaps, back_edge_snap) = loop {
             let (exits, back_edge) = self.check_loop_body(cond, post, body, loop_span);
@@ -1780,6 +1782,7 @@ impl OwnershipVerifier {
             self.diagnostics.truncate(diagnostics_before);
             self.next_region_id = region_before;
             self.scope_frames.clone_from(&scope_frames_before);
+            self.races.restore_frames(&race_frames_before);
             self.scopes.clone_from(&entry);
         };
 
@@ -2270,6 +2273,7 @@ impl OwnershipVerifier {
                     {
                         self.check_scope_parent_access(&path, true, &arg.span);
                     }
+                    self.touch_send(base, arg);
                 }
                 let mut emitted_task_escape = false;
                 let chan_has_task = match self.infer_expr_type(base) {
@@ -3874,6 +3878,10 @@ impl OwnershipVerifier {
                 // ข้อความที่ std คืนอยู่ตลอดโปรแกรม
                 (Some(_), _) => Sources::default(),
                 (None, "must") => self.args_sources(args),
+                (None, "recv") if matches!(self.infer_expr_type(base), Some(Type::Channel(_))) => {
+                    self.element_sources(base, call)
+                        .received(call.span.byte_start, self.infer_expr_type(call))
+                }
                 (None, _) => self.element_sources(base, call),
             },
             _ => Sources::unknown(),
