@@ -2232,3 +2232,60 @@ export fn __vex_chan_close(chan: ?*Channel) void {
 export fn __vex_chan_free(chan: ?*Channel) void {
     if (chan) |ch| Channel.destroy(&ch.live);
 }
+
+// --- เทสต์ (`zig test`; เรียกจาก `tests/runtime_zig.rs`) ---
+
+/// ใส่ key ที่เลือกให้ตกกลุ่มเดียวกันโดยรู้แค่ที่อยู่ของ map แล้วคืนจำนวนกลุ่มที่ key ถูกดันไปไกลที่สุด
+/// `weak` ให้ map ใช้แฮชที่ผู้โจมตีเดาไว้จริงๆ
+fn worstShift(comptime kind: Map.Kind, weak: bool) !usize {
+    const m = __vex_map_new(10240, @intFromBool(kind == .str), 8, 1, 1) orelse return error.OutOfMemory;
+    defer __vex_map_free(m);
+    try std.testing.expectEqual(kind, m.kind);
+    var guess = m.*;
+    guess.secret = .{ .seed = @intFromPtr(m), .factor = 0x9E3779B97F4A7C15 };
+    if (weak) m.secret = guess.secret;
+
+    var word: u64 = 0;
+    while (m.len < 7000) : (word += 1) {
+        const key = std.mem.asBytes(&word);
+        if (guess.hashOf(kind, key) & m.mask != 77) continue;
+        try std.testing.expectEqual(0, m.insert(kind, key, "v"));
+    }
+    var worst: usize = 0;
+    for (0..m.mask + 1) |g| {
+        const group = &m.groups[g];
+        for (group.tags[0..Map.Group.size], group.pos) |tag, pos| {
+            if (tag != 0) worst = @max(worst, (g -% @as(usize, @truncate(m.storedHash(kind, pos)))) & m.mask);
+        }
+    }
+    return worst;
+}
+
+test "keys chosen from the address of a map do not pile up" {
+    inline for (.{ Map.Kind.word, Map.Kind.str }) |kind| {
+        // ตัวควบคุม: key ชุดนี้ต้องกองรวมกันจริงเมื่อแฮชเดาได้ (7000 key ต้องใช้อย่างน้อย 583 กลุ่ม)
+        try std.testing.expect(try worstShift(kind, true) > 500);
+        try std.testing.expect(try worstShift(kind, false) < 32);
+    }
+}
+
+test "map secrets are random" {
+    const Other = struct {
+        fn run(out: *?Map.Secret) void {
+            const m = __vex_map_new(1, 0, 8, 1, 1) orelse return;
+            defer __vex_map_free(m);
+            out.* = .{ .seed = m.secret.seed ^ @intFromPtr(m), .factor = m.secret.factor };
+        }
+    };
+    var here: ?Map.Secret = null;
+    var there: ?Map.Secret = null;
+    Other.run(&here);
+    const thread = try std.Thread.spawn(.{}, Other.run, .{&there});
+    thread.join();
+    const a = here orelse return error.OutOfMemory;
+    const b = there orelse return error.OutOfMemory;
+    // แต่ละ thread สุ่มเอง ค่าคงที่หรือที่อยู่อย่างเดียวจึงให้ผลเท่ากันและไม่ผ่าน
+    try std.testing.expect(a.seed != b.seed);
+    try std.testing.expect(a.factor != b.factor);
+    try std.testing.expect(a.factor & b.factor & 1 == 1);
+}
