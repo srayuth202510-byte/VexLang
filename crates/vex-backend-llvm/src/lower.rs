@@ -2499,10 +2499,10 @@ impl FnEmitter<'_, '_> {
             Some(i) => format!("@__vex_vec_get(ptr {vec}, i64 {i}, ptr {tmp})"),
             None => format!("@__vex_vec_pop(ptr {vec}, ptr {tmp})"),
         };
-        let tag = self.fresh();
-        let _ = writeln!(self.body, "  {tag} = call zeroext i8 {call}");
+        let _ = writeln!(self.body, "  call zeroext i8 {call}");
         self.emit_memcpy(&pay, &tmp, pay_size);
-        let _ = writeln!(self.body, "  store i8 {tag}, ptr {base}, align 1");
+        // มาถึงตรงนี้ได้เฉพาะเมื่ออ่านไม่ได้ จึงเป็น `Err` เสมอ; LLVM ต้องรู้ค่านี้จึงจะตัดการตรวจซ้ำในลูปได้
+        let _ = writeln!(self.body, "  store i8 1, ptr {base}, align 1");
         let _ = writeln!(self.body, "  br label %{done_lbl}");
         self.start_block(&done_lbl);
         Ok(LlvmVal::Scalar {
