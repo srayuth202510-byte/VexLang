@@ -17,6 +17,11 @@ const MAX_VAGUE_STEPS: usize = 2;
 /// `held` ที่ยาวกว่านี้ถือว่าไม่รู้ตำแหน่ง
 const MAX_HELD: usize = 2;
 
+/// จำนวนที่มาสูงสุดต่อรากเดียวกัน (แยกตาม `absent` และ `skip`) ก่อนยุบเป็นสรุป (`BUG-039`)
+///
+/// แยกตาม `skip` เพื่อไม่ให้ `not_memory` หรือ `memory(false)` เสียความแม่นยำเมื่อยุบข้ามชั้น
+const MAX_PER_ROOT: usize = 4;
+
 /// อายุของหน่วยความจำ: `0` = ของผู้เรียกหรืออยู่ตลอดโปรแกรม, `d + 1` = หมดอายุเมื่อ scope ลำดับ `d` จบ
 ///
 /// ค่าน้อยอยู่นานกว่า
@@ -64,16 +69,37 @@ pub(crate) struct Source {
     held: Vec<Step>,
     /// พิสูจน์แล้วว่าค่านี้ไม่มีที่มานี้ เก็บไว้ให้กฎอายุซึ่งตรวจหยาบกว่าใช้ต่อ (`D-045`)
     absent: bool,
+    /// เคยยุบที่มาของรากนี้เป็นสรุปแล้ว กันไม่ให้ลูป fixpoint สลับกลับไปมาระหว่างสรุปกับรายละเอียด (`BUG-039`)
+    summary: bool,
 }
 
-/// เซตของที่มาที่เป็นไปได้ทั้งหมดของค่าหนึ่งค่า
+/// เซตของที่มาที่เป็นไปได้ทั้งหมดของค่าหนึ่งค่า เก็บเรียงตาม `Ord` และไม่ซ้ำกัน
+/// (เซตเล็กๆ จำนวนมากจึงใช้ `Vec` แทน `BTreeSet` เพื่อลดค่าใช้จ่ายใน dev build)
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Sources(BTreeSet<Source>);
+pub(crate) struct Sources(Vec<Source>);
 
 impl Sources {
+    /// สร้างเซตจากรายการที่ยังไม่เรียงและอาจซ้ำ
+    fn sorted(mut items: Vec<Source>) -> Self {
+        items.sort();
+        items.dedup();
+        Self(items)
+    }
+
+    /// แทรกที่มาใหม่ตามลำดับ คืน `true` เมื่อไม่ซ้ำ
+    fn insert(&mut self, s: Source) -> bool {
+        match self.0.binary_search(&s) {
+            Ok(_) => false,
+            Err(at) => {
+                self.0.insert(at, s);
+                true
+            }
+        }
+    }
+
     /// สร้างเซตที่มีรากเดียวตามชื่อ ชนิด สถานะความเป็นหน่วยความจำ และอายุ `reach`
     pub(crate) fn root(name: &str, ty: Option<Type>, memory: bool, reach: Reach) -> Self {
-        Self(BTreeSet::from([Source {
+        Self(vec![Source {
             skip: 0,
             root: name.to_string(),
             path: Vec::new(),
@@ -83,7 +109,8 @@ impl Sources {
             ty,
             held: Vec::new(),
             absent: false,
-        }]))
+            summary: false,
+        }])
     }
 
     /// ที่มาแบบไม่รู้แหล่งกำเนิด (fail-closed: ถือว่าอยู่ตลอดโปรแกรมตาม `P1`)
@@ -96,9 +123,62 @@ impl Sources {
         Self::root(&format!("&{depth}:{name}"), ty, true, depth + 1)
     }
 
+    /// จำกัดจำนวนที่มาของแต่ละราก (`BUG-039`): ถ้าเกิน `MAX_PER_ROOT` หรือเคยยุบแล้ว
+    /// ให้รวมเป็นสรุป `vague` ที่ยังคงอายุสั้นสุด ขอบเขตหน่วยความจำกว้างสุด และอายุสั้นสุด
+    /// เพื่อไม่ให้กฎอายุหรือ data race หลุด (`P1`)
+    ///
+    /// สถานะ `summary` ติดอยู่ถาวรและค่าทุกช่องยุบไปทางเดียว จึง monotone ภายใต้ `absorb`
+    /// และลูป fixpoint ของลูป `for` จบเสมอ
+    fn compact_set(items: Vec<Source>) -> Self {
+        let base = Self::sorted(items);
+        if base.0.len() <= MAX_PER_ROOT {
+            return base;
+        }
+        // เรียงตามกุญแจกลุ่ม `(root, absent, skip)` แล้วรวมทีละกลุ่มติดกัน ไม่ต้องสร้าง BTreeMap
+        let mut items = base.0;
+        items.sort_by(|a, b| (&a.root, a.absent, a.skip).cmp(&(&b.root, b.absent, b.skip)));
+        let mut out = Vec::with_capacity(items.len());
+        let mut iter = items.into_iter().peekable();
+        while let Some(first) = iter.next() {
+            let key = (first.root.clone(), first.absent, first.skip);
+            let mut group = vec![first];
+            while iter
+                .peek()
+                .is_some_and(|s| s.root == key.0 && s.absent == key.1 && s.skip == key.2)
+            {
+                if let Some(s) = iter.next() {
+                    group.push(s);
+                }
+            }
+            if group.len() <= MAX_PER_ROOT && !group.iter().any(|s| s.summary) {
+                out.extend(group);
+                continue;
+            }
+            let ty = group
+                .iter()
+                .map(|s| s.ty.as_ref())
+                .reduce(|a, b| if a == b { a } else { None })
+                .flatten()
+                .cloned();
+            out.push(Source {
+                skip: key.2,
+                root: key.0,
+                path: Vec::new(),
+                vague: true,
+                memory: group.iter().any(|s| s.memory),
+                reach: group.iter().map(|s| s.reach).min().unwrap_or(REACH_NONE),
+                ty,
+                held: Vec::new(),
+                absent: key.1,
+                summary: true,
+            });
+        }
+        Self::sorted(out)
+    }
+
     /// แปลงทุกรายการ `Source` ในเซตด้วยฟังก์ชัน `f`
     fn map(self, mut f: impl FnMut(Source) -> Source) -> Self {
-        Self(self.0.into_iter().map(|s| f(s).compact()).collect())
+        Self::compact_set(self.0.into_iter().map(|s| f(s).compact()).collect())
     }
 
     /// คืน iterator ไล่ดูทุกรายการ `Source` ในเซต
@@ -108,13 +188,15 @@ impl Sources {
 
     /// คืน `true` เมื่อมีข้อมูลใหม่
     pub(crate) fn absorb(&mut self, other: &Self) -> bool {
-        let before = self.0.len();
-        for s in &other.0 {
-            if !self.0.contains(s) {
-                let _ = self.0.insert(s.clone());
-            }
+        if self.0.len() <= MAX_PER_ROOT && other.0.iter().all(|s| self.0.binary_search(s).is_ok()) {
+            return false;
         }
-        self.0.len() != before
+        let before = self.0.clone();
+        for s in &other.0 {
+            let _ = self.insert(s.clone());
+        }
+        *self = Self::compact_set(std::mem::take(&mut self.0));
+        self.0 != before
     }
 
     /// `x[i]`, `*x` เมื่อ `x` มีชนิด `from` และผลมีชนิด `to`
@@ -136,7 +218,7 @@ impl Sources {
             s.vague |= !known;
             Some(s.push(Step::Elem, to))
         };
-        Self(
+        Self::compact_set(
             self.0
                 .into_iter()
                 .filter_map(read)
@@ -257,10 +339,10 @@ impl Sources {
                     found.vague = true;
                     found.ty = None;
                 }
-                let _ = out.0.insert(found.compact());
+                let _ = out.insert(found.compact());
             }
         }
-        out
+        Self::compact_set(out.0)
     }
 
     /// ชนิดของค่าบอกว่าไม่ได้ชี้หน่วยความจำที่เก็บค่าซึ่งมีอายุได้
@@ -273,7 +355,7 @@ impl Sources {
 
     /// หน่วยความจำที่เขียนถึงได้ผ่านค่านี้; `deep` รวมชั้นที่ลึกกว่าด้วย
     pub(crate) fn memory(&self, deep: bool) -> Self {
-        Self(
+        Self::compact_set(
             self.0
                 .iter()
                 .filter(|s| s.memory && (deep || s.skip == 0))
