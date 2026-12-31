@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use vex_diag::{Diagnostic, Span, SuggestedEdit};
 use vex_parser::{CallArg, Expr, ExprKind, FuncDecl, ParamMode, UnaryOp};
 
-use super::{ArgAccess, MoveState, OwnershipVerifier, ScopeAccess};
+use super::ranges::Range;
+use super::{ArgAccess, LoopFrame, MoveState, OwnershipVerifier, ScopeAccess};
 use crate::provenance::{OS_ARGS, Sources, Step, UNKNOWN};
 use crate::types::{FuncSig, Type};
 
@@ -81,6 +82,8 @@ pub(super) struct Touch {
     /// ตัวแปรที่กฎชื่อเห็น และกฎชื่อนับเป็นการเขียนหรือไม่
     names: Vec<ScopeAccess>,
     name_write: bool,
+    /// เข้าถึงแค่ช่วงนี้ของ slice (`D-047`)
+    range: Option<Range>,
     is_task: bool,
     sent: Option<Sent>,
     /// `move` ตัวแปรที่ประกาศในลูปชั้นนี้ การใช้ชื่อเดิมต่อเป็น `E0208` อยู่แล้ว
@@ -103,6 +106,9 @@ pub(super) struct Races {
     current: Effects,
     param_names: Vec<String>,
     frames: Vec<Frame>,
+    /// การเข้าถึงที่รายงานไปแล้ว และจุดที่กฎชื่อรายงานไปแล้ว
+    reported: BTreeSet<usize>,
+    name_errors: BTreeSet<usize>,
     /// ลำดับของการเข้าถึงล่าสุด; `0` คือยังไม่ได้จดไว้
     last_seq: usize,
     /// เป้าหมายของ `=` ที่กำลังตรวจ ซึ่งนับเป็นการเขียนแทนการอ่าน
@@ -183,6 +189,16 @@ impl Touch {
 impl Races {
     pub(super) fn start_function(&mut self) {
         self.frames = vec![Frame::default()];
+        self.reported.clear();
+        self.name_errors.clear();
+    }
+
+    pub(super) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(super) fn note_name_error(&mut self, span: &Span) {
+        let _ = self.name_errors.insert(span.byte_start);
     }
 
     pub(super) fn open_frame(&mut self, scope_depth: usize, loop_depth_at_entry: usize) {
@@ -495,6 +511,7 @@ impl OwnershipVerifier {
                 .into_iter()
                 .collect(),
             name_write: write,
+            range: self.place_range(expr),
             is_task: false,
             sent: None,
             moved: None,
@@ -519,6 +536,7 @@ impl OwnershipVerifier {
         }
         let mut frames = std::mem::take(&mut self.races.frames);
         let last = frames.len() - 1;
+        let seq = self.races.last_seq + 1;
         let mut reported = quiet;
         for (i, frame) in frames.iter().enumerate().rev() {
             for old in &frame.touches {
@@ -528,14 +546,22 @@ impl OwnershipVerifier {
                         Some(sent) => i == 0 && old.defer_block.is_some_and(|d| d > sent.until),
                         None => touch.is_task && i == last && old.defer_block.is_some(),
                     };
-                if concurrent && self.touches_conflict(&touch, old) && !reported {
-                    self.report_race(&touch, old);
-                    reported = true;
+                if !concurrent || !(touch.write || old.write) {
+                    continue;
+                }
+                if !self.ranges_apart(touch.range.as_ref(), old.range.as_ref())
+                    && self.touches_conflict(&touch, old)
+                {
+                    if !reported {
+                        self.report_race(&touch, old);
+                        reported = true;
+                    }
+                    self.races.reported.extend([old.seq, seq]);
                 }
             }
         }
-        self.races.last_seq += 1;
-        touch.seq = self.races.last_seq;
+        self.races.last_seq = seq;
+        touch.seq = seq;
         for (i, frame) in frames.iter_mut().enumerate() {
             let mut kept = touch.clone();
             if touch.sent.is_some() {
@@ -613,6 +639,10 @@ impl OwnershipVerifier {
         for (by, text) in writers {
             en += &format!(" (`{by}` writes to `{text}`)");
             th += &format!(" (`{by}` แก้ `{text}`)");
+        }
+        if let Some((why_en, why_th)) = Range::note(old.range.as_ref(), new.range.as_ref()) {
+            en += &why_en;
+            th += &why_th;
         }
         self.emit_race(&new.span, en, th);
     }
@@ -948,6 +978,10 @@ impl OwnershipVerifier {
     /// ฟังก์ชันใช้สองพารามิเตอร์คนละ task จึงส่งหน่วยความจำก้อนเดียวกันมาไม่ได้
     fn check_distinct(&mut self, name: &str, sig: &FuncSig, args: &[CallArg], effects: &Effects) {
         for (p, q) in &effects.distinct {
+            let range = |c: &ParamCell| args.get(c.param).and_then(|a| self.place_range(&a.expr));
+            if self.ranges_apart(range(p).as_ref(), range(q).as_ref()) {
+                continue;
+            }
             let a = self.arg_cells(sig, args, p);
             let b = self.arg_cells(sig, args, q);
             if !self.cells_overlap(&a, &b) {
@@ -1038,7 +1072,7 @@ impl OwnershipVerifier {
     }
 
     /// จบหนึ่งรอบของลูปที่เริ่มเมื่อ `start`: task ของรอบนี้ยังทำงานตอนรอบถัดไปทำทุกอย่างซ้ำ
-    pub(super) fn check_next_iteration(&mut self, start: usize) {
+    pub(super) fn check_next_iteration(&mut self, start: usize, round: &LoopFrame) {
         if !self.races.enabled {
             return;
         }
@@ -1052,17 +1086,33 @@ impl OwnershipVerifier {
             let again = |t: &&&Touch| t.is_task && t.moved.is_none_or(|l| l >= self.loop_depth);
             for task in body.iter().filter(again) {
                 for other in &body {
-                    if other.seq == task.seq || (!other.is_task && other.seq < task.seq) {
-                        pairs.push(((*task).clone(), (*other).clone()));
+                    // คู่อื่นตรวจในรอบเดียวกันไปแล้ว ซึ่งพอถ้าไม่ได้ใช้คนละช่วงในแต่ละรอบ
+                    let seen = other.seq != task.seq && (other.is_task || other.seq > task.seq);
+                    let ranged = task.range.is_some() || other.range.is_some();
+                    if (task.write || other.write) && (!seen || ranged) {
+                        pairs.push(((*task).clone(), (*other).clone(), seen, ranged));
                     }
                 }
             }
         }
         let mut reported: Vec<Span> = Vec::new();
-        for (task, other) in pairs {
-            let conflict = self.touches_conflict(&task, &other);
-            if conflict && !reported.contains(&task.span) {
+        for (task, other, seen, ranged) in pairs {
+            let known = |t: &Touch| self.races.reported.contains(&t.seq);
+            if reported.contains(&task.span) || seen && (known(&task) || known(&other)) {
+                continue;
+            }
+            if self.rounds_apart(task.range.as_ref(), other.range.as_ref(), round) {
+                continue;
+            }
+            // กฎชื่ออาจปล่อยคู่นี้เพราะเป็นคนละช่วงในรอบเดียวกัน จึงเชื่อเฉพาะที่รายงานแล้ว
+            let named = task.covered_by_names(&other)
+                && (!ranged
+                    || [&task, &other]
+                        .iter()
+                        .any(|t| self.races.name_errors.contains(&t.span.byte_start)));
+            if !named && self.cells_overlap(&task.cells, &other.cells) {
                 self.report_race(&task, &other);
+                self.races.reported.extend([task.seq, other.seq]);
                 reported.push(task.span);
             }
         }

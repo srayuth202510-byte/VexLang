@@ -6354,7 +6354,7 @@ func main() i32 {
             ),
             (
                 "slice_root_overlap",
-                "package main\nfunc w(inout s []i64) { s[0] = 1 }\nfunc main() { @arena(1KB) { var data []i64 = arena_alloc(10)\n @scope { t1 := spawn w(inout data[0:5])\n t2 := spawn w(inout data[5:10])\n t1.join()\n t2.join() } } }\n",
+                "package main\nfunc w(inout s []i64) { s[0] = 1 }\nfunc main() { @arena(1KB) { var data []i64 = arena_alloc(10)\n @scope { t1 := spawn w(inout data[0:5])\n t2 := spawn w(inout data[4:10])\n t1.join()\n t2.join() } } }\n",
             ),
             (
                 "inout_in_loop",
@@ -6367,6 +6367,10 @@ func main() i32 {
                 "expected E0204 for {label}, got {errs:?}"
             );
         }
+
+        // คนละช่วงที่พิสูจน์ได้ใช้พร้อมกันได้ (`D-047`)
+        let halves = "package main\nfunc w(inout s []i64) { s[0] = 1 }\nfunc main() { @arena(1KB) { var data []i64 = arena_alloc(10)\n @scope { t1 := spawn w(inout data[0:5])\n t2 := spawn w(inout data[5:10])\n t1.join()\n t2.join() } } }\n";
+        assert!(check_src(halves, CheckOptions::dev()).is_ok());
 
         // 3) Use-after-move / double join / join after Task move (`E0208`)
         for (label, src) in [

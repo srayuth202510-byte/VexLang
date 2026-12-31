@@ -136,7 +136,7 @@ fn using_another_name_after_send_is_rejected() {
             "@scope {\nCH\nspawn work(ch)\nch.send(move a)\nspawn fill(b)\n}",
             "@scope {\nCH\nspawn work(ch)\nch.send(move a)\nch.send(move b)\n}",
             "@scope {\nCH\nspawn work(ch)\nspawn fill(a)\nch.send(move b)\n}",
-            "@scope {\nCH\nspawn work(ch)\nl := a[0:2]\nr := a[2:4]\nch.send(move l)\nch.send(move r)\n}",
+            "@scope {\nCH\nspawn work(ch)\nl := a[0:3]\nr := a[2:4]\nch.send(move l)\nch.send(move r)\n}",
             "@scope {\nCH\nspawn work(ch)\nr := rows[0]\nch.send(move r)\nrows[0][0] = 1\n}",
             // ตัวแปรเดิมได้ค่าใหม่ที่ชี้ข้อมูลเดิม
             "@scope {\nCH\nspawn work(ch)\nch.send(move a)\na = b\na[0] = 1\n}",

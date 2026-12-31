@@ -17,6 +17,7 @@ use crate::types::{FuncSig, StructInfo, Type, is_place_expr};
 use crate::{BuildProfile, TypeCheckedAst, TypedAst};
 
 mod races;
+mod ranges;
 
 /// สถานะความเป็นเจ้าของของตัวแปรตาม Control-Flow Move Lattice
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +74,14 @@ struct OwnVar {
     /// ข้อมูล provenance และ taint ของผลลัพธ์เมื่อเรียก `t.join()` บน `Task[T]` (`D-041`)
     task_join_sources: Option<Sources>,
     task_join_tainted: bool,
+    /// ลำดับการประกาศ ใช้แยกตัวแปรชื่อซ้ำและตัวแปรเดิมของคนละรอบ
+    id: usize,
+    /// ประกาศด้วย `:=` หรือเป็นพารามิเตอร์ `let` จึงมีค่าเดียวตลอด
+    is_fixed: bool,
+    /// ค่าของ `usize` ที่เปลี่ยนไม่ได้ เท่าที่รู้ (`D-047`)
+    term: Option<ranges::Term>,
+    /// ช่วงที่ `l := a[x:y]` ตัดมา
+    view: Option<ranges::Range>,
 }
 
 /// เฟรมติดตามการเข้าถึงข้าม `spawn` ภายในบล็อก `@scope` (`05-concurrency.md` §3)
@@ -96,6 +105,8 @@ struct ScopeAccess {
     depth: usize,
     /// จำนวนลูปที่ครอบการประกาศ ลูปเหล่านั้นสร้างตัวแปรใหม่ทุกรอบ
     loops: usize,
+    /// ช่วงของ slice ที่เข้าถึง ถ้าไม่ใช่ทั้งตัวแปร (`D-047`)
+    range: Option<ranges::Range>,
 }
 
 /// การเขียนที่จะเกิดซ้ำในรอบถัดไปของลูป หรือเกิดตอนจบบล็อกผ่าน `defer`
@@ -147,6 +158,11 @@ impl ScopeAccess {
     fn overlaps(&self, other: &Self) -> bool {
         self.depth == other.depth && self.path.overlaps(&other.path)
     }
+
+    /// ส่วนท้ายของข้อความเมื่อทั้งคู่เป็นช่วงแต่พิสูจน์ไม่ได้ว่าแยกกัน
+    fn why_overlapping(&self, other: &Self) -> (String, String) {
+        ranges::Range::note(other.range.as_ref(), self.range.as_ref()).unwrap_or_default()
+    }
 }
 
 /// ข้อมูลการเข้าถึงในหนึ่งอาร์กิวเมนต์ของจุดเรียกฟังก์ชัน
@@ -181,6 +197,10 @@ struct LoopFrame {
     pre_live_outer: Vec<(String, Span)>,
     continue_snapshots: Vec<ScopeSnapshot>,
     break_snapshots: Vec<ScopeSnapshot>,
+    span: (usize, usize),
+    /// ตัวแปรลำดับนี้ขึ้นไปประกาศใน body จึงเป็นคนละตัวทุกรอบ
+    first_binding: usize,
+    induction: Option<ranges::Induction>,
 }
 
 /// ตัวตรวจ ownership และ exclusivity ระดับทั้งโมดูล (Stage 2 ของ `vex-sema`)
@@ -210,6 +230,7 @@ pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<
         ensures: Vec::new(),
         diagnostics: Vec::new(),
         races: races::Races::default(),
+        ranges: ranges::Ranges::default(),
     };
 
     let funcs: Vec<&FuncDecl> = checked
@@ -267,6 +288,7 @@ struct OwnershipVerifier {
     ensures: Vec<Expr>,
     diagnostics: Vec<Diagnostic>,
     races: races::Races,
+    ranges: ranges::Ranges,
 }
 
 impl OwnershipVerifier {
@@ -317,6 +339,7 @@ impl OwnershipVerifier {
         let _ = self.defer_reads.pop();
         let _ = self.defer_moves.pop();
         self.forget_unreachable(closed);
+        self.forget_facts(closed);
     }
 
     /// ผูกตัวแปรใหม่ลง scope ปัจจุบันด้วยสถานะ `MoveState::Live`
@@ -331,6 +354,8 @@ impl OwnershipVerifier {
             return;
         }
         let scope_depth = self.scopes.len().saturating_sub(1);
+        let id = self.ranges.next_binding;
+        self.ranges.next_binding += 1;
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(
                 name,
@@ -346,6 +371,10 @@ impl OwnershipVerifier {
                     sources: Sources::default(),
                     task_join_sources: None,
                     task_join_tainted: false,
+                    id,
+                    is_fixed: param_mode == Some(ParamMode::Let),
+                    term: None,
+                    view: None,
                 },
             );
         }
@@ -385,6 +414,7 @@ impl OwnershipVerifier {
         self.params.clear();
         self.ensures.clear();
         self.races.start_function();
+        self.start_ranges(&func.body);
         if self.is_dev {
             let ensures = func
                 .contracts
@@ -453,7 +483,17 @@ impl OwnershipVerifier {
                 let task_meta = self.expr_task_meta(value);
                 self.consume_into_binding(name, value);
                 let sources = self.expr_sources(value);
+                let term = self.fixed_term(ty.as_ref(), value);
+                // ช่วงของช่วงไม่จำ
+                let view = matches!(value.kind, ExprKind::Slice { .. })
+                    .then(|| self.place_range(value))
+                    .flatten();
                 self.bind_var(name.clone(), ty, None, tainted);
+                if let Some(var) = self.scopes.last_mut().and_then(|s| s.get_mut(name)) {
+                    var.is_fixed = true;
+                    var.term = term;
+                    var.view = view;
+                }
                 let escaped =
                     self.check_ref_store(name, sources.escaping(self.scopes.len()), &value.span);
                 self.diagnostics.extend(escaped);
@@ -765,7 +805,7 @@ impl OwnershipVerifier {
                 let _ = self.region_stack.pop();
                 term
             }
-            Stmt::Scope { token, body, .. } => {
+            Stmt::Scope { token, body, span } => {
                 let scope_id = self.next_scope_id;
                 self.next_scope_id += 1;
                 self.push_scope();
@@ -789,7 +829,11 @@ impl OwnershipVerifier {
                     parent_writes: Vec::new(),
                 });
                 self.races.open_frame(scope_depth, self.loop_depth);
+                self.ranges
+                    .scope_spans
+                    .push((span.byte_start, span.byte_end));
                 let term = self.check_block(body, false);
+                let _ = self.ranges.scope_spans.pop();
                 let _ = self.scope_frames.pop();
                 self.races.close_frame();
                 if !term {
@@ -1062,7 +1106,9 @@ impl OwnershipVerifier {
         for frame in self.scope_frames.iter().rev() {
             for other in &frame.spawn_writes {
                 let (wp, ws) = (&other.path, &other.span);
-                if access.overlaps(other) {
+
+                if self.collides(&access, other) {
+                    let (why_en, why_th) = access.why_overlapping(other);
                     let kind_en = if is_write { "mutate" } else { "read" };
                     let kind_th = if is_write {
                         "แก้ไข"
@@ -1071,12 +1117,12 @@ impl OwnershipVerifier {
                     };
                     conflicts.push((
                         format!(
-                            "cannot {kind_en} `{}` while a spawned task holds `inout {}` in this `@scope`",
+                            "cannot {kind_en} `{}` while a spawned task holds `inout {}` in this `@scope`{why_en}",
                             path.display(),
                             wp.display()
                         ),
                         format!(
-                            "ห้าม{kind_th} `{}` ขณะที่มี task จาก `spawn` ถือ `inout {}` อยู่ภายใน `@scope` นี้",
+                            "ห้าม{kind_th} `{}` ขณะที่มี task จาก `spawn` ถือ `inout {}` อยู่ภายใน `@scope` นี้{why_th}",
                             path.display(),
                             wp.display()
                         ),
@@ -1087,15 +1133,16 @@ impl OwnershipVerifier {
             if is_write {
                 for other in &frame.spawn_reads {
                     let (rp, rs) = (&other.path, &other.span);
-                    if access.overlaps(other) {
+                    if self.collides(&access, other) {
+                        let (why_en, why_th) = access.why_overlapping(other);
                         conflicts.push((
                             format!(
-                                "cannot mutate `{}` while a spawned task borrows `{}` in this `@scope`",
+                                "cannot mutate `{}` while a spawned task borrows `{}` in this `@scope`{why_en}",
                                 path.display(),
                                 rp.display()
                             ),
                             format!(
-                                "ห้ามแก้ไข `{}` ขณะที่มี task จาก `spawn` ยืมอ่าน `{}` อยู่ภายใน `@scope` นี้",
+                                "ห้ามแก้ไข `{}` ขณะที่มี task จาก `spawn` ยืมอ่าน `{}` อยู่ภายใน `@scope` นี้{why_th}",
                                 path.display(),
                                 rp.display()
                             ),
@@ -1106,6 +1153,7 @@ impl OwnershipVerifier {
             }
         }
         for (en, th, conflict_span) in conflicts {
+            self.races.note_name_error(span);
             self.emit_with_edit(
                 "E0204",
                 "data_race_exclusivity_violation",
@@ -1133,7 +1181,32 @@ impl OwnershipVerifier {
             loops: self
                 .lookup_var(&path.root)
                 .map_or(0, |v| v.declared_loop_depth),
+            range: self.ranges.view.clone(),
         }
+    }
+
+    /// การเข้าถึง `path` ผ่านนิพจน์ `expr` ซึ่งอาจเป็นแค่ช่วงหนึ่งของ slice
+    fn ranged_access(&self, path: &AccessPath, expr: &Expr, span: &Span) -> ScopeAccess {
+        ScopeAccess {
+            range: self.place_range(expr),
+            ..self.scope_access(path, span)
+        }
+    }
+
+    /// ซ้อนทับกันโดยพิสูจน์ไม่ได้ว่าเป็นคนละช่วง
+    fn collides(&self, a: &ScopeAccess, b: &ScopeAccess) -> bool {
+        a.overlaps(b) && !self.ranges_apart(a.range.as_ref(), b.range.as_ref())
+    }
+
+    /// `task` ชนกับ `later` ซึ่งเกิดในรอบถัดไปของลูปลำดับ `at`
+    fn collides_next_round(&self, task: &ScopeAccess, later: &ScopeAccess, at: usize) -> bool {
+        let innermost = self
+            .loop_frames
+            .last()
+            .filter(|_| at + 1 == self.loop_frames.len());
+        later.overlaps(task)
+            && !innermost
+                .is_some_and(|f| self.rounds_apart(task.range.as_ref(), later.range.as_ref(), f))
     }
 
     /// ตัวแม่เขียนหรือย้าย `path`: ตรวจกับ task ที่เริ่มแล้ว และจำไว้ตรวจกับ `spawn` ที่อยู่ก่อนการเขียนนี้
@@ -1183,6 +1256,8 @@ impl OwnershipVerifier {
         let Some(path) = Self::extract_place_path(target) else {
             return;
         };
+        let range = self.place_range(target);
+        let outer = std::mem::replace(&mut self.ranges.view, range);
         // task ได้สำเนาของตัวแปรไปแล้ว การเขียนก่อน `spawn` จึงกระทบเฉพาะของที่ใช้ร่วมกัน
         let copied = is_own_slot(target)
             && self
@@ -1193,18 +1268,20 @@ impl OwnershipVerifier {
         } else {
             self.check_parent_write(&path, span);
         }
+        self.ranges.view = outer;
     }
 
     /// `spawn` อ่านหรือแก้ `access` ทั้งที่ตัวแม่จะเขียนมันอีกก่อนรอ task
     fn later_parent_write(&self, access: &ScopeAccess) -> bool {
         // task จบก่อนออกจาก `@scope` ที่ครอบมัน จึงไม่ชนกับรอบถัดไปของลูปข้างนอก
         self.scope_frames.last().is_some_and(|frame| {
-            let current = self
-                .loop_spans
-                .get(frame.loop_depth_at_entry.max(access.loops));
+            let at = frame.loop_depth_at_entry.max(access.loops);
+            let current = self.loop_spans.get(at);
             frame.parent_writes.iter().any(|w| {
-                (w.defer_block.is_some() || (current.is_some() && w.outer_loop.as_ref() == current))
-                    && w.access.overlaps(access)
+                w.defer_block.is_some() && self.collides(&w.access, access)
+                    || current.is_some()
+                        && w.outer_loop.as_ref() == current
+                        && self.collides_next_round(access, &w.access, at)
             })
         })
     }
@@ -1283,10 +1360,27 @@ impl OwnershipVerifier {
             self.check_spawn_outlives(arg);
             match arg.mode {
                 ParamMode::Inout => {
-                    if self.loop_depth > top_loop_depth {
+                    let range = self.place_range(&arg.expr);
+                    // `vex-ir` เก็บช่วงที่ส่งแบบ `inout` ไว้ในช่องเดียวที่ทุกรอบใช้ร่วมกัน
+                    let shares_header = matches!(arg.expr.kind, ExprKind::Slice { .. });
+                    let every_round = !shares_header
+                        && self.loop_depth == top_loop_depth + 1
+                        && self
+                            .loop_frames
+                            .last()
+                            .is_some_and(|f| self.rounds_apart(range.as_ref(), range.as_ref(), f));
+                    if self.loop_depth > top_loop_depth && !every_round {
+                        let (why_en, why_th) = if shares_header {
+                            (
+                                "; pass the range without `inout`, the function can still write its elements".to_string(),
+                                "; ให้ส่งช่วงโดยไม่ใช้ `inout` ฟังก์ชันยังแก้สมาชิกได้".to_string(),
+                            )
+                        } else {
+                            ranges::Range::note(range.as_ref(), range.as_ref()).unwrap_or_default()
+                        };
                         errors.push((
-                            "cannot pass `inout` argument to `spawn` inside a loop within `@scope` (concurrent iterations would race)".to_string(),
-                            "ห้ามส่งอาร์กิวเมนต์ `inout` เข้า `spawn` ภายในลูปใต้ `@scope` (แต่ละรอบจะเกิด data race)".to_string(),
+                            format!("cannot pass `inout` argument to `spawn` inside a loop within `@scope` (concurrent iterations would race){why_en}"),
+                            format!("ห้ามส่งอาร์กิวเมนต์ `inout` เข้า `spawn` ภายในลูปใต้ `@scope` (แต่ละรอบจะเกิด data race){why_th}"),
                             arg.span.clone(),
                             "ย้ายการแก้ไขเข้า `spawn` แบบ `move` หรือแบ่งข้อมูลก่อนวนลูป".to_string(),
                         ));
@@ -1294,22 +1388,23 @@ impl OwnershipVerifier {
                     let Some(path) = Self::extract_place_path(&arg.expr) else {
                         continue;
                     };
-                    let access = self.scope_access(&path, &arg.span);
+                    let access = self.ranged_access(&path, &arg.expr, &arg.span);
                     if self.later_parent_write(&access) || self.later_defer_read(&access) {
                         errors.push(Self::later_use_error(&access));
                     }
                     for frame in self.scope_frames.iter().rev() {
                         for other in &frame.spawn_writes {
                             let wp = &other.path;
-                            if access.overlaps(other) {
+                            if self.collides(&access, other) {
+                                let (why_en, why_th) = access.why_overlapping(other);
                                 errors.push((
                                     format!(
-                                        "data race: `inout {}` conflicts with another spawned task's `inout {}`",
+                                        "data race: `inout {}` conflicts with another spawned task's `inout {}`{why_en}",
                                         path.display(),
                                         wp.display()
                                     ),
                                     format!(
-                                        "เกิด data race: `inout {}` ซ้อนทับกับ `inout {}` ของ task อื่นใน `@scope`",
+                                        "เกิด data race: `inout {}` ซ้อนทับกับ `inout {}` ของ task อื่นใน `@scope`{why_th}",
                                         path.display(),
                                         wp.display()
                                     ),
@@ -1320,15 +1415,16 @@ impl OwnershipVerifier {
                         }
                         for other in &frame.spawn_reads {
                             let rp = &other.path;
-                            if access.overlaps(other) {
+                            if self.collides(&access, other) {
+                                let (why_en, why_th) = access.why_overlapping(other);
                                 errors.push((
                                     format!(
-                                        "data race: `inout {}` conflicts with another spawned task reading `{}`",
+                                        "data race: `inout {}` conflicts with another spawned task reading `{}`{why_en}",
                                         path.display(),
                                         rp.display()
                                     ),
                                     format!(
-                                        "เกิด data race: `inout {}` ซ้อนทับกับ task อื่นที่อ่าน `{}` ใน `@scope`",
+                                        "เกิด data race: `inout {}` ซ้อนทับกับ task อื่นที่อ่าน `{}` ใน `@scope`{why_th}",
                                         path.display(),
                                         rp.display()
                                     ),
@@ -1350,22 +1446,29 @@ impl OwnershipVerifier {
                         .infer_expr_type(&arg.expr)
                         .is_none_or(|t| t.can_hold_region_ref(&self.structs));
                     for acc in arg_paths.into_iter().filter(|a| !a.is_popped) {
-                        let access = self.scope_access(&acc.path, &acc.span);
+                        let whole = acc.span.byte_start == arg.expr.span.byte_start
+                            && acc.span.byte_end == arg.expr.span.byte_end;
+                        let access = if whole {
+                            self.ranged_access(&acc.path, &arg.expr, &acc.span)
+                        } else {
+                            self.scope_access(&acc.path, &acc.span)
+                        };
                         if shares && self.later_parent_write(&access) {
                             errors.push(Self::later_use_error(&access));
                         }
                         for frame in self.scope_frames.iter().rev() {
                             for other in &frame.spawn_writes {
                                 let wp = &other.path;
-                                if access.overlaps(other) {
+                                if self.collides(&access, other) {
+                                    let (why_en, why_th) = access.why_overlapping(other);
                                     errors.push((
                                         format!(
-                                            "data race: reading `{}` conflicts with another spawned task's `inout {}`",
+                                            "data race: reading `{}` conflicts with another spawned task's `inout {}`{why_en}",
                                             acc.path.display(),
                                             wp.display()
                                         ),
                                         format!(
-                                            "เกิด data race: การอ่าน `{}` ซ้อนทับกับ `inout {}` ของ task อื่นใน `@scope`",
+                                            "เกิด data race: การอ่าน `{}` ซ้อนทับกับ `inout {}` ของ task อื่นใน `@scope`{why_th}",
                                             acc.path.display(),
                                             wp.display()
                                         ),
@@ -1380,19 +1483,20 @@ impl OwnershipVerifier {
                 }
                 ParamMode::Move => {
                     if let Some(path) = Self::extract_place_path(&arg.expr) {
-                        let access = self.scope_access(&path, &arg.span);
+                        let access = self.ranged_access(&path, &arg.expr, &arg.span);
                         for frame in self.scope_frames.iter().rev() {
                             for used in frame.spawn_writes.iter().chain(&frame.spawn_reads) {
                                 let other = &used.path;
-                                if access.overlaps(used) {
+                                if self.collides(&access, used) {
+                                    let (why_en, why_th) = access.why_overlapping(used);
                                     errors.push((
                                         format!(
-                                            "data race: `move {}` conflicts with another spawned task using `{}`",
+                                            "data race: `move {}` conflicts with another spawned task using `{}`{why_en}",
                                             path.display(),
                                             other.display()
                                         ),
                                         format!(
-                                            "เกิด data race: `move {}` ซ้อนทับกับ task อื่นที่ใช้ `{}` ใน `@scope`",
+                                            "เกิด data race: `move {}` ซ้อนทับกับ task อื่นที่ใช้ `{}` ใน `@scope`{why_th}",
                                             path.display(),
                                             other.display()
                                         ),
@@ -1408,6 +1512,7 @@ impl OwnershipVerifier {
         }
 
         for (en, th, err_span, desc) in errors {
+            self.races.note_name_error(&err_span);
             self.emit_with_edit(
                 "E0204",
                 "data_race_exclusivity_violation",
@@ -1576,7 +1681,8 @@ impl OwnershipVerifier {
     fn check_contract(&mut self, cond: &Expr) {
         let mut inner_scopes = self.scopes.split_off(1.min(self.scopes.len()));
         let ensures = std::mem::take(&mut self.ensures);
-        self.check_expr(cond);
+        // `--release` ไม่ตรวจเงื่อนไขนี้
+        self.unsurely(|s| s.check_expr(cond));
         self.ensures = ensures;
         self.scopes.append(&mut inner_scopes);
     }
@@ -1584,6 +1690,10 @@ impl OwnershipVerifier {
     /// ตรวจทุกแขนงของ `if`/`else if`/`else` แล้ว join สถานะ `MoveState`/taint/`sources`
     fn check_if(&mut self, if_stmt: &IfStmt) -> bool {
         self.check_expr(&if_stmt.cond);
+        self.check_if_arms(if_stmt)
+    }
+
+    fn check_if_arms(&mut self, if_stmt: &IfStmt) -> bool {
         let before = self.scopes.clone();
 
         let then_term = self.check_block(&if_stmt.then_block, true);
@@ -1591,7 +1701,10 @@ impl OwnershipVerifier {
 
         self.scopes = before;
         let else_term = match &if_stmt.else_branch {
-            Some(ElseBranch::If(nested)) => self.check_if(nested),
+            Some(ElseBranch::If(nested)) => {
+                self.unsurely(|s| s.check_expr(&nested.cond));
+                self.check_if_arms(nested)
+            }
             Some(ElseBranch::Block(block)) => self.check_block(block, true),
             None => false,
         };
@@ -1806,6 +1919,7 @@ impl OwnershipVerifier {
         loop_span: &Span,
     ) -> (Vec<ScopeSnapshot>, Option<ScopeSnapshot>) {
         let pre_live_outer = self.collect_live_outer_vars(loop_span);
+        let induction = self.find_induction(cond, post, body);
 
         self.loop_depth += 1;
         self.loop_spans.push(loop_span.clone());
@@ -1814,7 +1928,13 @@ impl OwnershipVerifier {
             pre_live_outer,
             continue_snapshots: Vec::new(),
             break_snapshots: Vec::new(),
+            span: (loop_span.byte_start, loop_span.byte_end),
+            first_binding: self.ranges.next_binding,
+            induction,
         });
+        if let Some(c) = cond {
+            self.learn_from_condition(c);
+        }
 
         let first_touch = self.next_touch();
         let body_term = self.check_block(body, true);
@@ -1835,13 +1955,15 @@ impl OwnershipVerifier {
             let joined_cont = Self::join_snapshots(&frame.continue_snapshots);
             self.scopes = joined_cont;
             if let Some(post_stmt) = post {
-                let _ = self.check_stmt(post_stmt);
+                self.unsurely(|s| {
+                    let _ = s.check_stmt(post_stmt);
+                });
             }
             if let Some(c) = cond {
                 self.check_expr(c);
             }
             self.check_loop_back_edge(&frame.pre_live_outer);
-            self.check_next_iteration(first_touch);
+            self.check_next_iteration(first_touch, &frame);
             back_edge_snap = Some(self.scopes.clone());
         }
         self.loop_depth -= 1;
@@ -1983,6 +2105,14 @@ impl OwnershipVerifier {
         }
     }
 
+    /// ตรวจ `base` ของ `base[..]` โดยถือว่าอ่านเฉพาะช่วงที่ `expr` เข้าถึง (`D-047`)
+    fn check_ranged_base(&mut self, expr: &Expr, base: &Expr) {
+        let range = self.place_range(expr);
+        let outer = std::mem::replace(&mut self.ranges.view, range);
+        self.check_expr(base);
+        self.ranges.view = outer;
+    }
+
     /// เดินตรวจ ownership, taint และ escape ภายใน expression
     fn check_expr(&mut self, expr: &Expr) {
         self.touch_read(expr);
@@ -2007,9 +2137,13 @@ impl OwnershipVerifier {
                 }
             }
             ExprKind::Unary { operand, .. } => self.check_expr(operand),
-            ExprKind::Binary { lhs, rhs, .. } => {
+            ExprKind::Binary { op, lhs, rhs } => {
                 self.check_expr(lhs);
-                self.check_expr(rhs);
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    self.unsurely(|s| s.check_expr(rhs));
+                } else {
+                    self.check_expr(rhs);
+                }
             }
             ExprKind::Call { callee, args } => self.check_call(callee, args),
             ExprKind::Spawn { expr: inner } => self.check_spawn_ownership(inner, &expr.span),
@@ -2058,14 +2192,16 @@ impl OwnershipVerifier {
                 self.check_defer_reads_down_to(0);
             }
             ExprKind::Index { base, index } => {
-                self.check_expr(base);
+                self.check_ranged_base(expr, base);
                 self.check_expr(index);
+                self.learn_from_range(expr);
             }
             ExprKind::Slice { base, start, end } => {
-                self.check_expr(base);
+                self.check_ranged_base(expr, base);
                 for bound in [start, end].into_iter().flatten() {
                     self.check_expr(bound);
                 }
+                self.learn_from_range(expr);
             }
             ExprKind::StructLit { fields, .. } => {
                 for f in fields {

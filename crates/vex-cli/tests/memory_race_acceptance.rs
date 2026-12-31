@@ -216,7 +216,7 @@ fn writes_through_plain_parameters_are_seen() {
             "@scope {\nspawn read(a)\nfill(a)\n}",
             "@scope {\nspawn deep(a)\nspawn read(a)\n}",
             "@scope {\nspawn rec(a, 3)\nspawn read(a)\n}",
-            "@scope {\nspawn fill(a[0:4])\nspawn fill(a[4:])\n}",
+            "@scope {\nspawn fill(a[0:5])\nspawn fill(a[4:])\n}",
             "@scope {\nLOOP {\nspawn fill(a)\n}\n}",
         ],
     );
@@ -249,6 +249,7 @@ fn separate_memory_and_sequential_code_stay_allowed() {
         "var b = a\n@scope {\nspawn read(a)\nspawn read(b)\n}",
         "@scope {\nspawn fill(a)\nc[0] = 3\nio.println(c[0], a.len)\n}\nfill(a)",
         "@scope {\nspawn read(a)\nc[0] = 3\n}",
+        "@scope {\nspawn fill(a[0:4])\nspawn fill(a[4:])\n}",
         // เปลี่ยนแค่ตัวแปร ไม่ได้แก้ข้อมูล
         "var b = a\n@scope {\nspawn read(a)\nb = c\n}",
         "var b = Two { xs: a, ys: c }\n@scope {\nspawn bump(inout b.xs)\nspawn bump(inout b.ys)\n}",
