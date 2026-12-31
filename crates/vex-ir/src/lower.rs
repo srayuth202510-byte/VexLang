@@ -3849,8 +3849,15 @@ impl<'m> FnLowerer<'m> {
         let mut max_align = 8u32;
         let mut arg_layouts: Vec<(u32, IrType, Type, ParamMode, u32)> =
             Vec::with_capacity(sig.params.len());
-        for (p_sema, &mode) in sig.params.iter().zip(sig.param_modes.iter()) {
-            let stored_ir = if mode == ParamMode::Inout {
+        // `inout a[x:y]` เป็นค่าชั่วคราว จึงเก็บไว้ใน payload ของแต่ละ task แล้วชี้ที่นั่น
+        // ถ้าพักใน slot ของผู้เรียก ทุกรอบของลูปจะเขียนทับช่องเดียวกัน (`D-047`)
+        let is_held = |i: usize| {
+            args.get(i).is_some_and(|a| {
+                a.mode == ParamMode::Inout && matches!(a.expr.kind, ExprKind::Slice { .. })
+            })
+        };
+        for (i, (p_sema, &mode)) in sig.params.iter().zip(sig.param_modes.iter()).enumerate() {
+            let stored_ir = if mode == ParamMode::Inout && !is_held(i) {
                 IrType::Ptr
             } else {
                 self.module.sema_to_ir(p_sema, span)?
@@ -3890,7 +3897,9 @@ impl<'m> FnLowerer<'m> {
             span.clone(),
         );
 
-        for (arg, (off, stored_ir, p_sema, mode, sz)) in args.iter().zip(arg_layouts.iter()) {
+        for (i, (arg, (off, stored_ir, p_sema, mode, sz))) in
+            args.iter().zip(arg_layouts.iter()).enumerate()
+        {
             if *sz == 0 {
                 continue;
             }
@@ -3906,7 +3915,7 @@ impl<'m> FnLowerer<'m> {
                     arg.span.clone(),
                 )
             };
-            if *mode == ParamMode::Inout {
+            if *mode == ParamMode::Inout && !is_held(i) {
                 let (addr, _, _) = self.lower_place_addr(&arg.expr)?;
                 self.emit_void(
                     IrInstKind::Store {
@@ -3958,7 +3967,7 @@ impl<'m> FnLowerer<'m> {
             tl.cur_bb = entry;
             let ctx_val = ValueId(0);
             let mut call_args = Vec::with_capacity(arg_layouts.len());
-            for (off, stored_ir, p_sema, mode, sz) in &arg_layouts {
+            for (i, (off, stored_ir, p_sema, mode, sz)) in arg_layouts.iter().enumerate() {
                 let field_ptr = if *off == 0 {
                     ctx_val
                 } else {
@@ -3973,6 +3982,8 @@ impl<'m> FnLowerer<'m> {
                 };
                 let loaded = if *sz == 0 {
                     continue;
+                } else if is_held(i) {
+                    field_ptr
                 } else {
                     tl.emit_val(
                         *stored_ir,

@@ -1364,23 +1364,14 @@ impl OwnershipVerifier {
             match arg.mode {
                 ParamMode::Inout => {
                     let range = self.place_range(&arg.expr);
-                    // `vex-ir` เก็บช่วงที่ส่งแบบ `inout` ไว้ในช่องเดียวที่ทุกรอบใช้ร่วมกัน
-                    let shares_header = matches!(arg.expr.kind, ExprKind::Slice { .. });
-                    let every_round = !shares_header
-                        && self.loop_depth == top_loop_depth + 1
+                    let every_round = self.loop_depth == top_loop_depth + 1
                         && self
                             .loop_frames
                             .last()
                             .is_some_and(|f| self.rounds_apart(range.as_ref(), range.as_ref(), f));
                     if self.loop_depth > top_loop_depth && !every_round {
-                        let (why_en, why_th) = if shares_header {
-                            (
-                                "; pass the range without `inout`, the function can still write its elements".to_string(),
-                                "; ให้ส่งช่วงโดยไม่ใช้ `inout` ฟังก์ชันยังแก้สมาชิกได้".to_string(),
-                            )
-                        } else {
-                            ranges::Range::note(range.as_ref(), range.as_ref()).unwrap_or_default()
-                        };
+                        let (why_en, why_th) =
+                            ranges::Range::note(range.as_ref(), range.as_ref()).unwrap_or_default();
                         errors.push((
                             format!("cannot pass `inout` argument to `spawn` inside a loop within `@scope` (concurrent iterations would race){why_en}"),
                             format!("ห้ามส่งอาร์กิวเมนต์ `inout` เข้า `spawn` ภายในลูปใต้ `@scope` (แต่ละรอบจะเกิด data race){why_th}"),

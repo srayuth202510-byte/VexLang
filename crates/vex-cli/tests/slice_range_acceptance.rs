@@ -62,6 +62,14 @@ func bump(inout xs []i64, v i64) i64 {{
     }}
     return 0
 }}
+func mix(on bool, inout xs []i64, v i64, inout ys []i64) i64 {{
+    if on {{
+        bump(inout xs, v)
+        bump(inout ys, v + 1)
+    }}
+    xs = ys
+    return i64(xs.len) * 2
+}}
 func incr(inout x i64) {{
     x += 1
 }}
@@ -158,6 +166,15 @@ fn disjoint_ranges_run_in_dev_and_release() {
             "@scope {\nvar ch Channel[[]i64] = chan_new(8)\nspawn work(ch)\nspawn work(ch)\nLOOP {\npart := a[i:i+k]\nch.send(move part)\n}\na[full] = 6\nch.close()\n}\nshow(a)",
             "55555555560",
         ),
+        (
+            "@scope {\nLOOP {\nspawn bump(inout a[i:i+k], 7)\n}\nspawn bump(inout a[full:], 9)\n}\nshow(a)",
+            "77777777799",
+        ),
+        // ช่วงอยู่ใน payload เดียวกับอาร์กิวเมนต์อื่นและค่าคืน
+        (
+            "var d []i64 = arena_alloc(7)\n@scope {\nt := spawn mix(true, inout a[:n], 3, inout d[0:7])\nio.println(t.join())\n}\nshow(a)",
+            "14\n33330000000",
+        ),
         ("par2(a[:n], a[n:])\nshow(a)", "11112222222"),
         ("halves(a, 5)\nshow(a)", "11111222222"),
         (
@@ -235,8 +252,8 @@ fn unproven_ranges_are_rejected_with_the_reason() {
             "step the loop by the length",
         ),
         (
-            "@scope {\nLOOP {\nspawn bump(inout a[i:i+k], 1)\n}\n}",
-            "pass the range without `inout`",
+            "@scope {\nLOOP {\nspawn bump(inout a[i:i+2*k], 1)\n}\n}",
+            "step the loop by the length",
         ),
         (
             "@scope {\nspawn first(rows[:1])\nspawn first(rows[1:])\n}",
