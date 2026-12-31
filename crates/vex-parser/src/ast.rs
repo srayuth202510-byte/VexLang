@@ -324,6 +324,16 @@ pub enum ForStmt {
 }
 
 impl ForStmt {
+    /// ตำแหน่งของลูปทั้งก้อน
+    #[must_use]
+    pub const fn span(&self) -> &Span {
+        match self {
+            Self::Infinite { span, .. } | Self::While { span, .. } | Self::Classic { span, .. } => {
+                span
+            }
+        }
+    }
+
     /// ลูปไม่มีเงื่อนไขและไม่มี `break` ของตัวเอง โค้ดหลังลูปจึงไม่มีวันทำงาน (`D-049`)
     ///
     /// ดูจากรูปของโค้ดเท่านั้น: `for true` และ `break` ที่ไม่มีวันถึงยังถือว่าลูปจบได้

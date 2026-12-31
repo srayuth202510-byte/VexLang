@@ -1,4 +1,4 @@
-//! ลูปที่ไม่มีทางออกไม่ต้องมี `return` ต่อท้าย (`D-049`)
+//! ลูปที่ไม่มีทางออกไม่ต้องมี `return` ต่อท้าย (`D-049`) ถ้าในลูปมีจุดคืนค่า (`D-050`)
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -117,6 +117,20 @@ fn a_loop_with_no_way_out_ends_the_function() {
             "2",
         ),
         ("for {\nn += 1\nif n > 5 { return n }\n}\nreturn 0", "6"),
+        // ลูปที่ไม่มีจุดคืนค่า แต่มี `return` รับต่อ
+        ("if n > 5 { for { } }\nreturn 7", "7"),
+        ("if n > 5 { for { } }\nfor { return 8 }", "8"),
+        (
+            "if n > 5 {\nfor { n += 1 }\nreturn 0\n} else { return 9 }",
+            "9",
+        ),
+        (
+            "var v Vec[i64] = collections.vec_new(1)\nif n > 5 {\n_ = eat(move v)\nfor { }\n}\nreturn i64(v.len())",
+            "0",
+        ),
+        ("return unsafe {\nif n > 5 { for { } }\n3\n}", "3"),
+        // มีจุดคืนค่าในลูปนอกแล้ว ลูปข้างในจึงไม่ถูกนับแยก
+        ("for {\nif n > 0 { return 4 }\nfor { n += 1 }\n}", "4"),
     ];
     let dir = TempDir::new("ok");
     let mut source = PRELUDE.to_string();
@@ -128,10 +142,11 @@ fn a_loop_with_no_way_out_ends_the_function() {
         want.push(*out);
     }
     source += "func total(m i64) Result[i64, str] {\n    var n = m\n    for { n += next(n)? }\n}\n";
+    source += "func nested(m i64) Result[i64, str] {\n    for { _ = step(next(m + 5)?) }\n}\n";
     // ไม่เรียก เพราะไม่มีวันจบ แต่ต้องคอมไพล์ได้
-    source += "func serve() i64 {\n    for { }\n}\n";
-    main += "    match total(1) {\n        Ok(_) { io.println(\"no\") }\n        Err(e) { io.println(e) }\n    }\n    if m > 1 { io.println(serve()) }\n";
-    want.push("done");
+    source += "func serve() {\n    for { }\n}\n";
+    main += "    match total(1) {\n        Ok(_) { io.println(\"no\") }\n        Err(e) { io.println(e) }\n    }\n    match nested(1) {\n        Ok(_) { io.println(\"no\") }\n        Err(e) { io.println(e) }\n    }\n    if m > 1 { serve() }\n";
+    want.extend(["done", "done"]);
     source += &format!(
         "func main() i32 {{\n    var m = 1\n{main}    for {{\n        m += 1\n        if m > 3 {{ return 0 }}\n    }}\n}}\n"
     );
@@ -200,4 +215,64 @@ fn a_loop_that_can_end_still_needs_a_return() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// ลูปที่วนตลอดและไม่มีจุดคืนค่าแทน `return` ไม่ได้ (`D-050`)
+#[test]
+fn a_loop_that_never_returns_is_reported_at_the_loop() {
+    let dir = TempDir::new("stuck");
+    // `f` เริ่มที่บรรทัด 1 ของตัวเอง และ body เริ่มที่บรรทัด 3
+    let first = PRELUDE.lines().count() + 3;
+    let mut wrong = Vec::new();
+    for (body, lines) in [
+        ("for { n += 1 }", &[0][..]),
+        ("for { }", &[0]),
+        ("for var i = 0; ; i += 1 { n += i }", &[0]),
+        ("for {\nfor { n += 1 }\n}", &[0]),
+        ("for {\nfor { break }\n}", &[0]),
+        ("for { os.exit(0) }", &[0]),
+        ("if n > 5 { return n }\nfor { n += 1 }", &[1]),
+        ("if n > 5 { for { } }\nfor { n += 1 }", &[1]),
+        ("for { n += 1 }\nfor { n += 2 }", &[0]),
+        ("if n > 5 { return n } else {\nfor { n += 1 }\n}", &[1]),
+        (
+            "if n > 5 {\nfor { n += 1 }\n} else {\nfor { n += 2 }\n}",
+            &[1, 3],
+        ),
+        (
+            "match r {\nOk(v) { return v }\nErr(_) {\nfor { n += 1 }\n}\n}",
+            &[3],
+        ),
+        ("@arena(1KB) {\nfor { n += 1 }\n}", &[1]),
+        ("@scope {\nfor { n += 1 }\n}", &[1]),
+        ("unsafe {\nfor { n += 1 }\n}", &[1]),
+    ] {
+        dir.write(&format!(
+            "{}{}func main() {{\n    io.println(f(1, Ok(1)))\n}}\n",
+            PRELUDE.replace("use std/io\n", "use std/io\nuse std/os\n"),
+            case("f", body)
+        ));
+        let out = dir.vex(&["check", "a.vex"]);
+        let log = log(&out);
+        let right = lines
+            .iter()
+            .all(|line| log.contains(&format!("--> a.vex:{}:", first + 1 + line)));
+        if out.status.code() != Some(1)
+            || log.matches("error[E0203]: this loop never ends").count() != lines.len()
+            || log.matches("error[").count() != lines.len()
+            || !right
+        {
+            wrong.push(format!("{body}\n=> {log}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+
+    // ทางที่ไปต่อได้ยังรายงานที่ฟังก์ชันเหมือนเดิม
+    dir.write(&format!(
+        "{PRELUDE}{}func main() {{ }}\n",
+        case("f", "if n > 5 { for { } }")
+    ));
+    let log = log(&dir.vex(&["check", "a.vex"]));
+    assert!(log.contains("on all control-flow paths"), "{log}");
+    assert_eq!(log.matches("error[").count(), 1, "{log}");
 }

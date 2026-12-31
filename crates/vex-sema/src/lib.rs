@@ -219,6 +219,10 @@ struct Checker {
     scope_depth: usize,
     current_ret: Type,
     current_fn_name: String,
+    /// จำนวน `return` และ `?` ที่ตรวจผ่านมาแล้ว ใช้ดูว่าในลูปมีจุดคืนค่าหรือไม่ (`D-050`)
+    exits_seen: usize,
+    /// ลูปที่ปิดเส้นทางแต่ไม่มีจุดคืนค่า และยังไม่มี `return` อื่นมารับแทน (`D-050`)
+    stuck_loops: Vec<Span>,
     imported_std: BTreeSet<String>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -247,6 +251,8 @@ impl Checker {
             scope_depth: 0,
             current_ret: Type::Void,
             current_fn_name: String::new(),
+            exits_seen: 0,
+            stuck_loops: Vec::new(),
             imported_std: BTreeSet::new(),
             diagnostics: Vec::new(),
         }
@@ -1381,6 +1387,7 @@ impl Checker {
         self.defer_depth = 0;
         self.unsafe_depth = 0;
         self.arena_depth = 0;
+        self.stuck_loops.clear();
         self.current_ret = sig.ret.clone();
         self.current_fn_name = func.name.clone();
 
@@ -1419,6 +1426,23 @@ impl Checker {
                     self.current_ret.display_name()
                 ),
             );
+        } else if self.current_ret != Type::Void {
+            let ret = self.current_ret.display_name();
+            for span in std::mem::take(&mut self.stuck_loops) {
+                self.emit(
+                    "E0203",
+                    "missing_return",
+                    span,
+                    format!(
+                        "this loop never ends and never returns `{ret}`: add a `return` inside it, add a `break` and `return` after it, or remove the return type of `{}`",
+                        func.name
+                    ),
+                    format!(
+                        "ลูปนี้ไม่มีทางออกและไม่คืนค่าชนิด `{ret}`: เพิ่ม `return` ในลูป เพิ่ม `break` แล้ว `return` หลังลูป หรือเอาชนิดที่คืนออกจาก `{}`",
+                        func.name
+                    ),
+                );
+            }
         }
         self.pop_scope();
     }
@@ -1492,10 +1516,22 @@ impl Checker {
             self.push_scope();
         }
         let mut definite_return = false;
+        let mut returns_value = false;
+        let first_stuck = self.stuck_loops.len();
         for stmt in &block.stmts {
-            if self.check_stmt(stmt) {
-                definite_return = true;
+            let known = self.stuck_loops.len();
+            let ends = self.check_stmt(stmt);
+            if ends && self.stuck_loops.len() == known {
+                returns_value = true;
             }
+            // เก็บเฉพาะลูปที่เป็นตัวปิดเส้นทางตัวแรก เส้นทางที่ไปต่อได้ให้คำสั่งถัดไปรับผิดชอบ
+            if !ends || definite_return {
+                self.stuck_loops.truncate(known);
+            }
+            definite_return |= ends;
+        }
+        if returns_value {
+            self.stuck_loops.truncate(first_stuck);
         }
         if create_scope {
             self.pop_scope();
@@ -1632,8 +1668,15 @@ impl Checker {
             Stmt::If(if_stmt) => self.check_if_stmt(if_stmt),
             Stmt::Match(m) => self.check_match_stmt(m),
             Stmt::For(for_stmt) => {
+                let exits = self.exits_seen;
+                let known = self.stuck_loops.len();
                 self.check_for_stmt(for_stmt);
-                for_stmt.never_exits()
+                self.stuck_loops.truncate(known);
+                let never_exits = for_stmt.never_exits();
+                if never_exits && self.exits_seen == exits {
+                    self.stuck_loops.push(for_stmt.span().clone());
+                }
+                never_exits
             }
             Stmt::Return { value, span } => {
                 if self.defer_depth > 0 {
@@ -1644,6 +1687,7 @@ impl Checker {
                     }
                     return false;
                 }
+                self.exits_seen += 1;
                 let expected = self.current_ret.clone();
                 match (value, expected) {
                     (None, Type::Void) => {}
@@ -2543,6 +2587,7 @@ impl Checker {
                     let _ = self.check_expr(inner, None);
                     return None;
                 }
+                self.exits_seen += 1;
                 let inner_ty = self.check_expr(inner, None)?;
                 let Type::Result { ok, err } = inner_ty else {
                     self.emit(
@@ -2659,7 +2704,10 @@ impl Checker {
                     "บล็อก `unsafe { ... }`",
                 );
                 self.unsafe_depth += 1;
+                let known = self.stuck_loops.len();
                 let ty = self.check_unsafe_expr_block(block, expected);
+                // บล็อกนี้เป็นค่าของคำสั่งที่ครอบอยู่ คำสั่งนั้นจึงเป็นผู้ปิดเส้นทาง
+                self.stuck_loops.truncate(known);
                 self.unsafe_depth -= 1;
                 ty?
             }
