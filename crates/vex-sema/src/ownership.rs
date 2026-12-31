@@ -124,6 +124,8 @@ struct ArgAccess {
     mode: ParamMode,
     path: AccessPath,
     span: Span,
+    /// อ่านแค่ความยาวของ slice หรือ `str` ซึ่งถูกคัดลอกก่อนเรียก จึง alias กับ `inout` ไม่ได้ (`D-043`)
+    is_len: bool,
 }
 
 /// ตัวแปรต้นทางที่ `match` กำลังแกะ container ออกมาอ่านอยู่ (ห้ามแก้หรือย้ายจนกว่าจะจบ `match`)
@@ -1124,7 +1126,7 @@ impl OwnershipVerifier {
                 }
                 ParamMode::Let => {
                     let mut arg_paths = Vec::new();
-                    Self::collect_access_paths(&arg.expr, idx, ParamMode::Let, &mut arg_paths);
+                    self.collect_access_paths(&arg.expr, idx, ParamMode::Let, &mut arg_paths);
                     for acc in arg_paths {
                         for frame in self.scope_frames.iter().rev() {
                             for (wp, _) in &frame.spawn_writes {
@@ -2497,6 +2499,7 @@ impl OwnershipVerifier {
                             mode: arg.mode,
                             path,
                             span: arg.span.clone(),
+                            is_len: false,
                         });
                     } else {
                         // Fail-closed (`P1`, `D-016`): `inout` ที่ระบุตัวแปรรากไม่ได้ต้องปฏิเสธ
@@ -2529,11 +2532,12 @@ impl OwnershipVerifier {
                             mode: arg.mode,
                             path,
                             span: arg.span.clone(),
+                            is_len: false,
                         });
                     }
                 }
                 ParamMode::Let => {
-                    Self::collect_access_paths(&arg.expr, idx, ParamMode::Let, &mut accesses);
+                    self.collect_access_paths(&arg.expr, idx, ParamMode::Let, &mut accesses);
                 }
             }
         }
@@ -2552,6 +2556,11 @@ impl OwnershipVerifier {
                     continue;
                 }
                 if a.mode == ParamMode::Let && b.mode == ParamMode::Let {
+                    continue;
+                }
+                // `f(inout a, a.len)`: ใน `spawn` ยังห้าม เพราะกฎข้าม task ดูทั้ง `@scope` (`D-043`)
+                let has_inout = a.mode == ParamMode::Inout || b.mode == ParamMode::Inout;
+                if has_inout && (a.is_len || b.is_len) && !self.in_spawn_args {
                     continue;
                 }
                 if a.path.overlaps(&b.path) {
@@ -2664,70 +2673,108 @@ impl OwnershipVerifier {
         }
     }
 
+    /// `expr` คือ `.len` ของ slice หรือ `str` ไม่ใช่ฟิลด์ชื่อ `len` ของ `struct`; ไม่ทราบชนิดถือว่าไม่ใช่ (`P1`)
+    fn is_view_len(&self, expr: &Expr) -> bool {
+        matches!(&expr.kind, ExprKind::Field { base, name } if name == "len"
+            && matches!(self.infer_expr_type(base), Some(Type::Slice(_) | Type::Str)))
+    }
+
+    /// เก็บการเข้าถึงใน `[...]` ของตำแหน่ง `expr` ซึ่ง `extract_place_path` ข้ามไป
+    fn collect_index_paths(
+        &self,
+        expr: &Expr,
+        arg_idx: usize,
+        mode: ParamMode,
+        out: &mut Vec<ArgAccess>,
+    ) {
+        match &expr.kind {
+            ExprKind::Field { base, .. } | ExprKind::Unary { operand: base, .. } => {
+                self.collect_index_paths(base, arg_idx, mode, out);
+            }
+            ExprKind::Index { base, index } => {
+                self.collect_index_paths(base, arg_idx, mode, out);
+                self.collect_access_paths(index, arg_idx, mode, out);
+            }
+            ExprKind::Slice { base, start, end } => {
+                self.collect_index_paths(base, arg_idx, mode, out);
+                for bound in [start, end].into_iter().flatten() {
+                    self.collect_access_paths(bound, arg_idx, mode, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// เก็บทุก `AccessPath` ที่ถูกเข้าถึงภายใน expression ของอาร์กิวเมนต์
     fn collect_access_paths(
+        &self,
         expr: &Expr,
         arg_idx: usize,
         mode: ParamMode,
         out: &mut Vec<ArgAccess>,
     ) {
         if let Some(path) = Self::extract_place_path(expr) {
+            let is_len = self.is_view_len(expr);
             out.push(ArgAccess {
                 arg_idx,
                 mode,
                 path,
                 span: expr.span.clone(),
+                is_len,
             });
+            if is_len {
+                self.collect_index_paths(expr, arg_idx, mode, out);
+            }
             return;
         }
         match &expr.kind {
             ExprKind::Unary { operand, .. } => {
-                Self::collect_access_paths(operand, arg_idx, mode, out);
+                self.collect_access_paths(operand, arg_idx, mode, out);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
-                Self::collect_access_paths(lhs, arg_idx, mode, out);
-                Self::collect_access_paths(rhs, arg_idx, mode, out);
+                self.collect_access_paths(lhs, arg_idx, mode, out);
+                self.collect_access_paths(rhs, arg_idx, mode, out);
             }
             ExprKind::Call { args, .. } => {
                 for a in args {
-                    Self::collect_access_paths(&a.expr, arg_idx, mode, out);
+                    self.collect_access_paths(&a.expr, arg_idx, mode, out);
                 }
             }
             ExprKind::Dbg { expr: inner }
             | ExprKind::Try { expr: inner }
             | ExprKind::Spawn { expr: inner } => {
-                Self::collect_access_paths(inner, arg_idx, mode, out);
+                self.collect_access_paths(inner, arg_idx, mode, out);
             }
             ExprKind::Slice { base, start, end } => {
-                Self::collect_access_paths(base, arg_idx, mode, out);
+                self.collect_access_paths(base, arg_idx, mode, out);
                 for bound in [start, end].into_iter().flatten() {
-                    Self::collect_access_paths(bound, arg_idx, mode, out);
+                    self.collect_access_paths(bound, arg_idx, mode, out);
                 }
             }
             ExprKind::Index { base, index } => {
-                Self::collect_access_paths(base, arg_idx, mode, out);
-                Self::collect_access_paths(index, arg_idx, mode, out);
+                self.collect_access_paths(base, arg_idx, mode, out);
+                self.collect_access_paths(index, arg_idx, mode, out);
             }
             ExprKind::Field { base, .. } => {
-                Self::collect_access_paths(base, arg_idx, mode, out);
+                self.collect_access_paths(base, arg_idx, mode, out);
             }
             ExprKind::StructLit { fields, .. } => {
                 for f in fields {
-                    Self::collect_access_paths(&f.value, arg_idx, mode, out);
+                    self.collect_access_paths(&f.value, arg_idx, mode, out);
                 }
             }
             ExprKind::GenericStructLit { fields, .. } => {
                 for f in fields {
-                    Self::collect_access_paths(&f.value, arg_idx, mode, out);
+                    self.collect_access_paths(&f.value, arg_idx, mode, out);
                 }
             }
             ExprKind::EnumVariant { args, .. } => {
                 for a in args {
-                    Self::collect_access_paths(a, arg_idx, mode, out);
+                    self.collect_access_paths(a, arg_idx, mode, out);
                 }
             }
             ExprKind::PointerCast { expr: inner, .. } => {
-                Self::collect_access_paths(inner, arg_idx, mode, out);
+                self.collect_access_paths(inner, arg_idx, mode, out);
             }
             ExprKind::IntLit(_)
             | ExprKind::UnitLit { .. }

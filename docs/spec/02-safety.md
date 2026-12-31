@@ -131,6 +131,7 @@ Ast<Unchecked> ──vex_sema::typecheck() (private)──► TypeCheckedAst (pr
   - ห้ามมี `inout` ซ้อนทับกับ `let` หรือ `move` บน path เดียวกัน → **`E0204`**
   - ห้ามมี `move` ซ้อนทับกับ `let`/`move`/`inout` บน path เดียวกัน → **`E0204`**
   - อนุญาตให้ส่ง `let` หลายตัวที่ path เดียวกันได้ (shared immutable read)
+  - อนุญาตให้อ่าน `P.len` ของ slice หรือ `str` คู่กับ `inout` ที่ซ้อนทับได้ เช่น `f(inout a, a.len)` ค่าที่ได้คือความยาวก่อนเรียก (`D-043`); ไม่รวม `move` และ `spawn`
 
 ### 4.4 Control-Flow Move Lattice
 แต่ละตัวแปรใน scope มีสถานะ `Live | Moved | MaybeMoved`:
