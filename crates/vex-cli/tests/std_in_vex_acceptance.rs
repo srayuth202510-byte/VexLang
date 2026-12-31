@@ -146,3 +146,92 @@ fn graph_lists_embedded_modules() {
     assert!(json.contains("\"ok\":true"), "{json}");
     assert!(json.contains("std/slices"), "{json}");
 }
+
+/// เทสต์ที่เขียนด้วย Vex ต้องรันครบทุกตัว
+#[test]
+fn std_tests_pass() {
+    let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+    let mut expected = 0;
+    for entry in must(std::fs::read_dir(&std_dir), "list std") {
+        let path = must(entry, "list std").path();
+        if path.to_string_lossy().ends_with("_test.vex") {
+            let src = must(std::fs::read_to_string(&path), "read tests");
+            expected += src.lines().filter(|l| l.starts_with("func Test")).count();
+        }
+    }
+    assert!(expected > 0, "no tests in {}", std_dir.display());
+    let dir = TempDir::new("suite");
+    let out = dir.vex(&[
+        "test",
+        "--format=json",
+        "--lang=en",
+        &std_dir.to_string_lossy(),
+    ]);
+    let json = text(&out.stdout);
+    assert!(out.status.success(), "{json}{}", text(&out.stderr));
+    assert!(json.contains("\"ok\":true"), "{json}");
+    assert!(
+        json.contains(&format!("\"tests_ran\":{expected},")),
+        "{json}"
+    );
+}
+
+#[test]
+fn sort_matches_rust_in_dev_and_release() {
+    let mut values: Vec<i64> = Vec::new();
+    let mut x: u64 = 12345;
+    for _ in 0..100_000 {
+        x = (x * 1_103_515_245 + 12345) % 2_147_483_648;
+        values.push(must(i64::try_from(x), "fits") - 1_000_000_000);
+    }
+    values.sort_unstable();
+    let hash = values
+        .iter()
+        .fold(0_i64, |h, v| h.wrapping_mul(31).wrapping_add(*v));
+
+    let dir = TempDir::new("sort");
+    dir.write(
+        "main.vex",
+        "package main
+use std/io
+use std/slices
+func main() {
+    @arena(1MB) {
+        var a []i64 = arena_alloc(100000)
+        var x u64 = 12345
+        for var i usize = 0; i < a.len; i += 1 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            a[i] = i64(x) - 1000000000
+        }
+        slices.sort(inout a)
+        var h i64 = 0
+        for var i usize = 0; i < a.len; i += 1 { h = h *% 31 +% a[i] }
+        io.println(h)
+    }
+}
+",
+    );
+    dir.check_both(&format!("{hash}\n"));
+}
+
+/// `<` รองรับเฉพาะตัวเลข การเรียง struct จึงต้องคอมไพล์ไม่ผ่าน
+#[test]
+fn sorting_structs_fails_closed() {
+    let dir = TempDir::new("structs");
+    dir.write(
+        "main.vex",
+        "package main
+use std/slices
+type P struct { k i64 }
+func main() {
+    @arena(1KB) {
+        var a []P = arena_alloc(3)
+        slices.sort(inout a)
+    }
+}
+",
+    );
+    let out = dir.vex(&["check", "--lang=en", "main.vex"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(text(&out.stderr).contains("E0202"), "{out:?}");
+}

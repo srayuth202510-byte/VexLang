@@ -1,5 +1,176 @@
 package slices
 
+// เรียงด้วยการแทรก เร็วที่สุดเมื่อมีไม่กี่ตัว
+func insertion[T](inout a []T) {
+    for var i usize = 1; i < a.len; i += 1 {
+        x := a[i]
+        var j = i
+        for j > 0 && x < a[j - 1] {
+            a[j] = a[j - 1]
+            j -= 1
+        }
+        a[j] = x
+    }
+}
+
+func sift[T](inout a []T, start usize, end usize) {
+    x := a[start]
+    var root = start
+    for root * 2 + 1 < end {
+        var child = root * 2 + 1
+        if child + 1 < end && a[child] < a[child + 1] { child += 1 }
+        if !(x < a[child]) { break }
+        a[root] = a[child]
+        root = child
+    }
+    a[root] = x
+}
+
+// ใช้เมื่อการแบ่งไม่สมดุลติดกันหลายครั้ง จึงไม่มีข้อมูลแบบใดทำให้ช้ากว่า O(n log n)
+func heap[T](inout a []T) {
+    n := a.len
+    for var i = n / 2; i > 0; i -= 1 {
+        sift(inout a, i - 1, n)
+    }
+    for var end = n - 1; end > 0; end -= 1 {
+        t := a[0]
+        a[0] = a[end]
+        a[end] = t
+        sift(inout a, 0, end)
+    }
+}
+
+func middle[T](a T, b T, c T) T {
+    if a < b {
+        if b < c { return b }
+        if a < c { return c }
+        return a
+    }
+    if a < c { return a }
+    if b < c { return c }
+    return b
+}
+
+// ย้ายค่าที่น้อยกว่า `pivot` ไปด้านซ้ายแล้วคืนจำนวน
+// สลับทุกรอบโดยไม่ถามก่อน CPU จึงไม่ต้องเดาผลเทียบ ซึ่งเร็วกว่ามากเมื่อข้อมูลสุ่ม
+func partition[T](inout a []T, pivot T) usize {
+    if a.len == 0 { return 0 }
+    first := a[0]
+    var left usize = 0
+    for var i usize = 1; i < a.len; i += 1 {
+        x := a[i]
+        a[i - 1] = a[left]
+        a[left] = x
+        if x < pivot { left += 1 }
+    }
+    a[a.len - 1] = a[left]
+    a[left] = first
+    if first < pivot { left += 1 }
+    return left
+}
+
+// ย้ายค่าที่ไม่มากกว่า `pivot` ไปด้านซ้ายแล้วคืนจำนวน
+func partition_equal[T](inout a []T, pivot T) usize {
+    var left usize = 0
+    for var i usize = 0; i < a.len; i += 1 {
+        x := a[i]
+        if !(pivot < x) {
+            a[i] = a[left]
+            a[left] = x
+            left += 1
+        }
+    }
+    return left
+}
+
+// `low` คือค่าที่ไม่มากกว่าสมาชิกตัวใดใน `a` ถ้า `pivot` เท่ากับ `low` ค่าที่เท่ากันอยู่ถูกที่แล้ว
+func quick[T](inout a []T, depth usize, low T, has_low bool) {
+    if a.len <= 12 {
+        insertion(inout a)
+        return
+    }
+    if depth == 0 {
+        heap(inout a)
+        return
+    }
+    n := a.len
+    m := n / 2
+    pivot := middle(middle(a[0], a[n / 8], a[n / 4]), middle(a[m - 1], a[m], a[m + 1]), middle(a[n - 1 - n / 4], a[n - 1 - n / 8], a[n - 1]))
+    if has_low && !(low < pivot) {
+        same := partition_equal(inout a, pivot)
+        quick(inout a[same:], depth - 1, pivot, false)
+        return
+    }
+    cut := partition(inout a, pivot)
+    quick(inout a[:cut], depth - 1, low, has_low)
+    quick(inout a[cut:], depth - 1, pivot, true)
+}
+
+func is_sorted[T](a []T) bool {
+    for var i usize = 1; i < a.len; i += 1 {
+        if a[i] < a[i - 1] { return false }
+    }
+    return true
+}
+
+func is_descending[T](a []T) bool {
+    for var i usize = 1; i < a.len; i += 1 {
+        if a[i - 1] < a[i] { return false }
+    }
+    return true
+}
+
+// เรียงจากน้อยไปมากในที่เดิม ไม่รักษาลำดับของค่าที่เท่ากัน
+pub func sort[T](inout a []T) {
+    if a.len < 2 { return }
+    if is_sorted(a) { return }
+    if is_descending(a) {
+        reverse(inout a)
+        return
+    }
+    var depth usize = 0
+    for var n = a.len; n > 1; n = n / 2 { depth += 2 }
+    first := a[0]
+    quick(inout a, depth, first, false)
+}
+
+// ตำแหน่งแรกของ `x` ใน `a` ที่เรียงแล้ว
+pub func binary_search[T](a []T, x T) Result[usize, str] {
+    var low usize = 0
+    var high = a.len
+    for low < high {
+        mid := low + (high - low) / 2
+        if a[mid] < x { low = mid + 1 } else { high = mid }
+    }
+    if low < a.len && a[low] == x { return Ok(low) }
+    return Err("not found")
+}
+
+pub func min[T](a []T) Result[T, str] {
+    if a.len == 0 { return Err("empty slice") }
+    var best = a[0]
+    for var i usize = 1; i < a.len; i += 1 {
+        if a[i] < best { best = a[i] }
+    }
+    return Ok(best)
+}
+
+pub func max[T](a []T) Result[T, str] {
+    if a.len == 0 { return Err("empty slice") }
+    var best = a[0]
+    for var i usize = 1; i < a.len; i += 1 {
+        if best < a[i] { best = a[i] }
+    }
+    return Ok(best)
+}
+
+pub func contains[T](a []T, x T) bool {
+    for var i usize = 0; i < a.len; i += 1 {
+        if a[i] == x { return true }
+    }
+    return false
+}
+
 // กลับลำดับสมาชิกในที่เดิม
 pub func reverse[T](inout a []T) {
     for var i usize = 0; i < a.len / 2; i += 1 {

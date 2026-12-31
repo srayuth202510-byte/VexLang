@@ -1,0 +1,207 @@
+package main
+
+use std/slices
+use std/testing
+
+func next(x u64) u64 {
+    return (x *% 6364136223846793005) +% 1442695040888963407
+}
+
+// ตรวจว่าเรียงแล้วและสมาชิกเท่าเดิม
+func check_sort(inout t testing.T, inout a []i64, name str) {
+    var sum i64 = 0
+    var mix i64 = 0
+    for var i usize = 0; i < a.len; i += 1 {
+        sum = sum +% a[i]
+        mix = mix ^ (a[i] *% 31)
+    }
+    slices.sort(inout a)
+    var ordered = true
+    for var i usize = 0; i < a.len; i += 1 {
+        sum = sum -% a[i]
+        mix = mix ^ (a[i] *% 31)
+        if i > 0 && a[i] < a[i - 1] { ordered = false }
+    }
+    t.Assert(ordered, name)
+    t.Assert(sum == 0 && mix == 0, name)
+}
+
+func TestSortSmall(inout t testing.T) {
+    @arena(1KB) {
+        var a []i64 = arena_alloc(4)
+        slices.sort(inout a[:0])
+        a[0] = 3
+        a[1] = 1
+        a[2] = 2
+        a[3] = 1
+        slices.sort(inout a[:1])
+        t.eq(a[0], 3)
+        slices.sort(inout a[:2])
+        t.Assert(a[0] == 1 && a[1] == 3 && a[2] == 2, "only the range is sorted")
+        slices.sort(inout a)
+        t.Assert(a[0] == 1 && a[1] == 1 && a[2] == 2 && a[3] == 3, "four")
+        var b []u8 = arena_alloc(3)
+        b[0] = 200
+        b[1] = 7
+        slices.sort(inout b)
+        t.Assert(b[0] == 0 && b[1] == 7 && b[2] == 200, "u8")
+        var f []f64 = arena_alloc(3)
+        f[0] = 2.5
+        f[1] = -1.5
+        slices.sort(inout f)
+        t.Assert(f[0] == -1.5 && f[1] == 0.0 && f[2] == 2.5, "f64")
+    }
+}
+
+func TestSortShapes(inout t testing.T) {
+    @arena(2MB) {
+        var a []i64 = arena_alloc(200000)
+        n := i64(a.len)
+        for var i i64 = 0; i < n; i += 1 { a[usize(i)] = i }
+        check_sort(inout t, inout a, "ascending")
+        for var i i64 = 0; i < n; i += 1 { a[usize(i)] = n - i }
+        check_sort(inout t, inout a, "descending")
+        for var i i64 = 0; i < n; i += 1 { a[usize(i)] = 5 }
+        check_sort(inout t, inout a, "equal")
+        for var i i64 = 0; i < n; i += 1 { a[usize(i)] = i % 7 }
+        check_sort(inout t, inout a, "few values")
+        for var i i64 = 0; i < n; i += 1 {
+            if i < n / 2 { a[usize(i)] = i } else { a[usize(i)] = n - i }
+        }
+        check_sort(inout t, inout a, "organ pipe")
+        for var i i64 = 0; i < n; i += 1 { a[usize(i)] = i % 1000 * 1000 - i }
+        check_sort(inout t, inout a, "saw")
+        var x u64 = 1
+        for var i usize = 0; i < a.len; i += 1 {
+            x = next(x)
+            a[i] = i64(x >> 1) - i64(x & 1) * 4000000000000000000
+        }
+        check_sort(inout t, inout a, "random")
+    }
+}
+
+// ทุกความยาวรอบจุดที่เปลี่ยนวิธีเรียง
+func TestSortEveryLength(inout t testing.T) {
+    @arena(4KB) {
+        var a []i64 = arena_alloc(200)
+        var x u64 = 9
+        for var len usize = 0; len <= a.len; len += 1 {
+            for var i usize = 0; i < len; i += 1 {
+                x = next(x)
+                a[i] = i64(x >> 40) % 50
+            }
+            check_sort(inout t, inout a[:len], "length")
+        }
+    }
+}
+
+// ลำดับที่เลือกมาให้การแบ่งแย่ที่สุดทุกครั้งจนต้องเปลี่ยนไปใช้ heap sort
+// สองตัวอักษรต่อหนึ่งค่า: ('A' + ค่า / 16) และ ('A' + ค่า % 16)
+func TestSortWorstCase(inout t testing.T) {
+    data := "AAJKAJAHKAGFGHJGKOANCEGGGKJHKPBDCJGJGNJJLABICPGMHAABBOAGGPHDJMLBAMKBHCHGJNLCBCIBHFHJJOBHFAHIHLBNLDDFFEHKHOCDLEDLFKHNCIKDLFEACOIAIEKEEGDEIDIHKGLGEMDKIGIJKHLHDPFBFCFDEFFFFGFHFIFJELFLFMFNFOFPGAGBGCGDGEADACAIGIAPAOGLBFBEGOBKBJHBCABPHECGCFHHCLCKDBDAHMDHDGHPDNDMICECEBIFEIEHIIEOENIKILIMINIOIPJAJBJCJDJEJFAFALJIBBBGJLBMCCCHJPCNDDKCDJDOKFEEEKEPKIKJKKKLKMKNAEAKBABLCBCMDCDIEDEJLILJLKLLLMLNLOLPMAMBMCMDMEMFMGMI"
+    @arena(4KB) {
+        var a []i64 = arena_alloc(200)
+        for var i usize = 0; i < a.len; i += 1 {
+            a[i] = i64(data[i * 2] - 65) * 16 + i64(data[i * 2 + 1] - 65)
+        }
+        check_sort(inout t, inout a, "worst case")
+    }
+}
+
+func TestSortNaN(inout t testing.T) {
+    @arena(64KB) {
+        var zero f64 = 0.0
+        nan := zero / zero
+        var a []f64 = arena_alloc(5)
+        a[0] = 2.0
+        a[1] = nan
+        a[2] = 1.0
+        a[3] = nan
+        a[4] = 0.5
+        slices.sort(inout a)
+        var sum f64 = 0.0
+        var nans i64 = 0
+        for var i usize = 0; i < a.len; i += 1 {
+            if a[i] == a[i] { sum += a[i] } else { nans += 1 }
+        }
+        t.eq(nans, 2)
+        t.Assert(sum == 3.5, "other values are kept")
+
+        // ยาวพอให้ใช้การแบ่ง ไม่ใช่ insertion sort
+        var b []f64 = arena_alloc(3000)
+        for var i usize = 0; i < b.len; i += 1 {
+            b[i] = f64(i * 7919 % 3000)
+            if i % 3 == 0 { b[i] = nan }
+        }
+        slices.sort(inout b)
+        nans = 0
+        for var i usize = 0; i < b.len; i += 1 {
+            if b[i] != b[i] { nans += 1 }
+        }
+        t.eq(nans, 1000)
+    }
+}
+
+func TestSearch(inout t testing.T) {
+    @arena(1KB) {
+        var a []i64 = arena_alloc(5)
+        a[0] = 1
+        a[1] = 3
+        a[2] = 3
+        a[3] = 3
+        a[4] = 9
+        t.eq(t.must(slices.binary_search(a, 1)), 0)
+        t.eq(t.must(slices.binary_search(a, 3)), 1)
+        t.eq(t.must(slices.binary_search(a, 9)), 4)
+        t.Assert(slices.binary_search(a, 0).is_err, "below")
+        t.Assert(slices.binary_search(a, 10).is_err, "above")
+        match slices.binary_search(a, 4) {
+            Ok(_) { t.Fail("4 is missing") }
+            Err(e) { t.eq(e, "not found") }
+        }
+        t.Assert(slices.binary_search(a[:0], 1).is_err, "empty")
+    }
+}
+
+func TestMinMax(inout t testing.T) {
+    @arena(1KB) {
+        var a []i64 = arena_alloc(4)
+        a[0] = 4
+        a[1] = -2
+        a[2] = 9
+        t.eq(t.must(slices.min(a)), -2)
+        t.eq(t.must(slices.max(a)), 9)
+        t.eq(t.must(slices.min(a[2:3])), 9)
+        match slices.min(a[:0]) {
+            Ok(_) { t.Fail("empty min") }
+            Err(e) { t.eq(e, "empty slice") }
+        }
+        match slices.max(a[:0]) {
+            Ok(_) { t.Fail("empty max") }
+            Err(e) { t.eq(e, "empty slice") }
+        }
+    }
+}
+
+func TestContains(inout t testing.T) {
+    @arena(1KB) {
+        var a []str = arena_alloc(2)
+        a[0] = "กา"
+        a[1] = "ไก่"
+        t.Assert(slices.contains(a, "ไก่"), "present")
+        t.Assert(!slices.contains(a, "ไก"), "absent")
+        t.Assert(!slices.contains(a[:0], "กา"), "empty")
+    }
+}
+
+func TestReverse(inout t testing.T) {
+    @arena(1KB) {
+        var a []i64 = arena_alloc(4)
+        for var i usize = 0; i < a.len; i += 1 { a[i] = i64(i) }
+        slices.reverse(inout a)
+        t.Assert(a[0] == 3 && a[1] == 2 && a[2] == 1 && a[3] == 0, "even")
+        slices.reverse(inout a[:3])
+        t.Assert(a[0] == 1 && a[1] == 2 && a[2] == 3 && a[3] == 0, "odd")
+        slices.reverse(inout a[:0])
+    }
+}
