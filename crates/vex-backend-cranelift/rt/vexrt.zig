@@ -2279,6 +2279,8 @@ export fn __vex_chan_send(chan: ?*Channel, val: ?[*]const u8, err_out: ?[*]u8) u
             return 1;
         }
         if (isCurrentScopeCancelled()) {
+            // การปลุกที่ได้มาอาจเป็นของช่องที่ว่าง ส่งต่อให้ผู้ส่งของ `@scope` อื่น (`BUG-041`)
+            if (ch.senders > 0 and !ch.blocked(.send)) _ = pthread_cond_signal(&ch.not_full);
             _ = pthread_mutex_unlock(&ch.mu);
             if (err_out) |dst| writeErr(dst, "cancelled");
             return 1;
@@ -2421,11 +2423,11 @@ const ChanUser = struct {
         }
     }
 
-    /// รอจน `count` thread หลับรอรับค่าจริง
+    /// รอจน `count` thread หลับอยู่จริง
     fn untilAsleep(ch: *Channel, count: usize) void {
         while (true) {
             _ = pthread_mutex_lock(&ch.mu);
-            const asleep = ch.receivers;
+            const asleep = ch.receivers + ch.senders;
             _ = pthread_mutex_unlock(&ch.mu);
             if (asleep == count) return;
             _ = sched_yield();
@@ -2490,4 +2492,37 @@ test "a lone sleeping receiver wakes for a value" {
     while (sum.load(.monotonic) != 1) _ = sched_yield();
     __vex_chan_close(ch);
     thread.join();
+}
+
+test "a cancelled sender passes its wakeup on" {
+    // `BUG-041`: ถ้าการปลุกหาย ผู้ส่งที่ไม่ถูกยกเลิกจะค้างที่ `join`
+    for (0..20) |_| {
+        const ch = __vex_chan_new(1, 8, 8, null) orelse return error.OutOfMemory;
+        defer __vex_chan_free(ch);
+        var cancelled: Scope = undefined;
+        cancelled.parent_scope = null;
+        cancelled.cancelled = .init(false);
+        var other = cancelled;
+        ChanUser.sendAll(ch, null, 1);
+        const first = try std.Thread.spawn(.{}, ChanUser.sendAll, .{ ch, &cancelled, 1 });
+        ChanUser.untilAsleep(ch, 1);
+        const second = try std.Thread.spawn(.{}, ChanUser.sendAll, .{ ch, &other, 1 });
+        ChanUser.untilAsleep(ch, 2);
+        // `cancelScope` ตั้ง flag แล้วถูกสลับออกก่อนปลุก ระหว่างนั้นมีช่องว่าง
+        cancelled.cancelled.store(true, .release);
+        var out: [64]u8 align(8) = undefined;
+        try std.testing.expectEqual(0, __vex_chan_recv(ch, &out));
+        // ไม่มีตัวใดออกจากการหลับจนกว่าจะถูกปลุก จึงรอให้ตื่นก่อนยกเลิกต่อ
+        while (true) {
+            _ = pthread_mutex_lock(&ch.mu);
+            const asleep = ch.senders;
+            _ = pthread_mutex_unlock(&ch.mu);
+            if (asleep < 2) break;
+            _ = sched_yield();
+        }
+        second.join();
+        cancelScope(&cancelled);
+        first.join();
+        try std.testing.expectEqual(1, ch.len);
+    }
 }
