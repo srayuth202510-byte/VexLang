@@ -257,10 +257,11 @@ full := a.len / k * k
      - **ฝั่งผู้ส่ง:** ต้อง detach node ออกจาก `threadlocal var live` ของ thread ผู้ส่งก่อนส่งมอบ
      - **ฝั่งผู้รับ:** ต้อง reattach node เข้า `threadlocal var live` ของ thread ผู้รับเมื่อเริ่ม task หรือรับจาก channel
    - ป้องกันการแก้ linked list `live` พร้อมกันจากหลาย thread และป้องกัน use-after-free ตอน `__vex_rt_cleanup`
-2. **Thread-local isolation บน hot path:**
+2. **สแตกของ task:** 2 MB ทุกระบบ ไม่ขึ้นกับ `ulimit -s` (thread หลักใช้ค่าของระบบตามเดิม) การเรียกซ้อนที่ลึกเกินสแตกหยุดโปรแกรมด้วย `SIGSEGV` เหมือน thread หลัก ใน dev build ฟังก์ชันเล็กเรียกซ้อนได้เกิน 10,000 ชั้น
+3. **Thread-local isolation บน hot path:**
    - `kept`, `err_trace`, `exec_trace`, และ arena bump pointers ยังคงเป็น `threadlocal` ไม่มี lock บน hot path ของโค้ดปกติ
    - เมื่อเริ่ม child thread ให้ลงทะเบียน panic receiver ภายใน thread นั้น และเมื่อจบ child thread ให้คืน `kept` ของ child นั้นทันที
-3. **Bounded `Channel[T]`:**
+4. **Bounded `Channel[T]`:**
    - `chan_new(cap)` จอง ring buffer ขนาดคงที่ `cap * sizeof(T)` เพียงครั้งเดียว (`cap == 0`, multiplication overflow, หรือจองไม่พอ → panic **`E0910`** แบบ fail-closed)
    - ห้ามขยาย buffer หรือจอง heap เพิ่มระหว่าง `ch.send(...)`
    - `ch.send(move v)`: บล็อกเมื่อ buffer เต็ม; คืน `Err("channel closed")` หากปิดแล้ว

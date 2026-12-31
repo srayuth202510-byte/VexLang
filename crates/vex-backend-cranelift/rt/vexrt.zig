@@ -18,6 +18,9 @@ extern fn fflush(stream: *File) c_int;
 const Pthread = ?*anyopaque;
 const PthreadStart = *const fn (?*anyopaque) callconv(.c) ?*anyopaque;
 extern fn pthread_create(thread: *Pthread, attr: ?*const anyopaque, start: PthreadStart, arg: ?*anyopaque) c_int;
+extern fn pthread_attr_init(attr: *std.c.pthread_attr_t) c_int;
+extern fn pthread_attr_setstacksize(attr: *std.c.pthread_attr_t, size: usize) c_int;
+extern fn pthread_attr_destroy(attr: *std.c.pthread_attr_t) c_int;
 extern fn pthread_join(thread: Pthread, retval: ?*?*anyopaque) c_int;
 extern fn pthread_exit(retval: ?*anyopaque) noreturn;
 extern fn pthread_mutex_init(mutex: *std.c.pthread_mutex_t, attr: ?*const anyopaque) c_int;
@@ -1986,6 +1989,17 @@ export fn __vex_scope_enter() ?*Scope {
     return s;
 }
 
+/// สแตกของ task เท่ากันทุกระบบ; ค่าปริยาย 8 MB ของ glibc เกินที่มันเก็บไว้ใช้ซ้ำ ทุก `spawn` จึงต้องขอหน่วยความจำใหม่
+const task_stack_size = 2 * 1024 * 1024;
+
+fn startThread(t: *Task) bool {
+    var attr: std.c.pthread_attr_t = undefined;
+    if (pthread_attr_init(&attr) != 0) return false;
+    defer _ = pthread_attr_destroy(&attr);
+    if (pthread_attr_setstacksize(&attr, task_stack_size) != 0) return false;
+    return pthread_create(&t.thread, &attr, taskTrampoline, t) == 0;
+}
+
 export fn __vex_task_spawn(
     scope: ?*Scope,
     thunk: ?ThunkFn,
@@ -2026,7 +2040,7 @@ export fn __vex_task_spawn(
         .result_offset = roff,
         .result_size = rsz,
     };
-    if (pthread_create(&t.thread, null, taskTrampoline, t) != 0) {
+    if (!startThread(t)) {
         if (buf) |p| free(p);
         free(t);
         return null;

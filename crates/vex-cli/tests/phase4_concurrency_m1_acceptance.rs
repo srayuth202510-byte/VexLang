@@ -429,3 +429,53 @@ func main() i32 {
     assert!(r_musl.status.success());
     assert_eq!(String::from_utf8_lossy(&r_musl.stdout), "42\n");
 }
+
+/// สแตกของ task เป็น 2 MB เสมอ ไม่ตาม `ulimit -s` ซึ่งเป็นค่าปริยายของ `pthread_create`
+#[cfg(target_os = "linux")]
+#[test]
+fn task_stack_does_not_depend_on_the_system_default() {
+    let dir = TempDir::new("stack");
+    let src = dir.path().join("app.vex");
+    let code = "package main
+use std/io
+func down(n i64) i64 {
+    if n == 0 {
+        return 0
+    }
+    return down(n - 1) + n % 3
+}
+func main() {
+    @scope {
+        t := spawn down(10000)
+        io.println(t.join())
+    }
+}
+";
+    if let Err(e) = std::fs::write(&src, code) {
+        panic!("write source: {e}");
+    }
+    let src = src.display().to_string();
+    let bin = dir.path().join("app").display().to_string();
+    for extra in [&[][..], &["--release"][..]] {
+        let build = run_vex(&[&["build", &src, "-o", &bin], extra].concat());
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        // 256 KB ไม่พอสำหรับการเรียกซ้อนใน dev build
+        let run = match Command::new("sh")
+            .args(["-c", "ulimit -s 256 && exec \"$0\"", &bin])
+            .output()
+        {
+            Ok(out) => out,
+            Err(e) => panic!("run: {e}"),
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "10000\n",
+            "{extra:?}: {:?}",
+            run.status
+        );
+    }
+}
