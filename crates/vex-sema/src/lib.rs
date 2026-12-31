@@ -2295,9 +2295,9 @@ impl Checker {
     fn is_untyped_literal(expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::IntLit(_) | ExprKind::UnitLit { .. } | ExprKind::FloatLit(_) => true,
-            // `~0x0f & a` ให้ชนิดตาม `a` เหมือน `0x0f & a` (`D-042`)
+            // `-1 ^ a` และ `~0x0f & a` ให้ชนิดตาม `a` เหมือน `1 ^ a` (`BUG-035`, `D-042`)
             ExprKind::Unary {
-                op: UnaryOp::BitNot,
+                op: UnaryOp::Neg | UnaryOp::BitNot,
                 operand,
             } => Self::is_untyped_literal(operand),
             _ => false,
@@ -3817,20 +3817,8 @@ impl Checker {
     /// ตรวจว่า expression เป็น literal หรือ unary negation ของ literal (ใช้ประกอบการ infer generic)
     fn is_literal_like(expr: &Expr) -> bool {
         match &expr.kind {
-            ExprKind::IntLit(_)
-            | ExprKind::FloatLit(_)
-            | ExprKind::UnitLit { .. }
-            | ExprKind::StrLit(_)
-            | ExprKind::BoolLit(_) => true,
-            ExprKind::Unary {
-                op: UnaryOp::Neg,
-                operand,
-            } => matches!(operand.kind, ExprKind::IntLit(_) | ExprKind::FloatLit(_)),
-            ExprKind::Unary {
-                op: UnaryOp::BitNot,
-                ..
-            } => Self::is_untyped_literal(expr),
-            _ => false,
+            ExprKind::StrLit(_) | ExprKind::BoolLit(_) => true,
+            _ => Self::is_untyped_literal(expr),
         }
     }
 

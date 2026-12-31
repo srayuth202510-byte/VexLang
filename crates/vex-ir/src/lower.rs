@@ -2356,9 +2356,9 @@ impl<'m> FnLowerer<'m> {
     fn is_untyped_literal(expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::IntLit(_) | ExprKind::UnitLit { .. } | ExprKind::FloatLit(_) => true,
-            // `~0x0f & a` ให้ชนิดตาม `a` เหมือน `0x0f & a` (`D-042`)
+            // `-1 ^ a` และ `~0x0f & a` ให้ชนิดตาม `a` เหมือน `1 ^ a` (`BUG-035`, `D-042`)
             ExprKind::Unary {
-                op: UnaryOp::BitNot,
+                op: UnaryOp::Neg | UnaryOp::BitNot,
                 operand,
             } => Self::is_untyped_literal(operand),
             _ => false,

@@ -334,3 +334,33 @@ fn formatter_keeps_the_new_forms() {
     let shown = if got == messy { text(&out.stdout) } else { got };
     assert_eq!(shown, clean);
 }
+
+/// `-1 ^ a` ต้องใช้ชนิดของ `a` เหมือน `1 ^ a` และ `a ^ -1` (`BUG-035`)
+#[test]
+fn negative_literals_take_the_type_of_the_other_side() {
+    let dir = TempDir::new("negative_lhs");
+    let decl = "var a i8 = 5\nvar u u8 = 5\nvar f f32 = 2.0\n";
+    for (expr, stdout) in [
+        ("-1 ^ a", "-6\n"),
+        ("-1 + a", "4\n"),
+        ("-128 ^ a", "-123\n"),
+        ("-1 < a", "true\n"),
+        ("-1 == a", "false\n"),
+        ("- -1 ^ a", "4\n"),
+        ("~-1 | a", "5\n"),
+        ("-1.5 * f", "-3.0\n"),
+        // ไม่มีชนิดให้ตาม จึงเป็น `i64` เหมือนเดิม
+        ("-1 ^ 5", "-6\n"),
+    ] {
+        dir.expect_output(&program(&format!("{decl}io.println({expr})")), stdout);
+    }
+    for (expr, message) in [
+        ("-129 ^ a", "does not fit in `i8`"),
+        ("-1 ^ u", "type mismatch"),
+        ("-1 * f", "type mismatch"),
+        ("-1 + 1.5", "type mismatch"),
+    ] {
+        let err = dir.expect_error(&program(&format!("{decl}io.println({expr})")), "E0202");
+        assert!(err.contains(message), "{expr}: {err}");
+    }
+}
