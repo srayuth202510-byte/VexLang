@@ -323,6 +323,73 @@ pub enum ForStmt {
     },
 }
 
+impl ForStmt {
+    /// ลูปไม่มีเงื่อนไขและไม่มี `break` ของตัวเอง โค้ดหลังลูปจึงไม่มีวันทำงาน (`D-049`)
+    ///
+    /// ดูจากรูปของโค้ดเท่านั้น: `for true` และ `break` ที่ไม่มีวันถึงยังถือว่าลูปจบได้
+    #[must_use]
+    pub fn never_exits(&self) -> bool {
+        match self {
+            Self::Infinite { body, .. }
+            | Self::Classic {
+                cond: None, body, ..
+            } => !body.has_break(),
+            Self::While { .. } | Self::Classic { cond: Some(_), .. } => false,
+        }
+    }
+}
+
+impl Block {
+    /// มี `break` ที่ออกจากลูปซึ่งครอบบล็อกนี้หรือไม่ ไม่นับ `break` ของลูปที่ซ้อนข้างใน
+    fn has_break(&self) -> bool {
+        self.stmts.iter().any(Stmt::has_break)
+    }
+}
+
+impl Stmt {
+    /// เขียนครบทุกแบบ เพื่อให้คำสั่งใหม่ที่มีบล็อกข้างในต้องมาตัดสินที่นี่
+    fn has_break(&self) -> bool {
+        match self {
+            Self::Break { .. } => true,
+            Self::If(stmt) => stmt.has_break(),
+            Self::Match(stmt) => {
+                stmt.arms.iter().any(|arm| arm.body.has_break())
+                    || stmt.else_block.as_ref().is_some_and(Block::has_break)
+            }
+            Self::Unsafe { body, .. }
+            | Self::Arena { body, .. }
+            | Self::Scope { body, .. }
+            | Self::Defer {
+                body: DeferBody::Block(body),
+                ..
+            } => body.has_break(),
+            Self::For(_)
+            | Self::Defer {
+                body: DeferBody::Expr(_),
+                ..
+            }
+            | Self::ShortVarDecl { .. }
+            | Self::VarDecl { .. }
+            | Self::Assign { .. }
+            | Self::Return { .. }
+            | Self::Continue { .. }
+            | Self::ContractCheck { .. }
+            | Self::Expr { .. } => false,
+        }
+    }
+}
+
+impl IfStmt {
+    fn has_break(&self) -> bool {
+        self.then_block.has_break()
+            || match &self.else_branch {
+                Some(ElseBranch::If(stmt)) => stmt.has_break(),
+                Some(ElseBranch::Block(block)) => block.has_break(),
+                None => false,
+            }
+    }
+}
+
 /// นิพจน์ (Expression) พร้อมตำแหน่งจริงในไฟล์ซอร์ส
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expr {

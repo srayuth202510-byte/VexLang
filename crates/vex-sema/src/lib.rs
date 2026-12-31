@@ -1503,7 +1503,7 @@ impl Checker {
         definite_return
     }
 
-    /// ตรวจคำสั่งหนึ่งคำสั่งและคืน `true` เมื่อเส้นทางนี้ `return` แน่นอน
+    /// ตรวจคำสั่งหนึ่งคำสั่งและคืน `true` เมื่อเส้นทางนี้ `return` แน่นอน หรือไม่มีวันไปต่อ (`D-049`)
     fn check_stmt(&mut self, stmt: &Stmt) -> bool {
         match stmt {
             Stmt::ShortVarDecl { name, value, span } => {
@@ -1633,7 +1633,7 @@ impl Checker {
             Stmt::Match(m) => self.check_match_stmt(m),
             Stmt::For(for_stmt) => {
                 self.check_for_stmt(for_stmt);
-                false
+                for_stmt.never_exits()
             }
             Stmt::Return { value, span } => {
                 if self.defer_depth > 0 {

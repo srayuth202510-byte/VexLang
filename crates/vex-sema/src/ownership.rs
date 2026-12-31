@@ -453,7 +453,8 @@ impl OwnershipVerifier {
         self.pop_scope();
     }
 
-    /// คืน `true` หาก block นี้จบด้วยการควบคุมการไหลเสมอ (`return` / `break` / `continue`)
+    /// คืน `true` หาก block นี้จบด้วยการควบคุมการไหลเสมอ (`return` / `break` / `continue`
+    /// หรือลูปที่ไม่มีทางออก)
     fn check_block(&mut self, block: &Block, create_scope: bool) -> bool {
         if create_scope {
             self.push_scope();
@@ -716,7 +717,7 @@ impl OwnershipVerifier {
             Stmt::Match(m) => self.check_match(m),
             Stmt::For(for_stmt) => {
                 self.check_for(for_stmt);
-                false
+                for_stmt.never_exits()
             }
             Stmt::Return { value, .. } => {
                 if let Some(expr) = value {
