@@ -15,9 +15,11 @@ use vex_parser::{
 use crate::provenance::{OS_ARGS, REACH_NONE, Reach, Source, Sources, UNKNOWN};
 use crate::types::{FuncSig, StructInfo, Type, is_place_expr};
 use crate::{BuildProfile, TypeCheckedAst, TypedAst};
+use scope::Scope;
 
 mod races;
 mod ranges;
+mod scope;
 
 /// สถานะความเป็นเจ้าของของตัวแปรตาม Control-Flow Move Lattice
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,15 +208,15 @@ impl OwnVar {
 }
 
 /// ภาพจำลองสถานะ ownership ของทุก lexical scope ใช้สำหรับเปรียบเทียบและ join ข้ามกิ่ง
-type ScopeSnapshot = Vec<BTreeMap<String, OwnVar>>;
+type ScopeSnapshot = Vec<Scope>;
 
 /// เฟรมติดตามสถานะ `continue` และ `break` ของลูป `for` ที่ครอบอยู่
 #[derive(Debug, Clone)]
 struct LoopFrame {
     /// ลำดับ scope แรกของ body ลูป (ใช้รันผลของ `defer` ตอน `break`/`continue`)
     scope_depth: usize,
-    /// รายชื่อตัวแปรนอกลูปที่อยู่ในสถานะ `Live` ตอนเริ่มเข้าลูป
-    pre_live_outer: Vec<(String, Span)>,
+    /// สถานะของตัวแปรตอนเริ่มเข้าลูป
+    before: ScopeSnapshot,
     continue_snapshots: Vec<ScopeSnapshot>,
     break_snapshots: Vec<ScopeSnapshot>,
     span: (usize, usize),
@@ -338,7 +340,7 @@ impl OwnershipVerifier {
 
     /// เปิด lexical scope ใหม่พร้อมรายการ `defer_reads` และ `defer_moves`
     fn push_scope(&mut self) {
-        self.scopes.push(BTreeMap::new());
+        self.scopes.push(Scope::default());
         self.defer_reads.push(Vec::new());
         self.defer_moves.push(Vec::new());
     }
@@ -872,15 +874,7 @@ impl OwnershipVerifier {
                 // `BUG-006`: รัน Stage-2 ครบทุกกฎ (region escape, `INH-002` taint, exclusivity, live-ness)
                 // ภายใต้ `region_stack` ปัจจุบัน (ตรงตาม §5.1) โดย snapshot/restore เฉพาะ `MoveState`
                 // เพื่อไม่ให้ `move` ใน `defer` ทำให้ตัวแปรตายก่อนคำสั่งถัดไปใน body ทำงาน
-                let saved_states: Vec<Vec<(String, MoveState)>> = self
-                    .scopes
-                    .iter()
-                    .map(|sc| {
-                        sc.iter()
-                            .map(|(k, v)| (k.clone(), v.state.clone()))
-                            .collect()
-                    })
-                    .collect();
+                let saved = self.scopes.clone();
                 let outer_defer = self.defer_block.replace(self.scopes.len());
                 match body {
                     DeferBody::Block(block) => {
@@ -894,15 +888,18 @@ impl OwnershipVerifier {
                 // `defer` ที่ลงทะเบียนก่อนหน้าจะรันทีหลัง (LIFO) จึงห้ามแตะตัวแปรที่ `defer` นี้โอนออกไปแล้ว
                 self.check_defer_reads_down_to(0);
                 let mut moves = Vec::new();
-                for (sc, saved) in self.scopes.iter_mut().zip(saved_states) {
-                    for (name, state) in saved {
-                        if let Some(var) = sc.get_mut(&name) {
-                            if state == MoveState::Live
+                for (scope, saved) in self.scopes.iter_mut().zip(&saved) {
+                    for (name, old) in saved.iter() {
+                        if scope.get(name).is_none_or(|var| var.state == old.state) {
+                            continue;
+                        }
+                        if let Some(var) = scope.get_mut(name) {
+                            if old.state == MoveState::Live
                                 && let Some(span) = var.state.move_span()
                             {
-                                moves.push((name, span.clone()));
+                                moves.push((name.to_string(), span.clone()));
                             }
-                            var.state = state;
+                            var.state = old.state.clone();
                         }
                     }
                 }
@@ -1987,14 +1984,13 @@ impl OwnershipVerifier {
         body: &Block,
         loop_span: &Span,
     ) -> (Vec<ScopeSnapshot>, Option<ScopeSnapshot>) {
-        let pre_live_outer = self.collect_live_outer_vars(loop_span);
         let induction = self.find_induction(cond, post, body);
 
         self.loop_depth += 1;
         self.loop_spans.push(loop_span.clone());
         self.loop_frames.push(LoopFrame {
             scope_depth: self.scopes.len(),
-            pre_live_outer,
+            before: self.scopes.clone(),
             continue_snapshots: Vec::new(),
             break_snapshots: Vec::new(),
             span: (loop_span.byte_start, loop_span.byte_end),
@@ -2034,7 +2030,7 @@ impl OwnershipVerifier {
                 self.check_expr(c);
             }
             self.other_paths.truncate(known);
-            self.check_loop_back_edge(&frame.pre_live_outer);
+            self.check_loop_back_edge(&frame.before, loop_span);
             self.check_next_iteration(first_touch, &frame);
             back_edge_snap = Some(self.scopes.clone());
         }
@@ -2047,41 +2043,37 @@ impl OwnershipVerifier {
     fn absorb_flow_facts(entry: &mut ScopeSnapshot, back_edge: &ScopeSnapshot) -> bool {
         let mut changed = false;
         for (scope, later) in entry.iter_mut().zip(back_edge) {
-            for (name, var) in scope.iter_mut() {
-                let Some(new) = later.get(name) else {
-                    continue;
-                };
+            scope.merge_changed(later, |var, new| {
                 changed |= var.sources.absorb(&new.sources);
                 changed |= var.absorb_task_meta(new);
                 if new.zero_on_free_tainted && !var.zero_on_free_tainted {
                     changed = true;
                     var.zero_on_free_tainted = true;
                 }
-            }
+            });
         }
         changed
     }
 
-    /// เก็บรายชื่อตัวแปรนอกลูปที่ยัง `Live` อยู่ก่อนเข้า body เพื่อตรวจ move ในลูปตอน back-edge
-    fn collect_live_outer_vars(&self, span: &Span) -> Vec<(String, Span)> {
-        let mut out = Vec::new();
-        for scope in &self.scopes {
-            for (name, var) in scope {
-                if var.declared_loop_depth <= self.loop_depth && var.state == MoveState::Live {
-                    out.push((name.clone(), span.clone()));
-                }
+    /// ยิง `E0208` หากตัวแปรนอกลูปถูก `move` ในลูปโดยไม่ได้กำหนดค่าใหม่ให้ครบทุกรอบ
+    fn check_loop_back_edge(&mut self, before: &ScopeSnapshot, loop_span: &Span) {
+        let mut moved: BTreeMap<String, Span> = BTreeMap::new();
+        for (name, var) in self.scopes.iter().flat_map(Scope::iter) {
+            if var.state != MoveState::Live
+                && let Some(span) = self.lookup_var(name).and_then(|v| v.state.move_span())
+            {
+                moved.insert(name.to_string(), span.clone());
             }
         }
-        out
-    }
-
-    /// ยิง `E0208` หากตัวแปรนอกลูปถูก `move` ในลูปโดยไม่ได้กำหนดค่าใหม่ให้ครบทุกรอบ
-    fn check_loop_back_edge(&mut self, pre_live_outer: &[(String, Span)]) {
-        for (name, loop_span) in pre_live_outer {
-            let moved_span = self
-                .lookup_var(name)
-                .and_then(|v| v.state.move_span().cloned());
-            if let Some(m_span) = moved_span {
+        for scope in before {
+            for (name, m_span) in &moved {
+                // `loop_depth` นับลูปนี้แล้ว จึงน้อยกว่าเมื่อประกาศไว้นอกลูป
+                let was_live = scope.get(name).is_some_and(|var| {
+                    var.declared_loop_depth < self.loop_depth && var.state == MoveState::Live
+                });
+                if !was_live {
+                    continue;
+                }
                 self.emit_with_edit(
                     "E0208",
                     "use_after_move",
@@ -2089,7 +2081,7 @@ impl OwnershipVerifier {
                     format!("variable `{name}` moved inside `for` loop without being re-initialized on every iteration"),
                     format!("ตัวแปร `{name}` ถูก `move` ภายในลูป `for` โดยไม่ได้กำหนดค่าใหม่ให้ครบทุกรอบ"),
                     SuggestedEdit {
-                        span: m_span,
+                        span: m_span.clone(),
                         replacement: name.clone(),
                         description: format!(
                             "นำ `move` ออกจาก `{name}` ในลูป หรือกำหนดค่า `{name} = ...` ใหม่ก่อนจบแต่ละรอบ (ลูปเริ่มที่บรรทัด {})",
@@ -2109,14 +2101,12 @@ impl OwnershipVerifier {
         let mut out = first.clone();
         for snap in snaps.iter().skip(1) {
             for (out_scope, in_scope) in out.iter_mut().zip(snap.iter()) {
-                for (name, out_var) in out_scope.iter_mut() {
-                    if let Some(in_var) = in_scope.get(name) {
-                        out_var.state = MoveState::join(&out_var.state, &in_var.state);
-                        out_var.zero_on_free_tainted |= in_var.zero_on_free_tainted;
-                        out_var.sources.absorb(&in_var.sources);
-                        out_var.absorb_task_meta(in_var);
-                    }
-                }
+                out_scope.merge_changed(in_scope, |out_var, in_var| {
+                    out_var.state = MoveState::join(&out_var.state, &in_var.state);
+                    out_var.zero_on_free_tainted |= in_var.zero_on_free_tainted;
+                    out_var.sources.absorb(&in_var.sources);
+                    out_var.absorb_task_meta(in_var);
+                });
             }
         }
         out
@@ -4251,13 +4241,18 @@ impl OwnershipVerifier {
             return;
         };
         let mut stored: BTreeMap<usize, Sources> = BTreeMap::new();
-        for var in self.scopes.iter_mut().flat_map(BTreeMap::values_mut) {
-            for levels in var.sources.levels_to(memory) {
-                let seen = stored
-                    .entry(levels)
-                    .or_insert_with(|| values.clone().nested(levels));
-                var.sources.absorb(seen);
-            }
+        for scope in &mut self.scopes {
+            scope.update_where(
+                |var| !var.sources.levels_to(memory).is_empty(),
+                |var| {
+                    for levels in var.sources.levels_to(memory) {
+                        let seen = stored
+                            .entry(levels)
+                            .or_insert_with(|| values.clone().nested(levels));
+                        var.sources.absorb(seen);
+                    }
+                },
+            );
         }
         // `p := &x` แล้ว `*p = v` เปลี่ยนค่าของ `x` เอง
         for (depth, name) in memory.iter().filter_map(|m| m.variable()) {
@@ -4362,10 +4357,8 @@ impl OwnershipVerifier {
         update: impl Fn(&mut OwnVar),
     ) {
         let mut scopes = std::mem::take(&mut self.scopes);
-        for var in scopes.iter_mut().flat_map(BTreeMap::values_mut) {
-            if select(self, var.ty.as_ref()) {
-                update(var);
-            }
+        for scope in &mut scopes {
+            scope.update_where(|var| select(self, var.ty.as_ref()), &update);
         }
         self.scopes = scopes;
     }

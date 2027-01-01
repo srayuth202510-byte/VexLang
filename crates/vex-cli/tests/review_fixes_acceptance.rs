@@ -1001,3 +1001,28 @@ fn lock_file_escapes_the_package_name() {
     let out = dir.vex(&["run", "--locked", "main.vex"]);
     assert!(out.status.success(), "{out:?}");
 }
+
+/// `BUG-067`: ทางแยกหลายจุดในฟังก์ชันที่มีตัวแปรมากต้องไม่ทำให้ `check` ช้าเป็นกำลังสอง
+#[test]
+fn many_branches_with_many_variables_check_quickly() {
+    let dir = TempDir::new("many_branches");
+    let lines = |line: fn(usize) -> String| (0..3200).map(line).collect::<String>();
+    let ifs = lines(|i| format!("t{i} := s\nif t{i} > 9 {{ s = 1 }}\n"));
+    let loops = lines(|i| format!("t{i} := s\nfor s > 9 {{ s -= t{i} }}\n"));
+    let matches = lines(|i| {
+        format!("t{i} := s\nmatch g(t{i}) {{ Ok(v) {{ s = v }}\n Err(_) {{ s = 0 }} }}\n")
+    });
+    for (kind, body) in [("if", ifs), ("for", loops), ("match", matches)] {
+        dir.write(
+            "main.vex",
+            &format!(
+                "package main\nfunc g(a i64) Result[i64, str] {{ return Ok(a) }}\nfunc f(a i64) i64 {{\nvar s i64 = a\n{body}return s\n}}\nfunc main() {{\n_ = f(3)\n}}\n"
+            ),
+        );
+        let start = std::time::Instant::now();
+        let out = dir.vex_limited(&["check", "main.vex"]);
+        let took = start.elapsed();
+        assert!(out.status.success(), "{kind}: {took:?} {out:?}");
+        assert!(took.as_secs() < 5, "{kind}: {took:?}");
+    }
+}

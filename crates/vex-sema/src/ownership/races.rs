@@ -1058,7 +1058,8 @@ impl OwnershipVerifier {
         for scopes in snapshots.chain(&self.other_paths).chain([&self.scopes]) {
             // สิ่งที่อยู่ใน `Channel` กลับมาได้ทาง `recv` ซึ่งนับเป็นก้อนใหม่
             let holds = |v: &&super::OwnVar| !matches!(v.ty, Some(Type::Channel(_)));
-            for var in scopes.iter().flat_map(BTreeMap::values).filter(holds) {
+            let vars = scopes.iter().flat_map(super::Scope::iter);
+            for var in vars.map(|(_, var)| var).filter(holds) {
                 for s in var.sources.iter().chain(
                     var.task_join_sources
                         .iter()
