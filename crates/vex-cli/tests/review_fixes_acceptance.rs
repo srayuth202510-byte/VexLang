@@ -763,27 +763,38 @@ fn many_short_ifs_build_quickly_in_release() {
     let dir = TempDir::new("many_ifs");
     let scalar = "if s > 10 { s = s - 7 } else { s = s + 3 }\n";
     let slice = "if xs[i] > s { s = xs[i] - 2 }\nif s > 20 { s = s - 19 }\n";
-    for (kind, line, count) in [("scalar", scalar, 1600), ("slice", slice, 800)] {
-        dir.write(
-            "main.vex",
-            &format!(
-                "package main\nuse std/io\nfunc f(xs []i64, i usize, a i64) i64 {{\nvar s i64 = a\n{}return s\n}}\nfunc main() {{\n@arena(4096) {{\nvar xs []i64 = arena_alloc(3)\nxs[0] = 4\nxs[1] = 25\nxs[2] = 9\nio.println(f(xs, 1, 5))\nio.println(f(xs, 2, 1))\n}}\n}}\n",
-                line.repeat(count)
-            ),
-        );
+    let build = ["build", "--release", "main.vex", "-o", "main.bin"];
+    for (kind, line, ifs_per_line) in [("scalar", scalar, 1), ("slice", slice, 2)] {
+        let write = |ifs: usize| {
+            let body = line.repeat(ifs / ifs_per_line);
+            dir.write(
+                "main.vex",
+                &format!(
+                    "package main\nuse std/io\nfunc f(xs []i64, i usize, a i64) i64 {{\nvar s i64 = a\n{body}return s\n}}\nfunc main() {{\n@arena(4096) {{\nvar xs []i64 = arena_alloc(3)\nxs[0] = 4\nxs[1] = 25\nxs[2] = 9\nio.println(f(xs, 1, 5))\nio.println(f(xs, 2, 1))\n}}\n}}\n"
+                ),
+            );
+        };
+
+        // เทียบผลด้วยโปรแกรมเล็ก เพราะการรันแบบ dev ใช้เวลาส่วนใหญ่ของเทสต์
+        write(100);
         let dev = dir.vex_limited(&["run", "main.vex"]);
         assert!(
             dev.status.success() && !dev.stdout.is_empty(),
             "{kind}: {dev:?}"
         );
-        let start = std::time::Instant::now();
-        let out = dir.vex_limited(&["build", "--release", "main.vex", "-o", "main.bin"]);
-        let took = start.elapsed();
-        assert!(out.status.success(), "{kind}: {took:?} {out:?}");
-        assert!(took.as_secs() < 20, "{kind}: {took:?}");
+        let out = dir.vex_limited(&build);
+        assert!(out.status.success(), "{kind}: {out:?}");
         let release = must(Command::new(dir.0.join("main.bin")).output(), "run binary");
         assert!(release.status.success(), "{kind}: {release:?}");
         assert_eq!(release.stdout, dev.stdout, "{kind}");
+
+        // ก่อนแก้ใช้ 17 วินาทีขึ้นไป หลังแก้ราว 2 วินาที เผื่อไว้สำหรับเครื่องที่ช้ากว่า
+        write(1000);
+        let start = std::time::Instant::now();
+        let out = dir.vex_limited(&build);
+        let took = start.elapsed();
+        assert!(out.status.success(), "{kind}: {took:?} {out:?}");
+        assert!(took.as_secs() < 10, "{kind}: {took:?}");
     }
 }
 
