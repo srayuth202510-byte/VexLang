@@ -568,56 +568,25 @@ func main() {
 
 /// `exp`, `log`, `sin`, `cos` ต่างจากค่าจริงไม่เกิน 1 หลักท้าย และ dev กับ `--release` ตรงกันทุก bit
 ///
-/// ค่าของ Rust มาจาก libm ของเครื่องซึ่งคลาดได้เองเล็กน้อย จึงยอมให้ต่างกัน 1 หลักท้าย
+/// เทียบกับค่าที่คำนวณไว้ล่วงหน้า ไม่ใช่ `f64::cos` ของ Rust ซึ่งเรียก libm ของเครื่อง (`BUG-070`)
 #[test]
-fn transcendental_math_is_close_to_rust_and_same_in_release() {
+fn transcendental_math_is_within_one_ulp_and_same_in_release() {
+    let bits = |s: &str| must(u64::from_str_radix(s, 16), "parse bits");
+    let rows: Vec<(&str, f64, u64)> = include_str!("data/math_reference.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| {
+            let parts: Vec<&str> = l.split(' ').collect();
+            assert_eq!(parts.len(), 3, "{l}");
+            (parts[0], f64::from_bits(bits(parts[1])), bits(parts[2]))
+        })
+        .collect();
+    assert!(rows.len() > 500, "{} rows", rows.len());
+    let calls: String = rows
+        .iter()
+        .map(|(name, x, _)| format!("io.println(math.{name}({x:.1100}))\n"))
+        .collect();
     let dir = TempDir::new("math_waves");
-    let mut angles = vec![
-        std::f64::consts::FRAC_PI_4,
-        1_647_098.999_999_999_8,
-        1_647_099.0,
-        -1_647_099.0,
-        1e22,
-        f64::MAX,
-        // ค่า `f64` ที่ใกล้จำนวนเท่าของ pi/2 มากที่สุด
-        6_381_956_970_095_103.0 * 2f64.powi(797),
-    ];
-    let mut powers = vec![1.0, 709.78, -708.5, -740.0, -745.1, 0.346_573_59];
-    let mut sizes = vec![
-        5e-324,
-        1e-310,
-        f64::MIN_POSITIVE,
-        f64::MAX,
-        0.999_999_999_999_999_9,
-    ];
-    let mut state: u64 = 11;
-    for i in 0..60_i32 {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let unit = (state >> 11) as f64 / 2f64.powi(53);
-        angles.push((unit - 0.5) * 2f64.powi(i));
-        angles.push(f64::from(i) * std::f64::consts::FRAC_PI_2);
-        powers.push((unit - 0.5) * 1400.0);
-        sizes.push((unit + 0.5) * 2f64.powi(i * 30 - 900));
-        sizes.push(0.5 + unit * 1.5);
-    }
-    let mut calls = String::new();
-    let mut want = Vec::new();
-    let mut add = |name: &str, x: f64, y: f64| {
-        calls += &format!("io.println(math.{name}({x:.1100}))\n");
-        want.push((format!("{name}({x:?})"), y));
-    };
-    for x in angles {
-        add("sin", x, x.sin());
-        add("cos", x, x.cos());
-    }
-    for x in powers {
-        add("exp", x, x.exp());
-    }
-    for x in sizes {
-        add("log", x, x.ln());
-    }
     dir.write(
         "main.vex",
         &format!("package main\nuse std/io\nuse std/math\nfunc main() {{\n{calls}}}\n"),
@@ -625,11 +594,12 @@ fn transcendental_math_is_close_to_rust_and_same_in_release() {
     let dev = dir.vex(&["run", "--lang=en", "main.vex"]);
     assert!(dev.status.success(), "{dev:?}");
     let shown = text(&dev.stdout);
-    assert_eq!(shown.lines().count(), want.len());
-    for (line, (call, y)) in shown.lines().zip(&want) {
+    assert_eq!(shown.lines().count(), rows.len());
+    for (line, (name, x, want)) in shown.lines().zip(&rows) {
         let got: f64 = must(line.parse(), "parse result");
-        let apart = got.to_bits().abs_diff(y.to_bits());
-        assert!(apart <= 1, "{call}: got {got:?}, want {y:?}");
+        let want = f64::from_bits(*want);
+        let apart = got.to_bits().abs_diff(want.to_bits());
+        assert!(apart <= 1, "{name}({x:?}): got {got:?}, want {want:?}");
     }
     dir.check_both(&shown);
 }
