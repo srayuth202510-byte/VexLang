@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Vex Mid-level SSA IR พร้อม type-state `IrModule<Verified>` (`P8`)
 //!
-//! รับเฉพาะ [`TypedAst`] จาก `vex-sema` และต้องผ่าน verifier (`verify::verify_raw_module`)
+//! รับเฉพาะ [`TypedAst`] จาก `vex-sema` และต้องผ่าน verifier (`verify::verify_raw_module_with_enums`)
 //! ครบทุก invariant ก่อนคืน `IrModule<Verified>` ที่ฟิลด์ภายในทั้งหมดเป็น private
 
 mod if_convert;
@@ -203,11 +203,11 @@ pub fn instrument_trace(module: IrModule<Verified>) -> Result<IrModule<Verified>
         functions,
         strings: module.strings,
     };
-    let errors = verify::verify_raw_module(&raw);
-    if !errors.is_empty() {
-        return Err(errors);
-    }
-    let errors = verify::verify_raw_module_with_enums(&raw, &enums);
+    let errors = if enums.is_empty() {
+        verify::verify_raw_module(&raw)
+    } else {
+        verify::verify_raw_module_with_enums(&raw, &enums)
+    };
     if !errors.is_empty() {
         return Err(errors);
     }

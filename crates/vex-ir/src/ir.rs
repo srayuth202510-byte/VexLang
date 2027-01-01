@@ -1343,7 +1343,7 @@ impl IrFunction {
     }
 }
 
-/// โครงสร้างภายในก่อนผ่าน `verify::verify_raw_module` (ห้าม expose ออกนอก crate โดยตรง)
+/// โครงสร้างภายในก่อนผ่าน `verify::verify_raw_module_with_enums` (ห้าม expose ออกนอก crate โดยตรง)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RawIrModule {
     pub package: String,

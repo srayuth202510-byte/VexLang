@@ -188,6 +188,23 @@ struct MatchSource {
     scope_depth: usize,
 }
 
+impl OwnVar {
+    /// รวมที่มาของผลลัพธ์ `join` จากอีกเส้นทางหนึ่ง; เส้นทางที่ไม่รู้ที่มาทำให้ผลรวมไม่รู้ด้วย
+    fn absorb_task_meta(&mut self, other: &Self) -> bool {
+        let mut changed = other.task_join_tainted && !self.task_join_tainted;
+        self.task_join_tainted |= other.task_join_tainted;
+        match (&mut self.task_join_sources, &other.task_join_sources) {
+            (Some(mine), Some(new)) => changed |= mine.absorb(new),
+            (mine @ Some(_), None) => {
+                *mine = None;
+                changed = true;
+            }
+            (None, _) => {}
+        }
+        changed
+    }
+}
+
 /// ภาพจำลองสถานะ ownership ของทุก lexical scope ใช้สำหรับเปรียบเทียบและ join ข้ามกิ่ง
 type ScopeSnapshot = Vec<BTreeMap<String, OwnVar>>;
 
@@ -773,7 +790,7 @@ impl OwnershipVerifier {
                 true
             }
             Stmt::Break { .. } => {
-                self.apply_loop_defer_moves();
+                self.leave_loop_scopes();
                 if let Some(frame) = self.loop_frames.last_mut() {
                     let snap = self.scopes.clone();
                     frame.break_snapshots.push(snap);
@@ -781,7 +798,7 @@ impl OwnershipVerifier {
                 true
             }
             Stmt::Continue { .. } => {
-                self.apply_loop_defer_moves();
+                self.leave_loop_scopes();
                 if let Some(frame) = self.loop_frames.last_mut() {
                     let snap = self.scopes.clone();
                     frame.continue_snapshots.push(snap);
@@ -928,6 +945,11 @@ impl OwnershipVerifier {
         }
     }
 
+    fn expr_holds_task(&self, expr: &Expr) -> bool {
+        self.infer_expr_type(expr)
+            .is_some_and(|t| t.contains_task(&self.structs, &self.enums))
+    }
+
     /// ตรวจว่าชนิดเป็นหรือมี owned container หรือ `Task[T]` ซ้อนอยู่ภายใน (ห้ามใช้ซ้ำหลังโอน)
     fn type_is_owned_or_task(&self, ty: &Type) -> bool {
         ty.owns_container(&self.structs, &self.enums)
@@ -971,7 +993,10 @@ impl OwnershipVerifier {
             | ExprKind::Unary {
                 op: UnaryOp::Deref, ..
             } => {
-                if !self.expr_owns_container(expr) {
+                if !self
+                    .infer_expr_type(expr)
+                    .is_some_and(|t| self.type_is_owned_or_task(&t))
+                {
                     return;
                 }
                 if let Some(root) = self.match_payload_root(expr) {
@@ -1040,7 +1065,7 @@ impl OwnershipVerifier {
         let root = Self::extract_place_path(expr)?.root;
         self.lookup_var(&root)
             .is_some_and(|v| {
-                v.is_match_payload && v.ty.as_ref().is_none_or(|t| self.type_owns_container(t))
+                v.is_match_payload && v.ty.as_ref().is_none_or(|t| self.type_is_owned_or_task(t))
             })
             .then_some(root)
     }
@@ -1626,6 +1651,8 @@ impl OwnershipVerifier {
     fn is_nullable_owned(&self, ty: &Type) -> bool {
         match ty {
             Type::Vec(_) | Type::Map { .. } | Type::SlotMap(_) | Type::Channel(_) => true,
+            // `@scope` เป็นผู้คืนงานเอง การย้าย `Task` จึงไม่ต้องล้างฟิลด์เดิม
+            Type::Task(_) => true,
             Type::Struct(name) => self.structs.get(name).is_some_and(|info| {
                 info.fields
                     .iter()
@@ -1691,9 +1718,10 @@ impl OwnershipVerifier {
         }
     }
 
-    /// นำผลของ `defer_moves` ภายในลูปปัจจุบันมาทำเครื่องหมาย `Moved` ก่อน `break`/`continue`
-    fn apply_loop_defer_moves(&mut self) {
+    /// ออกจากทุก scope ของลูปด้วย `break`/`continue`: `defer` ข้างในรันตอนนี้ จึงตรวจสิ่งที่อ่านและนำผลการ `move` มาใช้
+    fn leave_loop_scopes(&mut self) {
         if let Some(depth) = self.loop_frames.last().map(|f| f.scope_depth) {
+            self.check_defer_reads_down_to(depth);
             self.apply_defer_moves_down_to(depth);
         }
     }
@@ -2024,6 +2052,7 @@ impl OwnershipVerifier {
                     continue;
                 };
                 changed |= var.sources.absorb(&new.sources);
+                changed |= var.absorb_task_meta(new);
                 if new.zero_on_free_tainted && !var.zero_on_free_tainted {
                     changed = true;
                     var.zero_on_free_tainted = true;
@@ -2085,6 +2114,7 @@ impl OwnershipVerifier {
                         out_var.state = MoveState::join(&out_var.state, &in_var.state);
                         out_var.zero_on_free_tainted |= in_var.zero_on_free_tainted;
                         out_var.sources.absorb(&in_var.sources);
+                        out_var.absorb_task_meta(in_var);
                     }
                 }
             }
@@ -2330,7 +2360,7 @@ impl OwnershipVerifier {
                 for arg in args {
                     self.check_expr(&arg.expr);
                 }
-                self.touch_opaque_args(args);
+                self.touch_opaque_args(args, None);
                 return;
             }
             let written = matches!(
@@ -2567,12 +2597,8 @@ impl OwnershipVerifier {
                 self.check_expr(&arg.expr);
                 any_arg_zero_tainted |= self.expr_zero_on_free_tainted(&arg.expr);
             }
-            if name == "join"
-                && matches!(self.infer_expr_type(base), Some(Type::Task(_)))
-                && let ExprKind::Ident(var_name) = &base.kind
-                && let Some(var) = self.lookup_var_mut(var_name)
-            {
-                var.state = MoveState::Moved(callee.span.clone());
+            if name == "join" && matches!(self.infer_expr_type(base), Some(Type::Task(_))) {
+                self.consume_owned(base);
             }
             if name == "must" && self.infer_expr_type(base) == Some(Type::TestingT) {
                 for arg in args {
@@ -2686,8 +2712,8 @@ impl OwnershipVerifier {
                 }
                 self.check_expr(&arg.expr);
             }
-            if sig_opt.is_some_and(|s| s.is_extern) {
-                self.touch_opaque_args(args);
+            if sig_opt.as_ref().is_some_and(|s| s.is_extern) {
+                self.touch_opaque_args(args, sig_opt.as_ref().map(|s| s.params.as_slice()));
                 for arg in args {
                     self.consume_temporary(&arg.expr);
                 }
@@ -4013,10 +4039,11 @@ impl OwnershipVerifier {
                     && name == "join"
                     && matches!(self.infer_expr_type(base), Some(Type::Task(_)))
                 {
+                    // ไม่รู้ว่างานใดก็ถือว่าผลลัพธ์อยู่ได้เท่า `Task` เอง ซึ่งไม่นานกว่าสิ่งที่งานยืมไป
                     return self
                         .expr_task_meta(base)
                         .and_then(|(s, _)| s)
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| self.raw_sources(base));
                 }
                 self.call_sources(expr, callee, args)
             }
@@ -4104,7 +4131,14 @@ impl OwnershipVerifier {
     fn returned_sources(&self, sig: &FuncSig, args: &[CallArg], into: &Type) -> Sources {
         let mut types = BTreeSet::new();
         let known = self.collect_ref_types(into, &mut types) && !sig.is_extern;
-        self.picked_sources(args, known.then_some(&types))
+        let mut out = self.picked_sources(args, known.then_some(&types));
+        if into.contains_task(&self.structs, &self.enums) {
+            // อาจคืน `Task` ตัวเดิม ซึ่งอยู่ได้ไม่เกิน `@scope` ของมัน
+            for arg in args.iter().filter(|a| self.expr_holds_task(&a.expr)) {
+                out.absorb(&self.raw_sources(&arg.expr));
+            }
+        }
+        out
     }
 
     /// สิ่งที่ฟังก์ชันอาจหยิบจากอาร์กิวเมนต์ไปไว้ในที่ซึ่งรับได้เฉพาะชนิด `into` (`None` = ไม่รู้)
@@ -4121,6 +4155,12 @@ impl OwnershipVerifier {
             let into = into
                 .filter(|into| arg_known && !from.iter().chain(into.iter()).any(Type::is_pointer));
             if into.is_some_and(|into| from.is_disjoint(into)) {
+                continue;
+            }
+            // ฟังก์ชันอาจ `join` แล้วคืนผลลัพธ์ ซึ่งมีอายุตามสิ่งที่งานยืมไป ไม่ใช่ตามตัว `Task`
+            if self.expr_holds_task(&arg.expr) {
+                let joined = self.expr_task_meta(&arg.expr).and_then(|(s, _)| s);
+                out.absorb(&joined.unwrap_or_else(|| self.raw_sources(&arg.expr)));
                 continue;
             }
             // struct ที่ประกาศพร้อมการจองข้างในใช้ชนิดของ struct จึงตัดทิ้งจากชนิดไม่ได้
@@ -4341,7 +4381,8 @@ impl OwnershipVerifier {
             | Type::MutPtr(t)
             | Type::Vec(t)
             | Type::SlotMap(t)
-            | Type::Channel(t) => self.collect_ref_types(t, seen),
+            | Type::Channel(t)
+            | Type::Task(t) => self.collect_ref_types(t, seen),
             Type::Map { key: a, val: b } | Type::Result { ok: a, err: b } => {
                 self.collect_ref_types(a, seen) && self.collect_ref_types(b, seen)
             }
@@ -4439,7 +4480,8 @@ impl OwnershipVerifier {
                         return true;
                     }
                     if name == "join" && matches!(self.infer_expr_type(base), Some(Type::Task(_))) {
-                        return self.expr_task_meta(base).is_some_and(|(_, t)| t);
+                        return self.expr_zero_on_free_tainted(base)
+                            || self.expr_task_meta(base).is_some_and(|(_, t)| t);
                     }
                     return self.expr_zero_on_free_tainted(base)
                         || args.iter().any(|a| self.expr_zero_on_free_tainted(&a.expr));

@@ -50,6 +50,10 @@ fn discover_vex_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::io
     }
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
+        // ลิงก์ที่ชี้ในโปรเจกต์พบจากที่อยู่จริงอยู่แล้ว ส่วนที่ชี้ออกนอกหรือวนกลับต้องไม่ตาม (`BUG-048`)
+        if entry.file_type()?.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();

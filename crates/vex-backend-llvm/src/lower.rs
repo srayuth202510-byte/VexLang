@@ -2033,9 +2033,11 @@ impl FnEmitter<'_, '_> {
                     self.body,
                     "  {raw} = call zeroext i8 @__vex_scope_is_cancelled(ptr {s})"
                 );
-                let b = self.fresh();
-                let _ = writeln!(self.body, "  {b} = icmp ne i8 {raw}, 0");
-                LlvmVal::Scalar { ty: "i1", name: b }
+                // runtime คืน 0 หรือ 1 และ `bool` ทุกตัวใน backend นี้เป็น `i8`
+                LlvmVal::Scalar {
+                    ty: "i8",
+                    name: raw,
+                }
             }
             IrInstKind::ScopeCancel { scope } => {
                 let (_, s) = self.scalar(*scope, &inst.span)?;

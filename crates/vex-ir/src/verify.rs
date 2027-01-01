@@ -24,12 +24,14 @@ struct FnCheckCtx<'f> {
     dom: Vec<BTreeSet<usize>>,
 }
 
-/// ตรวจโมดูล IR ทั้งหมดแล้วคืนรายการข้อผิดพลาด (ว่าง = ผ่านทุก invariant)
+/// ตรวจโมดูลที่ไม่มี enum
 pub(crate) fn verify_raw_module(raw: &RawIrModule) -> Vec<Diagnostic> {
     verify_raw_module_with_enums(raw, &[])
 }
 
-/// ตรวจ IR รวม enum table (ใช้โดย `vex-ir::lower` เมื่อ lowering enum)
+/// ตรวจโมดูล IR ทั้งหมดแล้วคืนรายการข้อผิดพลาด (ว่าง = ผ่านทุก invariant)
+///
+/// ต้องส่งตาราง enum จริงเสมอ เพราะ enum ที่ไม่อยู่ในตารางถือว่าผิด (`BUG-046`)
 pub(crate) fn verify_raw_module_with_enums(raw: &RawIrModule, enums: &[IrEnum]) -> Vec<Diagnostic> {
     let mut verifier = Verifier {
         raw,
@@ -549,7 +551,7 @@ impl<'a> Verifier<'a> {
                         );
                     }
                     self.verify_type_eq(inst.result_ty, IrType::Enum(*enum_id), span, "EnumInit");
-                } else if !self.enums.is_empty() {
+                } else {
                     self.emit(
                         "E0301",
                         "ir_invalid_enum_id",
@@ -563,7 +565,7 @@ impl<'a> Verifier<'a> {
                 if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
                     self.verify_type_eq(vt, IrType::Enum(*enum_id), span, "EnumTag.val");
                 }
-                if (enum_id.0 as usize) >= self.enums.len() && !self.enums.is_empty() {
+                if (enum_id.0 as usize) >= self.enums.len() {
                     self.emit(
                         "E0301",
                         "ir_invalid_enum_id",

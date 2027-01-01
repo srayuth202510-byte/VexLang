@@ -153,6 +153,16 @@ impl Type {
         self.is_int() || self.is_float()
     }
 
+    /// ตรวจว่า `==` และ `!=` เทียบค่าของชนิดนี้ได้จริง; backend เก็บชนิดอื่นเป็นที่อยู่ การเทียบจึงผิดเงียบ ๆ
+    #[must_use]
+    pub const fn supports_equality(&self) -> bool {
+        self.is_numeric()
+            || matches!(
+                self,
+                Self::Bool | Self::Str | Self::ConstPtr(_) | Self::MutPtr(_) | Self::Handle(_)
+            )
+    }
+
     /// ตรวจว่าค่าจำนวนเต็มไม่ติดลบ `val` อยู่ในช่วงของชนิดเป้าหมายหรือไม่
     #[must_use]
     pub const fn fits_u64_literal(&self, val: u64) -> bool {

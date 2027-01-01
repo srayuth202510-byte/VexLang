@@ -2198,9 +2198,9 @@ export fn __vex_task_join(task: ?*Task, result_out: ?[*]u8, result_size: u64) vo
         t.joined = true;
     }
     if (!t.completed_ok.load(.acquire)) {
-        if (t.scope.panic_state.load(.acquire) == 2) {
-            finishScope(t.scope, true, true);
-        }
+        // งานอื่นอาจ panic ก่อนและยังคัดลอกรายงานไม่เสร็จ (`panic_state == 1`) ถ้ากลับตอนนี้ผู้เรียกจะอ่าน
+        // `result_out` ที่ไม่มีใครเขียน `finishScope` รอทุกงานก่อนจึงเห็นรายงานเสมอ (`BUG-049`)
+        finishScope(t.scope, true, true);
         return;
     }
     const rsz = std.math.cast(usize, result_size) orelse return;
@@ -2664,4 +2664,56 @@ test "a cancelled sender passes its wakeup on" {
         first.join();
         try std.testing.expectEqual(1, ch.len);
     }
+}
+
+/// งานที่ panic ก่อนและยังคัดลอกรายงานอยู่ตอนที่งานอื่นถูก `join`
+const SlowPanic = struct {
+    var scope: ?*Scope = null;
+    var reported: bool = false;
+
+    extern "c" fn usleep(usec: c_uint) c_int;
+
+    fn finish(_: ?*anyopaque) callconv(.c) void {
+        _ = usleep(20_000);
+        const s = scope orelse return;
+        s.first_panic = .clone(&.{ .code = .of("E0910"), .en = .of("first"), .th = .of("first"), .kind = .panic });
+        s.panic_state.store(2, .release);
+    }
+    fn receive(r: *const Report) callconv(.c) void {
+        reported = std.mem.eql(u8, r.en.get(), "first");
+    }
+    fn task(s: *Scope) !*Task {
+        const mem = alloc(Task, 1) orelse return error.OutOfMemory;
+        mem[0] = .{
+            .scope = s,
+            .thunk = finish,
+            .drop_result_thunk = null,
+            .payload = null,
+            .result_offset = 0,
+            .result_size = 0,
+        };
+        mem[0].next = s.tasks;
+        s.tasks = &mem[0];
+        return &mem[0];
+    }
+};
+
+test "join waits for the report of a panic in another task" {
+    // `BUG-049`: เดิมกลับไปหาผู้เรียกโดยไม่เขียนผลลัพธ์ เพราะรายงานของงานแรกยังไม่เสร็จ
+    const s = __vex_scope_enter() orelse return error.OutOfMemory;
+    s.panic_state.store(1, .release);
+    SlowPanic.scope = s;
+    const first = try SlowPanic.task(s);
+    if (!startThread(first)) return error.NoThread;
+    first.has_thread = true;
+    const second = try SlowPanic.task(s);
+
+    const old = receiver;
+    receiver = SlowPanic.receive;
+    defer receiver = old;
+    __vex_task_join(second, null, 0);
+    const reported = SlowPanic.reported;
+    stopped = false;
+    __vex_scope_exit(s, 1);
+    try std.testing.expect(reported);
 }

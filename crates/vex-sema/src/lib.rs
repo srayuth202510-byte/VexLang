@@ -3035,7 +3035,23 @@ impl Checker {
         }
 
         match op {
-            BinaryOp::Eq | BinaryOp::Ne => Some(Type::Bool),
+            BinaryOp::Eq | BinaryOp::Ne if lty.supports_equality() => Some(Type::Bool),
+            BinaryOp::Eq | BinaryOp::Ne => {
+                self.emit(
+                    "E0202",
+                    "invalid_binary_op",
+                    span.clone(),
+                    format!(
+                        "`==` and `!=` compare numbers, `bool`, `str`, pointers and handles, found `{}`; compare the fields you need",
+                        lty.display_name()
+                    ),
+                    format!(
+                        "`==` และ `!=` ใช้กับตัวเลข `bool` `str` pointer และ handle เท่านั้น (พบ `{}`) ให้เทียบทีละฟิลด์ที่ต้องการ",
+                        lty.display_name()
+                    ),
+                );
+                None
+            }
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                 if lty.is_numeric() {
                     Some(Type::Bool)

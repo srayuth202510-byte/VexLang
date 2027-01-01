@@ -739,14 +739,24 @@ impl OwnershipVerifier {
                 .is_some_and(|e| e.rebinds.contains(&param))
     }
 
-    /// อาร์กิวเมนต์ที่ส่งให้ฟังก์ชัน std หรือ C ซึ่งไม่มีสรุป
-    pub(super) fn touch_opaque_args(&mut self, args: &[CallArg]) {
+    /// อาร์กิวเมนต์ที่ส่งให้ฟังก์ชัน std หรือ C ซึ่งไม่มีสรุป; `params` คือชนิดที่ C ประกาศรับ
+    pub(super) fn touch_opaque_args(&mut self, args: &[CallArg], params: Option<&[Type]>) {
         if !self.races.enabled {
             return;
         }
-        for arg in args {
+        for (i, arg) in args.iter().enumerate() {
             let cells = self.value_cells(&arg.expr);
-            let write = matches!(self.infer_expr_type(&arg.expr), Some(Type::MutPtr(_)));
+            let found = self.infer_expr_type(&arg.expr);
+            // ชนิดของ `&x` ที่อนุมานที่นี่เป็น `*const` เสมอ จึงยึดชนิดที่ C ประกาศก่อน
+            // ส่วน `...` ไม่ประกาศชนิด ตัวชี้ที่ไม่ใช่ `s.ptr` จึงถือว่า C อาจเขียน
+            let write = match params.map(|p| p.get(i)) {
+                Some(Some(ty)) => matches!(ty, Type::MutPtr(_)),
+                Some(None) => {
+                    matches!(found, Some(Type::MutPtr(_) | Type::ConstPtr(_)))
+                        && !matches!(&arg.expr.kind, ExprKind::Field { name, .. } if name == "ptr")
+                }
+                None => matches!(found, Some(Type::MutPtr(_))),
+            };
             let mut touch = self.touch(cells, write, &arg.expr, &arg.span);
             touch.name_write = false;
             let _ = self.add_touch(touch, false);
