@@ -235,3 +235,65 @@ func main() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(text(&out.stderr).contains("E0202"), "{out:?}");
 }
+
+#[test]
+fn strings_run_in_dev_and_release() {
+    let dir = TempDir::new("strings");
+    dir.write(
+        "main.vex",
+        r#"package main
+use std/collections
+use std/io
+use std/strings
+func total(line str) Result[i64, str] {
+    var parts Vec[str] = collections.vec_new(1)
+    n := strings.split(line, ",", inout parts)?
+    var sum i64 = 0
+    for var i usize = 0; i < n; i += 1 {
+        sum += strings.parse_i64(strings.trim(parts.get(i)?))?
+    }
+    return Ok(sum)
+}
+func show(line str) {
+    match total(line) {
+        Ok(n) { io.println(n) }
+        Err(e) { io.println(e) }
+    }
+}
+func main() {
+    show("10, -3 ,\t5")
+    show("1,,2")
+    show("1,x")
+    show("-9223372036854775808")
+    show("99999999999999999999")
+}
+"#,
+    );
+    dir.check_both("12\nempty number\nnot a number\n-9223372036854775808\nnumber out of range\n");
+}
+
+/// ชิ้นที่ได้ชี้เข้าไปในข้อความเดิม จึงเก็บไว้นาน `@arena` ของข้อความนั้นไม่ได้
+#[test]
+fn split_keeps_arena_text_inside() {
+    let dir = TempDir::new("escape");
+    dir.write(
+        "main.vex",
+        r#"package main
+use std/collections
+use std/strings
+func main() {
+    var out Vec[str] = collections.vec_new(1)
+    @arena(1KB) {
+        s := arena_str("a,b")
+        match strings.split(s, ",", inout out) {
+            Ok(_) { }
+            Err(_) { }
+        }
+    }
+}
+"#,
+    );
+    let out = dir.vex(&["check", "--lang=en", "main.vex"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(text(&out.stderr).contains("E0209"), "{out:?}");
+}

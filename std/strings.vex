@@ -1,0 +1,88 @@
+package strings
+
+func matches_at(s str, part str, at usize) bool {
+    for var i usize = 0; i < part.len; i += 1 {
+        if s[at + i] != part[i] { return false }
+    }
+    return true
+}
+
+// ตำแหน่งแรกของ `part` ตั้งแต่ `from`; ได้ `s.len` เมื่อไม่พบ ใช้กับ `part` ที่ไม่ว่าง
+func find_from(s str, part str, from usize) usize {
+    if part.len > s.len { return s.len }
+    for var at = from; at <= s.len - part.len; at += 1 {
+        if s[at] == part[0] && matches_at(s, part, at) { return at }
+    }
+    return s.len
+}
+
+// ตำแหน่งไบต์แรกที่พบ `part`
+pub func find(s str, part str) Result[usize, str] {
+    if part.len == 0 { return Ok(0) }
+    at := find_from(s, part, 0)
+    if at == s.len { return Err("not found") }
+    return Ok(at)
+}
+
+pub func contains(s str, part str) bool {
+    return part.len == 0 || find_from(s, part, 0) < s.len
+}
+
+pub func starts_with(s str, part str) bool {
+    return part.len <= s.len && matches_at(s, part, 0)
+}
+
+pub func ends_with(s str, part str) bool {
+    return part.len <= s.len && matches_at(s, part, s.len - part.len)
+}
+
+func is_space(c u8) bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+// ตัดช่องว่าง แท็บ และขึ้นบรรทัดออกจากสองข้าง ไม่คัดลอกข้อความ
+pub func trim(s str) str {
+    var start usize = 0
+    var end = s.len
+    for start < end && is_space(s[start]) { start += 1 }
+    for end > start && is_space(s[end - 1]) { end -= 1 }
+    return s[start:end]
+}
+
+// ต่อท้าย `out` ด้วยทุกชิ้นที่คั่นด้วย `sep` แล้วคืนจำนวนชิ้น ชิ้นชี้เข้าไปใน `s`
+pub func split(s str, sep str, inout out Vec[str]) Result[usize, str] {
+    if sep.len == 0 { return Err("empty separator") }
+    var count usize = 1
+    var start usize = 0
+    for {
+        at := find_from(s, sep, start)
+        if at == s.len { break }
+        out.push(s[start:at])
+        start = at + sep.len
+        count += 1
+    }
+    out.push(s[start:])
+    return Ok(count)
+}
+
+// อ่านเลขฐานสิบทั้งข้อความ มี `-` หรือ `+` นำได้หนึ่งตัว
+pub func parse_i64(s str) Result[i64, str] {
+    if s.len == 0 { return Err("empty number") }
+    negative := s[0] == 45
+    var i usize = 0
+    if negative || s[0] == 43 { i = 1 }
+    if i == s.len { return Err("not a number") }
+    // สะสมเป็นค่าลบ เพราะค่าต่ำสุดของ i64 ไม่มีคู่ที่เป็นบวก
+    lowest := -9223372036854775807 - 1
+    var n i64 = 0
+    var fits = true
+    for; i < s.len; i += 1 {
+        c := s[i]
+        if c < 48 || c > 57 { return Err("not a number") }
+        d := i64(c - 48)
+        if fits && n >= (lowest + d) / 10 { n = n * 10 - d } else { fits = false }
+    }
+    if !fits || (!negative && n == lowest) { return Err("number out of range") }
+    if negative { return Ok(n) }
+    return Ok(-n)
+}

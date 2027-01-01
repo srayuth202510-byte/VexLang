@@ -1,0 +1,125 @@
+package main
+
+use std/collections
+use std/strings
+use std/testing
+
+func found(inout t testing.T, s str, part str, want usize) {
+    match strings.find(s, part) {
+        Ok(at) { t.eq(at, want) }
+        Err(_) { t.Fail(part) }
+    }
+}
+
+func missing(inout t testing.T, s str, part str) {
+    match strings.find(s, part) {
+        Ok(_) { t.Fail(part) }
+        Err(e) { t.eq(e, "not found") }
+    }
+    t.Assert(!strings.contains(s, part), part)
+}
+
+func TestFind(inout t testing.T) {
+    found(inout t, "ราคา=120", "=", 12)
+    found(inout t, "aaab", "aab", 1)
+    found(inout t, "abab", "ab", 0)
+    found(inout t, "abc", "abc", 0)
+    found(inout t, "xyz", "z", 2)
+    found(inout t, "ab", "", 0)
+    found(inout t, "", "", 0)
+    missing(inout t, "ab", "abc")
+    missing(inout t, "", "a")
+    missing(inout t, "abab", "bb")
+    t.Assert(strings.contains("ภาษาไทย", "ไทย"), "thai")
+    t.Assert(strings.contains("ab", ""), "empty part")
+}
+
+func TestAffixes(inout t testing.T) {
+    t.Assert(strings.starts_with("ไทย", "ไ"), "thai start")
+    t.Assert(strings.starts_with("ab", ""), "empty start")
+    t.Assert(strings.starts_with("ab", "ab"), "whole start")
+    t.Assert(!strings.starts_with("ab", "b"), "wrong start")
+    t.Assert(!strings.starts_with("ab", "abc"), "long start")
+    t.Assert(strings.ends_with("a.vex", ".vex"), "end")
+    t.Assert(strings.ends_with("ab", ""), "empty end")
+    t.Assert(!strings.ends_with("ab", "a"), "wrong end")
+    t.Assert(!strings.ends_with("vex", ".vex"), "long end")
+}
+
+func TestTrim(inout t testing.T) {
+    t.eq(strings.trim(" \t กา \r\n"), "กา")
+    t.eq(strings.trim("a b"), "a b")
+    t.eq(strings.trim("a "), "a")
+    t.eq(strings.trim(" a"), "a")
+    t.eq(strings.trim("   "), "")
+    t.eq(strings.trim(""), "")
+}
+
+func pieces(inout t testing.T, s str, sep str, want str, count usize) {
+    var out Vec[str] = collections.vec_new(1)
+    t.eq(t.must(strings.split(s, sep, inout out)), count)
+    t.eq(out.len(), count)
+    // ต่อทุกชิ้นด้วย `sep` แล้วต้องได้ข้อความเดิม และชิ้นแรกต้องเป็น `want`
+    var at usize = 0
+    for var i usize = 0; i < out.len(); i += 1 {
+        piece := t.must(out.get(i))
+        if i == 0 { t.eq(piece, want) }
+        t.eq(s[at:at + piece.len], piece)
+        at += piece.len
+        if i + 1 < out.len() {
+            t.eq(s[at:at + sep.len], sep)
+            at += sep.len
+        }
+    }
+    t.eq(at, s.len)
+}
+
+func TestSplit(inout t testing.T) {
+    pieces(inout t, "a,,b", ",", "a", 3)
+    pieces(inout t, ",a,", ",", "", 3)
+    pieces(inout t, "", ",", "", 1)
+    pieces(inout t, "abc", ",", "abc", 1)
+    pieces(inout t, "หนึ่ง|สอง", "|", "หนึ่ง", 2)
+    pieces(inout t, "a--b---c", "--", "a", 3)
+}
+
+func TestSplitAppends(inout t testing.T) {
+    var out Vec[str] = collections.vec_new(1)
+    t.eq(t.must(strings.split("a b", " ", inout out)), 2)
+    t.eq(t.must(strings.split("c", " ", inout out)), 1)
+    t.eq(out.len(), 3)
+    t.eq(t.must(out.get(2)), "c")
+    match strings.split("a", "", inout out) {
+        Ok(_) { t.Fail("empty separator") }
+        Err(e) { t.eq(e, "empty separator") }
+    }
+    t.eq(out.len(), 3)
+}
+
+func rejects(inout t testing.T, s str, want str) {
+    match strings.parse_i64(s) {
+        Ok(_) { t.Fail(s) }
+        Err(e) { t.eq(e, want) }
+    }
+}
+
+func TestParse(inout t testing.T) {
+    t.eq(t.must(strings.parse_i64("0")), 0)
+    t.eq(t.must(strings.parse_i64("-7")), -7)
+    t.eq(t.must(strings.parse_i64("+7")), 7)
+    t.eq(t.must(strings.parse_i64("007")), 7)
+    t.eq(t.must(strings.parse_i64("9223372036854775807")), 9223372036854775807)
+    t.eq(t.must(strings.parse_i64("-9223372036854775808")), -9223372036854775807 - 1)
+    rejects(inout t, "", "empty number")
+    rejects(inout t, "-", "not a number")
+    rejects(inout t, "+", "not a number")
+    rejects(inout t, "--1", "not a number")
+    rejects(inout t, "1 ", "not a number")
+    rejects(inout t, "1/", "not a number")
+    rejects(inout t, "1:", "not a number")
+    rejects(inout t, "๑", "not a number")
+    rejects(inout t, "9223372036854775808", "number out of range")
+    rejects(inout t, "-9223372036854775809", "number out of range")
+    rejects(inout t, "123456789012345678901234567890", "number out of range")
+    rejects(inout t, "123456789012345678901234567890x", "not a number")
+}

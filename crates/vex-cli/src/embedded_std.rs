@@ -7,6 +7,7 @@
 pub(crate) fn source(import_path: &str) -> Option<&'static str> {
     match import_path {
         "std/slices" => Some(include_str!("../../../std/slices.vex")),
+        "std/strings" => Some(include_str!("../../../std/strings.vex")),
         _ => None,
     }
 }
