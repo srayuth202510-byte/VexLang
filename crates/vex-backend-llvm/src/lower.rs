@@ -13,7 +13,7 @@ use vex_ir::{
     IrInstKind, IrModule, IrResult, IrStruct, IrTerminator, IrType, OverflowMode, ResultId, SlotId,
     StdOp, StructId, TextKind, ValueId, Verified, register_slots,
 };
-use vex_sema::BuildProfile;
+use vex_sema::{BuildProfile, FloatOp};
 
 /// สร้าง diagnostic ข้อผิดพลาดของ LLVM backend (`E0401`)
 fn backend_err(
@@ -320,6 +320,10 @@ declare ptr @__vex_slotmap_new(i64, i64, i64, i8 zeroext)\n\
 declare i64 @__vex_slotmap_insert(ptr, ptr, ptr, i64, i32, i32)\n\
 declare zeroext i8 @__vex_slotmap_remove(ptr, i64, ptr, i64, i32, i32)\n\
 declare zeroext i8 @__vex_slotmap_get(ptr, i64, ptr, i8 zeroext, ptr, i64, i32, i32, i64, i64)\n\
+declare double @llvm.sqrt.f64(double)\n\
+declare double @llvm.floor.f64(double)\n\
+declare double @llvm.ceil.f64(double)\n\
+declare double @llvm.trunc.f64(double)\n\
 declare i64 @__vex_slotmap_len(ptr)\n\
 declare void @__vex_slotmap_free(ptr)\n\
 declare void @__vex_test_fail(ptr, i64, ptr, i64, i32, i32)\n\
@@ -1413,6 +1417,21 @@ impl FnEmitter<'_, '_> {
                 let v = self.val(*val, &inst.span)?;
                 self.emit_store_ty(&p, &v, *ty, &inst.span)?;
                 LlvmVal::Void
+            }
+            IrInstKind::FloatUnary { op, operand } => {
+                let (oty, val) = self.scalar(*operand, &inst.span)?;
+                let name = match op {
+                    FloatOp::Sqrt => "sqrt",
+                    FloatOp::Floor => "floor",
+                    FloatOp::Ceil => "ceil",
+                    FloatOp::Trunc => "trunc",
+                };
+                let r = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call {oty} @llvm.{name}.f64({oty} {val})"
+                );
+                LlvmVal::Scalar { ty: oty, name: r }
             }
             IrInstKind::UnaryNeg { ty, operand } => {
                 let (oty, op) = self.scalar(*operand, &inst.span)?;

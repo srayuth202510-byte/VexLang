@@ -280,6 +280,16 @@ fn build_executable_with_options_and_clang(
     } else {
         compile_cmd.arg("-fPIE");
     }
+    let is_x86_64 = opts
+        .target
+        .as_ref()
+        .map_or(cfg!(target_arch = "x86_64"), |spec| {
+            spec.llvm_triple.starts_with("x86_64")
+        });
+    if is_x86_64 {
+        // รุ่นแรกสุดไม่มีคำสั่งปัดเศษ LLVM จะเรียก `floor` ของ libm ซึ่งเราไม่ได้ link (`D-055`)
+        compile_cmd.arg("-march=x86-64-v2");
+    }
     compile_cmd
         .arg(opt_flag)
         .arg("-c")

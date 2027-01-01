@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use vex_diag::{Diagnostic, Severity};
 use vex_lexer::tokenize_bytes;
 use vex_parser::{Ast, Unchecked, parse};
-use vex_sema::{ModuleUnit, is_builtin_std_module, merge_modules};
+use vex_sema::{ModuleUnit, is_builtin_std_module, merge_modules_with_embedded};
 
 use crate::embedded_std;
 use crate::manifest::Manifest;
@@ -261,6 +261,8 @@ struct Loader<'a> {
     root: PathBuf,
     visiting: Vec<PathBuf>,
     loaded_ids: BTreeMap<PathBuf, usize>,
+    /// โมดูลที่มาจากซอร์สในตัว compiler ไม่ใช่จากดิสก์
+    embedded_ids: BTreeSet<usize>,
     units: Vec<ModuleUnit>,
     next_id: usize,
 }
@@ -276,6 +278,9 @@ impl<'a> Loader<'a> {
         let id = self.next_id;
         self.next_id += 1;
         self.loaded_ids.insert(canon_path.clone(), id);
+        if embedded.is_some() {
+            self.embedded_ids.insert(id);
+        }
         self.visiting.push(canon_path.clone());
 
         let ast = parse_module(&canon_path, display_path, embedded)?;
@@ -450,6 +455,7 @@ pub fn load_program_ast(
         root: project_root(&canon, manifest),
         visiting: Vec::new(),
         loaded_ids: BTreeMap::new(),
+        embedded_ids: BTreeSet::new(),
         units: Vec::new(),
         next_id: 0,
     };
@@ -465,7 +471,8 @@ pub fn load_program_ast(
         return Ok(single.ast);
     }
 
-    merge_modules(&loader.units).map_err(|diags| (EXIT_COMPILE_ERROR, diags))
+    merge_modules_with_embedded(&loader.units, &loader.embedded_ids)
+        .map_err(|diags| (EXIT_COMPILE_ERROR, diags))
 }
 
 /// โหนดโมดูลใน dependency graph (`D-020`)

@@ -2679,6 +2679,7 @@ impl OwnershipVerifier {
                 | "map_new"
                 | "chan_new"
         ) || Type::from_primitive_name(name).is_some()
+            || crate::FloatOp::from_internal_name(name).is_some()
             || sig_opt.as_ref().is_some_and(|s| s.is_extern);
 
         if is_let_only {

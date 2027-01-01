@@ -9,7 +9,10 @@ mod provenance;
 mod transform;
 mod types;
 
-pub use modules::{BUILTIN_STD_MODULES, ModuleUnit, is_builtin_std_module, merge_modules};
+pub use modules::{
+    BUILTIN_STD_MODULES, FloatOp, ModuleUnit, is_builtin_std_module, merge_modules,
+    merge_modules_with_embedded,
+};
 pub use types::{
     BuildProfile, CheckOptions, CheckedProgram, EnumInfo, EnumVariantInfo, FieldInfo, FuncSig,
     StructInfo, Type, is_place_expr,
@@ -3489,6 +3492,14 @@ impl Checker {
         }
         if name == "map_new" && self.imported_std.contains("collections") {
             return self.check_map_new(args, expected, span);
+        }
+
+        if FloatOp::from_internal_name(name).is_some() {
+            let [arg] = args else {
+                return None;
+            };
+            let _ = self.check_expr(&arg.expr, Some(&Type::F64));
+            return Some(Type::F64);
         }
 
         // built-in constructor `chan_new(cap)` สำหรับ bounded `Channel[T]` (`D-041`)

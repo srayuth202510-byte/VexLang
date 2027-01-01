@@ -28,6 +28,44 @@ pub fn is_builtin_std_module(path: &str) -> bool {
     BUILTIN_STD_MODULES.contains(&path)
 }
 
+/// การคำนวณ `f64` ที่เป็นคำสั่งของ CPU ซึ่ง `std/math` เรียกเป็น `f64_sqrt`, `f64_floor` ฯลฯ (`D-055`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatOp {
+    Sqrt,
+    Floor,
+    Ceil,
+    Trunc,
+}
+
+impl FloatOp {
+    /// ชื่อที่ใช้หลังรวมโมดูล; มี `$` ซึ่งโค้ดผู้ใช้เขียนไม่ได้
+    const fn internal_name(self) -> &'static str {
+        match self {
+            Self::Sqrt => "$sqrt",
+            Self::Floor => "$floor",
+            Self::Ceil => "$ceil",
+            Self::Trunc => "$trunc",
+        }
+    }
+
+    fn from_std_name(name: &str) -> Option<Self> {
+        match name {
+            "f64_sqrt" => Some(Self::Sqrt),
+            "f64_floor" => Some(Self::Floor),
+            "f64_ceil" => Some(Self::Ceil),
+            "f64_trunc" => Some(Self::Trunc),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn from_internal_name(name: &str) -> Option<Self> {
+        [Self::Sqrt, Self::Floor, Self::Ceil, Self::Trunc]
+            .into_iter()
+            .find(|op| op.internal_name() == name)
+    }
+}
+
 /// หนึ่งโมดูลที่พร้อมนำมารวมเข้าโปรแกรมเดียว
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleUnit {
@@ -73,13 +111,14 @@ struct ModuleIndex {
 /// ตัวรวมหลายโมดูลเข้าด้วยกันพร้อมเติม prefix แยก namespace และบังคับ module-local scoping (`BUG-013`)
 struct Merger<'a> {
     indices: BTreeMap<usize, ModuleIndex>,
+    /// `id` ของโมดูล `std` ที่ฝังมากับ compiler จึงเรียก [`FloatOp`] ได้ (`D-055`)
+    embedded: &'a BTreeSet<usize>,
     diagnostics: Vec<Diagnostic>,
-    _phantom: std::marker::PhantomData<&'a ()>,
 }
 
 impl<'a> Merger<'a> {
     /// สร้างดัชนี symbol จากทุก `ModuleUnit` ก่อนเริ่ม rewrite ชื่ออ้างอิง
-    fn new(units: &[ModuleUnit]) -> Self {
+    fn new(units: &[ModuleUnit], embedded: &'a BTreeSet<usize>) -> Self {
         let mut indices = BTreeMap::new();
         for unit in units {
             let mut idx = ModuleIndex::default();
@@ -105,8 +144,8 @@ impl<'a> Merger<'a> {
         }
         Self {
             indices,
+            embedded,
             diagnostics: Vec::new(),
-            _phantom: std::marker::PhantomData,
         }
     }
 
@@ -1127,6 +1166,14 @@ impl<'a> Merger<'a> {
             {
                 return callee.clone();
             }
+            if self.embedded.contains(&unit.id)
+                && let Some(op) = FloatOp::from_std_name(fn_name)
+            {
+                return Expr {
+                    kind: ExprKind::Ident(op.internal_name().to_string()),
+                    span: callee.span.clone(),
+                };
+            }
             self.emit(
                 "E0201",
                 "unknown_function",
@@ -1226,6 +1273,14 @@ fn extern_sig_eq(a: &ExternFn, b: &ExternFn) -> bool {
 
 /// รวม `ModuleUnit` ทั้งหมดให้เป็น `Ast<Unchecked>` เดียวพร้อมบังคับ `pub` ข้ามโมดูล (`D-018`)
 pub fn merge_modules(units: &[ModuleUnit]) -> Result<Ast<vex_parser::Unchecked>, Vec<Diagnostic>> {
+    merge_modules_with_embedded(units, &BTreeSet::new())
+}
+
+/// เหมือน [`merge_modules`] โดยโมดูลที่ `id` อยู่ใน `embedded` เรียก [`FloatOp`] ได้ (`D-055`)
+pub fn merge_modules_with_embedded(
+    units: &[ModuleUnit],
+    embedded: &BTreeSet<usize>,
+) -> Result<Ast<vex_parser::Unchecked>, Vec<Diagnostic>> {
     let Some(root) = units.iter().find(|u| u.id == 0).or_else(|| units.first()) else {
         return Err(vec![Diagnostic {
             code: "E0200",
@@ -1238,7 +1293,7 @@ pub fn merge_modules(units: &[ModuleUnit]) -> Result<Ast<vex_parser::Unchecked>,
         }]);
     };
 
-    let mut merger = Merger::new(units);
+    let mut merger = Merger::new(units, embedded);
     let mut merged_imports = Vec::new();
     let mut merged_decls = Vec::new();
     let mut seen_externs: BTreeMap<String, ExternFn> = BTreeMap::new();

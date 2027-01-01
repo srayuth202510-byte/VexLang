@@ -1,0 +1,117 @@
+package math
+
+pub func pi() f64 {
+    return 3.141592653589793
+}
+
+pub func is_nan(x f64) bool {
+    return x != x
+}
+
+// `inf - inf` เป็น NaN แต่จำนวนจำกัดลบตัวเองได้ 0
+pub func is_inf(x f64) bool {
+    return x == x && x - x != 0.0
+}
+
+// เท่ากันหรือมี NaN ได้ `a`
+pub func min[T](a T, b T) T {
+    if b < a { return b }
+    return a
+}
+
+// เท่ากันหรือมี NaN ได้ `a`
+pub func max[T](a T, b T) T {
+    if a < b { return b }
+    return a
+}
+
+pub func clamp[T](x T, lo T, hi T) T {
+    if x < lo { return lo }
+    if hi < x { return hi }
+    return x
+}
+
+// ค่าต่ำสุดของจำนวนเต็มไม่มีคู่บวก จึงได้ผลเหมือน `-x`
+pub func abs[T](x T) T {
+    if -x > x { return -x }
+    // `-0.0` ไม่น้อยกว่า `0.0` จึงต้องเปลี่ยนเป็นศูนย์บวกเอง
+    zero := x - x
+    if x == zero { return zero }
+    return x
+}
+
+pub func gcd(a u64, b u64) u64 {
+    var x = a
+    var y = b
+    for y != 0 {
+        rest := x % y
+        x = y
+        y = rest
+    }
+    return x
+}
+
+// รากที่สองปัดลง หาทีละบิตจึงแม่นทุกค่า ต่างจากการผ่าน `f64` ที่เก็บได้ 53 บิต
+pub func isqrt(n u64) u64 {
+    var left = n
+    var root u64 = 0
+    // กำลังของ 4 ที่มากที่สุดใน `u64`
+    var bit u64 = 4611686018427387904
+    for bit > n { bit = bit / 4 }
+    for bit != 0 {
+        if left >= root + bit {
+            left -= root + bit
+            root = root / 2 + bit
+        } else {
+            root = root / 2
+        }
+        bit = bit / 4
+    }
+    return root
+}
+
+pub func pow(base i64, exp u32) Result[i64, str] {
+    negative := base < 0 && exp % 2 == 1
+    // คิดขนาดเป็น `u64` เพราะค่าต่ำสุดของ `i64` ไม่มีคู่บวก
+    var size u64 = 0
+    if base < 0 { size = u64(-(base + 1)) + 1 } else { size = u64(base) }
+    var limit u64 = 9223372036854775807
+    if negative { limit += 1 }
+    var result u64 = 1
+    // 0 และ 1 ไม่โตขึ้น จึงไม่ต้องวนตาม `exp` ที่อาจมากถึง 4 พันล้าน
+    if size < 2 {
+        if exp > 0 { result = size }
+    } else {
+        for var i u32 = 0; i < exp; i += 1 {
+            if result > limit / size { return Err("number out of range") }
+            result = result * size
+        }
+    }
+    if negative { return Ok(-i64(result - 1) - 1) }
+    return Ok(i64(result))
+}
+
+// `f64_*` เป็นคำสั่งของ CPU ที่เรียกได้เฉพาะในไฟล์นี้ (`D-055`)
+pub func sqrt(x f64) f64 {
+    return f64_sqrt(x)
+}
+
+pub func floor(x f64) f64 {
+    return f64_floor(x)
+}
+
+pub func ceil(x f64) f64 {
+    return f64_ceil(x)
+}
+
+pub func trunc(x f64) f64 {
+    return f64_trunc(x)
+}
+
+// ครึ่งพอดีปัดออกจากศูนย์
+pub func round(x f64) f64 {
+    whole := f64_trunc(x)
+    if x - whole >= 0.5 { return whole + 1.0 }
+    if whole - x >= 0.5 { return whole - 1.0 }
+    return whole
+}

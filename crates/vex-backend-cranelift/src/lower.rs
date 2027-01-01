@@ -21,7 +21,7 @@ use vex_ir::{
     IrModule, IrResult, IrStruct, IrTerminator, IrType, OverflowMode, ResultId, SlotId, StructId,
     TextKind, ValueId, Verified,
 };
-use vex_sema::BuildProfile;
+use vex_sema::{BuildProfile, FloatOp};
 
 /// สร้าง diagnostic ข้อผิดพลาดของ Cranelift backend (`E0401`)
 pub(crate) fn backend_err(
@@ -1925,6 +1925,16 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 let v = self.val(*val, &inst.span)?;
                 self.emit_store_ty(p, v, *ty, &inst.span)?;
                 LoweredVal::Void
+            }
+            IrInstKind::FloatUnary { op, operand } => {
+                let val = self.scalar(*operand, &inst.span)?;
+                let ins = self.builder.ins();
+                LoweredVal::Scalar(match op {
+                    FloatOp::Sqrt => ins.sqrt(val),
+                    FloatOp::Floor => ins.floor(val),
+                    FloatOp::Ceil => ins.ceil(val),
+                    FloatOp::Trunc => ins.trunc(val),
+                })
             }
             IrInstKind::UnaryNeg { ty, operand } => {
                 let op = self.scalar(*operand, &inst.span)?;

@@ -109,9 +109,10 @@ dependency = "<name> <tree_sha256> <file_count>"
 - pretty printers: `scripts/pretty/vex_gdb.py`, `scripts/pretty/vex_lldb.py`.
 
 ## 4. Standard Library — `D-022`
-- Built-in module names: `std/io`, `std/collections`, `std/os`, `std/testing`, `std/text`, `std/net`, `std/clock`, `std/slices`, `std/strings`.
+- Built-in module names: `std/io`, `std/collections`, `std/os`, `std/testing`, `std/text`, `std/net`, `std/clock`, `std/slices`, `std/strings`, `std/math`.
 - `std/text`: `utf8_byte_len(str) usize`, `utf8_codepoint_count(str) usize`, `utf8_grapheme_count(str) usize`, `grapheme_next(str, usize) usize`, `nfc(str) str`, `is_valid_utf8(str) bool`, `from_utf8([]u8, start usize, end usize) Result[str, str]` (คัดลอกช่วง `start..end` ลง `@arena` ที่ครอบอยู่; ช่วงผิดหรือไม่ใช่ UTF-8 เป็น `Err`, `D-029`).
 - `std/io`: `print(v, ...)`, `println(v, ...)`, `eprint(v, ...)` (libc-backed) รับ `str`, จำนวนเต็ม, `f32`/`f64` และ `bool` ตั้งแต่ 1 ค่า พิมพ์ต่อกันโดยไม่เติมช่องว่าง และคำนวณทุกค่าก่อนพิมพ์ (`D-029`); ทศนิยมใช้หลักน้อยที่สุดที่อ่านกลับได้ค่าเดิม เช่น `1.0`, `0.1`, `1e+16` (`D-031`); `arena_str(v, ...)` ใช้รูปแบบเดียวกันเพื่อสร้าง `str` ใน `@arena` (`D-032`); `read_line() Result[str, str]`.
+- `std/math` เขียนด้วย Vex โดย `sqrt`, `floor`, `ceil`, `trunc` เป็นคำสั่งของ CPU ไฟล์ `--release` บน x86-64 จึงต้องใช้ CPU ระดับ `x86-64-v2` ขึ้นไป ลายเซ็นและผลทุกตัวอยู่ในตารางของ `D-055`.
 - `std/slices` และ `std/strings` เขียนด้วย Vex และฝังซอร์สไว้ใน compiler (`D-052`) ลายเซ็น ผล และข้อความ error ทุกตัวอยู่ในตารางของ `D-052`.
 - `std/testing`: `testing.T` (`Fail(str)`, `Assert(bool,str)`, `eq[T](T,T)`, `must[T,E](Result[T,E]) T` ผ่าน compiler built-in methods `t.eq(a,b)` และ `t.must(r)`).
 - `std/collections`: `Vec[T]` (`push`, `pop`, `len`, `get`) และ `Map[K,V]` (`insert`, `get`, `len`) ผ่าน compiler intrinsics ที่ใช้ `@arena`/SlotMap.

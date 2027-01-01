@@ -522,6 +522,7 @@ impl HeadReads {
                     | IrInstKind::ConstStr { .. }
                     | IrInstKind::SlotAddr { .. }
                     | IrInstKind::UnaryNeg { .. }
+                    | IrInstKind::FloatUnary { .. }
                     | IrInstKind::UnaryNot { .. }
                     | IrInstKind::Cast { .. }
                     | IrInstKind::Select { .. }
@@ -560,6 +561,7 @@ fn match_pure_arm(
                 | IrInstKind::ConstBool(_)
                 | IrInstKind::ConstStr { .. }
                 | IrInstKind::UnaryNeg { .. }
+                | IrInstKind::FloatUnary { .. }
                 | IrInstKind::UnaryNot { .. }
                 | IrInstKind::Cast { .. }
                 | IrInstKind::Select { .. }

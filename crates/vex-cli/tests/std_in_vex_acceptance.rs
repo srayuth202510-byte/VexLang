@@ -376,3 +376,110 @@ func main() Result[void, str] {
         "not found\nnot found\nnot found\n1\nfalse\n1000\n"
     );
 }
+
+/// `D-055`: ผลทศนิยมตรงกับ Rust ทุก bit ทั้ง dev และ `--release`
+#[test]
+fn math_matches_rust_in_dev_and_release() {
+    let dir = TempDir::new("math");
+    let mut values = vec![
+        0.0,
+        -0.0,
+        0.5,
+        -0.5,
+        0.499_999_999_999_999_94,
+        2.5,
+        -2.5,
+        4_503_599_627_370_495.5,
+        -4_503_599_627_370_495.5,
+        4_503_599_627_370_496.0,
+        1e300,
+        f64::MIN_POSITIVE,
+        5e-324,
+    ];
+    let mut state: u64 = 7;
+    for _ in 0..300 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        // ยกกำลังระหว่าง -60 ถึง 67 ครอบคลุมทั้งค่าที่มีเศษและไม่มี
+        let exponent = 963 + (state >> 57);
+        values.push(f64::from_bits(
+            state << 63 | exponent << 52 | (state >> 5 & ((1 << 52) - 1)),
+        ));
+    }
+    let calls: String = values
+        .iter()
+        .map(|v| {
+            format!(
+                "show({v:.1100})
+"
+            )
+        })
+        .collect();
+    dir.write(
+        "main.vex",
+        &format!(
+            "package main\nuse std/io\nuse std/math\nfunc show(x f64) {{\nio.println(math.sqrt(x), \" \", math.floor(x), \" \", math.ceil(x), \" \", math.trunc(x), \" \", math.round(x), \" \", math.abs(x))\n}}\nfunc main() {{\n{calls}}}\n"
+        ),
+    );
+    let dev = dir.vex(&["run", "--lang=en", "main.vex"]);
+    assert!(dev.status.success(), "{dev:?}");
+    let shown = text(&dev.stdout);
+    assert_eq!(shown.lines().count(), values.len());
+    for (line, x) in shown.lines().zip(&values) {
+        let want = [x.sqrt(), x.floor(), x.ceil(), x.trunc(), x.round(), x.abs()];
+        let got: Vec<f64> = line.split(' ').filter_map(|s| s.parse().ok()).collect();
+        let same = got.len() == want.len()
+            && got
+                .iter()
+                .zip(want)
+                .all(|(g, w)| g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan()));
+        assert!(same, "{x:?}: got {line}, want {want:?}");
+    }
+    dir.check_both(&shown);
+}
+
+/// ชื่อภายในของ `sqrt` ใช้ได้เฉพาะใน `std` ที่ฝังไว้ และไม่กันชื่อเดียวกันของผู้ใช้
+#[test]
+fn internal_sqrt_is_not_reachable_from_user_code() {
+    let dir = TempDir::new("math_internal");
+    let refused = |main: &str| {
+        dir.write("main.vex", main);
+        let out = dir.vex(&["check", "--lang=en", "main.vex"]);
+        assert!(text(&out.stderr).contains("E0201"), "{main}: {out:?}");
+    };
+    refused("package main\nfunc main() { _ = f64_sqrt(2.0) }\n");
+    refused("package main\nuse std/math\nfunc main() { _ = math.f64_sqrt(2.0) }\n");
+    dir.write(
+        "math.vex",
+        "package math\npub func sqrt(x f64) f64 { return f64_sqrt(x) }\n",
+    );
+    refused("package main\nuse math\nfunc main() { _ = math.sqrt(2.0) }\n");
+
+    dir.write(
+        "main.vex",
+        "package main\nuse std/io\nuse std/math\nfunc f64_sqrt(x f64) f64 { return x + 1.0 }\nfunc main() { io.println(f64_sqrt(4.0), \" \", math.sqrt(4.0)) }\n",
+    );
+    dir.check_both("5.0 2.0\n");
+}
+
+/// `floor`, `ceil`, `trunc` และ `round` เป็นคำสั่งปัดเศษของ CPU ไม่ใช่การแปลงผ่าน `i64`
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn rounding_uses_the_cpu_instruction_in_release() {
+    let dir = TempDir::new("math_round");
+    for name in ["floor", "ceil", "trunc", "round"] {
+        dir.write(
+            "main.vex",
+            &format!(
+                "package main\nuse std/io\nuse std/math\nfunc main() {{\nvar x f64 = 0.25\nvar s f64 = 0.0\nfor var i = 0; i < 1000; i += 1 {{ s += math.{name}(x)\nx = x * 1.01 }}\nio.println(s)\n}}\n"
+            ),
+        );
+        let out = dir.vex(&["build", "--release", "main.vex", "-o", "main.bin"]);
+        assert!(out.status.success(), "{out:?}");
+        let code = must(std::fs::read(dir.0.join("main.bin")), "read binary");
+        // `roundsd`/`roundpd`: 66 [REX] 0F 3A 0B/09
+        let is_round = |b: &[u8]| b[0] == 0x0f && b[1] == 0x3a && matches!(b[2], 0x0b | 0x09);
+        assert!(code.windows(3).any(is_round), "{name}");
+    }
+}

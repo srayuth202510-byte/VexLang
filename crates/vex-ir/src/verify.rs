@@ -380,6 +380,12 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, IrType::Void, span, "Store");
             }
+            IrInstKind::FloatUnary { op: _, operand } => {
+                if let Some(t) = self.check_value_use(ctx, *operand, b_idx, use_pos, span) {
+                    self.verify_type_eq(t, IrType::F64, span, "FloatUnary");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::F64, span, "FloatUnary.result");
+            }
             IrInstKind::UnaryNeg { ty, operand } => {
                 if let Some(t) = self.check_value_use(ctx, *operand, b_idx, use_pos, span) {
                     self.verify_type_eq(t, *ty, span, "UnaryNeg");

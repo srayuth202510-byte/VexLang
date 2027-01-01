@@ -4,7 +4,7 @@
 //! source-mapped panic และตาราง DWARF line table ใน backend (`P4`)
 
 use vex_diag::Span;
-use vex_sema::{BuildProfile, Type};
+use vex_sema::{BuildProfile, FloatOp, Type};
 
 /// ตัวระบุค่า SSA ภายในฟังก์ชันหนึ่ง (ต้องถูกนิยามครั้งเดียวและ dominate ทุกจุดใช้งาน)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -493,6 +493,11 @@ pub enum IrInstKind {
         val: ValueId,
         ty: IrType,
     },
+    /// รากที่สองหรือการปัดเศษของ `F64` ซึ่ง IEEE 754 กำหนดผลไว้ทุก bit (`D-055`)
+    FloatUnary {
+        op: FloatOp,
+        operand: ValueId,
+    },
     UnaryNeg {
         ty: IrType,
         operand: ValueId,
@@ -909,6 +914,9 @@ impl IrInstKind {
             Self::Store { ptr, val, ty: _ } => {
                 f(ptr);
                 f(val);
+            }
+            Self::FloatUnary { op: _, operand } => {
+                f(operand);
             }
             Self::UnaryNeg { ty: _, operand } => {
                 f(operand);
