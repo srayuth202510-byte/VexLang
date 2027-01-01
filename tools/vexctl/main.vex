@@ -1,6 +1,7 @@
 package main
 
 use manifest
+use std/fs
 use std/io
 use std/os
 use std/text
@@ -8,9 +9,6 @@ use std/text
 extern "C" {
     func chdir(path *const u8) i32
     func mkdir(path *const u8, mode u32) i32
-    func open(path *const u8, flags i32, ...) i32
-    func read(fd i32, buf *mut u8, count usize) isize
-    func close(fd i32) i32
     func fork() i32
     func execvp(file *const u8, argv *const *const u8) i32
     func waitpid(pid i32, status *mut i32, options i32) i32
@@ -44,41 +42,19 @@ func fail(msg str) {
     io.eprint("vexctl: ", msg, "\n")
 }
 
-// อ่านทั้งไฟล์; ไฟล์ที่เต็ม buffer พอดีถือว่าใหญ่เกิน จะได้ไม่ตีความ manifest ที่อ่านมาไม่ครบ
-func read_file(path str, inout buf []u8) Result[usize, str] {
-    @arena(4096) {
-        var fd i32 = -1
-        unsafe {
-            fd = open(arena_str(path).ptr, 0)
-        }
-        if fd < 0 {
-            return Err("cannot open vex.toml in the project directory")
-        }
-        var used usize = 0
-        var failed bool = false
-        for used < buf.len {
-            var n isize = 0
-            unsafe {
-                n = read(fd, (*mut u8)(&buf[used]), buf.len - used)
+// อ่าน `vex.toml` ทั้งไฟล์ลง `buf` แล้วบอกสาเหตุด้วยข้อความของ `vexctl`
+func read_manifest(inout buf []u8) Result[usize, str] {
+    match fs.read_file("vex.toml", inout buf) {
+        Ok(used) { return Ok(used) }
+        Err(why) {
+            if why == "file too large" {
+                return Err("vex.toml is over 64 KB")
             }
-            if n < 0 {
-                failed = true
+            if why == "not found" || why == "permission denied" {
+                return Err("cannot open vex.toml in the project directory")
             }
-            if n <= 0 {
-                break
-            }
-            used += usize(n)
-        }
-        unsafe {
-            _ = close(fd)
-        }
-        if failed {
             return Err("cannot read vex.toml in the project directory")
         }
-        if used == buf.len {
-            return Err("vex.toml is over 64 KB")
-        }
-        return Ok(used)
     }
 }
 
@@ -144,7 +120,7 @@ func build(opts Options, name str) i32 {
 func run_command(cmd str, opts Options) Result[i32, str] {
     @arena(65536) {
         var buf []u8 = arena_alloc(65536)
-        used := read_file("vex.toml", inout buf)?
+        used := read_manifest(inout buf)?
         src := buf[:used]
         name_range := manifest.find_string(src, "name")
         version_range := manifest.find_string(src, "version")

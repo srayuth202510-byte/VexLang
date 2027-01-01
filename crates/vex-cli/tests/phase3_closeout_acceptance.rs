@@ -171,6 +171,20 @@ fn vexctl_drives_a_real_project() {
         text(&unsafe_name.stderr),
         "vexctl: package name must use only A-Z, a-z, 0-9, `_` and `-`\n"
     );
+
+    // buffer ของ `vexctl` ยาว 65,536 ไบต์: พอดีต้องผ่าน เกินไปหนึ่งไบต์ต้องไม่ผ่าน
+    let padded = |len: usize| {
+        let head = "name = \"demo\"\nversion = \"1.2.3\"\n#";
+        format!("{head}{}", "x".repeat(len - head.len()))
+    };
+    project.write("vex.toml", &padded(65_536));
+    let exact = run(&["info", p]);
+    assert_eq!(text(&exact.stdout), "demo 1.2.3\n", "{exact:?}");
+    project.write("vex.toml", &padded(65_537));
+    let too_big = run(&["info", p]);
+    assert_eq!(too_big.status.code(), Some(1));
+    assert_eq!(text(&too_big.stderr), "vexctl: vex.toml is over 64 KB\n");
+
     must(
         std::fs::remove_file(project.0.join("vex.toml")),
         "remove manifest",

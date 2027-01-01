@@ -1,4 +1,4 @@
 name = "vexctl"
 version = "0.1.0"
 edition = "phase3"
-capabilities = ["ffi", "os", "unsafe"]
+capabilities = ["ffi", "fs", "os", "unsafe"]
