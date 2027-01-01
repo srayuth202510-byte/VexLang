@@ -7,13 +7,147 @@ func matches_at(s str, part str, at usize) bool {
     return true
 }
 
+// จุดเริ่มและคาบของส่วนท้ายที่มากที่สุดของ `part` ตามลำดับไบต์ หรือตามลำดับกลับเมื่อ `reversed`
+type Suffix struct {
+    start usize
+    period usize
+}
+
+func max_suffix(part str, reversed bool) Suffix {
+    var start usize = 0
+    var next usize = 1
+    var same usize = 0
+    var period usize = 1
+    for next + same < part.len {
+        a := part[next + same]
+        b := part[start + same]
+        if a == b {
+            same += 1
+            if same == period {
+                next += period
+                same = 0
+            }
+        } else if (a < b) != reversed {
+            next += same + 1
+            same = 0
+            period = next - start
+        } else {
+            start = next
+            next += 1
+            same = 0
+            period = 1
+        }
+    }
+    return Suffix { start: start, period: period }
+}
+
+// สิ่งที่เตรียมจาก `part` ครั้งเดียวสำหรับการค้นแบบ Two-Way (Crochemore กับ Perrin)
+// ซึ่งใช้เวลาตามความยาวข้อความเสมอ ไม่ว่าข้อความจะซ้ำแค่ไหน และไม่ต้องจองหน่วยความจำ
+type Needle struct {
+    // เทียบจาก `cut` ไปท้ายก่อน แล้วจึงเทียบส่วนหน้า
+    cut usize
+    // ระยะเลื่อนเมื่อส่วนท้ายตรงแต่ส่วนหน้าไม่ตรง
+    period usize
+    // บิต `c % 64` เป็น 1 เมื่อ `part` อาจมีไบต์ `c`
+    bytes u64
+}
+
+func bit(c u8) u64 {
+    return u64(1) << u64(c & 63)
+}
+
+func prepare(part str) Needle {
+    var best = max_suffix(part, false)
+    other := max_suffix(part, true)
+    if other.start > best.start { best = other }
+    var bytes u64 = 0
+    for var i usize = 0; i < part.len; i += 1 { bytes = bytes | bit(part[i]) }
+
+    var i usize = 0
+    for i < best.start && best.period + i < part.len && part[i] == part[best.period + i] { i += 1 }
+    if i == best.start {
+        return Needle { cut: best.start, period: best.period, bytes: bytes }
+    }
+    var period = part.len - best.start
+    if best.start > period { period = best.start }
+    return Needle { cut: best.start, period: period + 1, bytes: bytes }
+}
+
+// ค้นแบบ Two-Way ตั้งแต่ `from`; ต้องมี `part.len <= s.len`
+func two_way(s str, part str, from usize) usize {
+    n := prepare(part)
+    last := s.len - part.len
+    var at = from
+    for at <= last {
+        // ไบต์ที่ไม่มีใน `part` ตัดทุกตำแหน่งที่ทับมันออกได้พร้อมกัน
+        if n.bytes & bit(s[at + part.len - 1]) == 0 {
+            at += part.len
+            continue
+        }
+        var i = n.cut
+        for i < part.len && part[i] == s[at + i] { i += 1 }
+        if i < part.len {
+            at += i - n.cut + 1
+            continue
+        }
+        i = n.cut
+        for i > 0 && part[i - 1] == s[at + i - 1] { i -= 1 }
+        if i == 0 { return at }
+        // ไม่ต้องจำส่วนที่ตรงแล้วแบบต้นฉบับ เพราะหยุดที่ตำแหน่งแรก: หลังเลื่อน `period` ส่วนหน้าตรงแน่
+        // การเทียบทั้งคำสองรอบติดกันจึงเลื่อนรวมกันอย่างน้อยครึ่งคำเสมอ
+        at += n.period
+    }
+    return s.len
+}
+
+// ตำแหน่งแรกของไบต์ `c` ตั้งแต่ `from`; ได้ `s.len` เมื่อไม่พบ
+// ไม่ออกกลางก้อน เพื่อให้ `--release` เทียบหลายไบต์พร้อมกันด้วย SIMD
+func find_byte(s str, c u8, from usize) usize {
+    var at = from
+    for at + 64 <= s.len {
+        var hit = false
+        for var i usize = 0; i < 64; i += 1 {
+            if s[at + i] == c { hit = true }
+        }
+        if hit { break }
+        at += 64
+    }
+    for; at < s.len; at += 1 {
+        if s[at] == c { return at }
+    }
+    return s.len
+}
+
+// จำนวนไบต์หน้าของ `part` ที่ตรงกับ `s` ที่ `at`
+func same_prefix(s str, part str, at usize) usize {
+    var i usize = 0
+    for i < part.len && s[at + i] == part[i] { i += 1 }
+    return i
+}
+
 // ตำแหน่งแรกของ `part` ตั้งแต่ `from`; ได้ `s.len` เมื่อไม่พบ ใช้กับ `part` ที่ไม่ว่าง
 func find_from(s str, part str, from usize) usize {
     if part.len > s.len { return s.len }
-    for var at = from; at <= s.len - part.len; at += 1 {
-        if s[at] == part[0] && matches_at(s, part, at) { return at }
+    last := s.len - part.len
+    first := part[0]
+    var at = from
+
+    // ข้อความสั้นและชิ้นสั้นจบในช่วงนี้ จึงไม่เสียเวลาเตรียม `two_way`
+    // เลิกทันทีที่เทียบยาวแล้วเสียเปล่า ข้อความที่จงใจให้เทียบนานจึงไม่ทำให้ช้า
+    var stop = from + 32
+    // คำ 2-3 ไบต์เทียบซ้ำได้ไม่กี่ครั้งต่อตำแหน่ง และ `two_way` ข้ามได้น้อยจนไม่คุ้ม
+    if stop > last + 1 || part.len == 2 || part.len == 3 { stop = last + 1 }
+    for; at < stop; at += 1 {
+        if s[at] == first {
+            same := same_prefix(s, part, at)
+            if same == part.len { return at }
+            if same >= 16 { return two_way(s, part, at) }
+        }
     }
-    return s.len
+    if at > last { return s.len }
+
+    if part.len == 1 { return find_byte(s, first, at) }
+    return two_way(s, part, at)
 }
 
 // ตำแหน่งไบต์แรกที่พบ `part`

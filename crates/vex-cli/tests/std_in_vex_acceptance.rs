@@ -297,3 +297,82 @@ func main() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(text(&out.stderr).contains("E0209"), "{out:?}");
 }
+
+/// ข้อความที่จงใจทำให้ค้นช้า: แบบเทียบทีละตำแหน่งใช้ราว 10^11 ถึง 10^12 ครั้งต่อกรณี
+/// เวลาที่ให้จึงแยกสองแบบออกได้โดยไม่ขึ้นกับความเร็วเครื่อง
+#[test]
+fn hostile_text_does_not_hang_search() {
+    let dir = TempDir::new("hostile");
+    dir.write(
+        "main.vex",
+        r#"package main
+use std/collections
+use std/io
+use std/strings
+use std/text
+func show(s str, part str) {
+    match strings.find(s, part) {
+        Ok(at) { io.println(at) }
+        Err(e) { io.println(e) }
+    }
+}
+func pieces(s str, sep str) {
+    var out Vec[str] = collections.vec_new(1)
+    match strings.split(s, sep, inout out) {
+        Ok(n) { io.println(n) }
+        Err(e) { io.println(e) }
+    }
+}
+func main() Result[void, str] {
+    n := 1000000
+    @arena(8MB) {
+        var b []u8 = arena_alloc(usize(n))
+        for var i usize = 0; i < b.len; i += 1 { b[i] = 'a' }
+        s := text.from_utf8(b, 0, b.len)?
+        half := b.len / 2
+        b[0] = 'b'
+        show(s, text.from_utf8(b, 0, half)?)
+        b[0] = 'a'
+        b[half - 1] = 'b'
+        show(s, text.from_utf8(b, 0, half)?)
+        b[half - 1] = 'a'
+        b[half / 2] = 'b'
+        part := text.from_utf8(b, 0, half)?
+        show(s, part)
+        pieces(s, part)
+        io.println(strings.contains(s, part))
+        // หลายชิ้นสั้น ๆ และตัวคั่นที่เกือบตรงทุกตำแหน่ง
+        for var i usize = 0; i < b.len; i += 1 {
+            b[i] = 'a'
+            if i % 1001 == 1000 { b[i] = 'b' }
+        }
+        pieces(text.from_utf8(b, 0, b.len)?, text.from_utf8(b, 1, 1001)?)
+    }
+    return Ok()
+}
+"#,
+    );
+    let built = dir.vex(&["build", "--release", "main.vex", "-o", "main.bin"]);
+    assert!(built.status.success(), "{built:?}");
+    let mut child = must(
+        Command::new(dir.0.join("main.bin"))
+            .stdout(std::process::Stdio::piped())
+            .spawn(),
+        "run binary",
+    );
+    let start = std::time::Instant::now();
+    while must(child.try_wait(), "wait").is_none() {
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("search did not finish in 10 seconds");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let out = must(child.wait_with_output(), "read output");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        text(&out.stdout),
+        "not found\nnot found\nnot found\n1\nfalse\n1000\n"
+    );
+}

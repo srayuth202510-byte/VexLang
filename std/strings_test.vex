@@ -3,6 +3,7 @@ package main
 use std/collections
 use std/strings
 use std/testing
+use std/text
 
 func found(inout t testing.T, s str, part str, want usize) {
     match strings.find(s, part) {
@@ -32,6 +33,76 @@ func TestFind(inout t testing.T) {
     missing(inout t, "abab", "bb")
     t.Assert(strings.contains("ภาษาไทย", "ไทย"), "thai")
     t.Assert(strings.contains("ab", ""), "empty part")
+}
+
+// ตัวอักษรตัวที่ `i` ของข้อความหมายเลข `n` ในฐาน `base`
+func fill(inout buf []u8, n usize, base usize) {
+    var rest = n
+    for var i usize = 0; i < buf.len; i += 1 {
+        buf[i] = 97 + u8(rest % base)
+        rest = rest / base
+    }
+}
+
+func slow_find(s str, part str) usize {
+    for var at usize = 0; at + part.len <= s.len; at += 1 {
+        if s[at:at + part.len] == part { return at }
+    }
+    return s.len
+}
+
+// ส่วนหน้ายาวพอให้เลยช่วงที่เทียบตรง ๆ ไปถึงวิธีสำหรับข้อความยาว
+func check_all(inout t testing.T, s_len usize, part_len usize, base usize) {
+    @arena(4KB) {
+        var s_buf []u8 = arena_alloc(40 + s_len)
+        for var i usize = 0; i < 40; i += 1 { s_buf[i] = 'z' }
+        var part_buf []u8 = arena_alloc(part_len)
+        var s_count usize = 1
+        for var i usize = 0; i < s_len; i += 1 { s_count *= base }
+        var part_count usize = 1
+        for var i usize = 0; i < part_len; i += 1 { part_count *= base }
+        for var n usize = 0; n < part_count; n += 1 {
+            fill(inout part_buf, n, base)
+            // เดินข้ามเป็นช่วงเมื่อมีมากเกินไป ตัวหารร่วมกับฐานเป็นหนึ่งจึงได้ทุกรูปแบบปนกัน
+            var step usize = 1
+            if s_count > 5000 { step = 37 }
+            for var k = n % step; k < s_count; k += step {
+                fill(inout s_buf[40:], k, base)
+                @arena(1KB) {
+                    s := t.must(text.from_utf8(s_buf, 0, s_buf.len))
+                    part := t.must(text.from_utf8(part_buf, 0, part_len))
+                    want := slow_find(s, part)
+                    match strings.find(s, part) {
+                        Ok(at) { if at != want { t.Fail("wrong offset") } }
+                        Err(_) { if want != s_buf.len { t.Fail("missed a match") } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// เทียบกับวิธีตรงไปตรงมาทุกรูปแบบ เพราะการข้ามตำแหน่งผิดจะพลาดเฉพาะบางรูปแบบ
+func TestFindMatchesSlowSearch(inout t testing.T) {
+    for var n usize = 1; n <= 6; n += 1 { check_all(inout t, 10, n, 2) }
+    check_all(inout t, 14, 7, 2)
+    check_all(inout t, 14, 8, 2)
+    for var n usize = 1; n <= 4; n += 1 { check_all(inout t, 7, n, 3) }
+}
+
+// ไบต์เดียวค้นทีละก้อน จึงลองทุกตำแหน่งเทียบกับขอบก้อน
+func TestFindByteAtEveryOffset(inout t testing.T) {
+    @arena(64KB) {
+        var b []u8 = arena_alloc(200)
+        for var i usize = 0; i < b.len; i += 1 { b[i] = 'a' }
+        for var at usize = 0; at < b.len; at += 1 {
+            b[at] = 'b'
+            s := t.must(text.from_utf8(b, 0, b.len))
+            t.eq(t.must(strings.find(s, "b")), at)
+            t.Assert(!strings.contains(s[:at], "b"), "before the match")
+            b[at] = 'a'
+        }
+    }
 }
 
 func TestAffixes(inout t testing.T) {
