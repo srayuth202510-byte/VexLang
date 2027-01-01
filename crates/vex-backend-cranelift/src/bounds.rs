@@ -435,6 +435,8 @@ struct Ends {
     values: BTreeMap<ValueId, usize>,
     /// ตัวแปรที่เลิกใช้หลังคำสั่งลำดับนั้น จนกว่าจะเก็บค่าใหม่
     slots: BTreeMap<usize, Vec<SlotId>>,
+    /// ค่าที่เลิกใช้หลังคำสั่งลำดับนั้น; `true` คือค่าที่อ่านจากตัวแปร
+    dead: BTreeMap<usize, Vec<(ValueId, bool)>>,
 }
 
 impl Ends {
@@ -461,6 +463,7 @@ impl Ends {
         }
 
         let mut slots: BTreeMap<usize, Vec<SlotId>> = BTreeMap::new();
+        let mut dead: BTreeMap<usize, Vec<(ValueId, bool)>> = BTreeMap::new();
         // การเก็บค่าใหม่ทิ้งเรื่องของค่าเก่าอยู่แล้ว ถ้าทิ้งซ้ำหลังจากนั้นจะเสียเรื่องของค่าใหม่
         let mut stored: BTreeMap<SlotId, usize> = BTreeMap::new();
         let mut end_slot = |slot: SlotId, last: usize, next: Option<usize>| {
@@ -469,6 +472,14 @@ impl Ends {
             }
         };
         for (at, inst) in block.insts.iter().enumerate().rev() {
+            // ไล่จากท้าย block จึงเห็นการใช้ค่านี้ครบแล้ว
+            if let Some(val) = inst.result
+                && may_have_facts(&inst.kind)
+            {
+                let last = values.get(&val).copied().unwrap_or(at);
+                let loaded = matches!(inst.kind, IrInstKind::Load { .. });
+                dead.entry(last).or_default().push((val, loaded));
+            }
             let end = match &inst.kind {
                 IrInstKind::BinOp { .. } | IrInstKind::Cmp { .. } => {
                     let result = inst.result.and_then(|val| values.get(&val));
@@ -504,7 +515,20 @@ impl Ends {
         for (slot, last) in reads {
             end_slot(slot, last, stored.get(&slot).copied());
         }
-        Self { values, slots }
+        Self {
+            values,
+            slots,
+            dead,
+        }
+    }
+}
+
+/// `false` คือผลของคำสั่งนี้ไม่ใช่ทั้งจำนวน `usize` และ slice แน่ๆ
+fn may_have_facts(kind: &IrInstKind) -> bool {
+    match kind {
+        IrInstKind::Cmp { .. } => false,
+        IrInstKind::ConstInt { ty, .. } | IrInstKind::BinOp { ty, .. } => *ty == IrType::Usize,
+        _ => true,
     }
 }
 
@@ -875,16 +899,27 @@ impl Walk<'_> {
         }
     }
 
-    /// ทิ้งตัวแปรที่คำสั่งลำดับ `at` ใช้เป็นครั้งสุดท้าย
+    /// ทิ้งตัวแปรและค่าที่คำสั่งลำดับ `at` ใช้เป็นครั้งสุดท้าย
     fn forget_ended(&mut self, block: BlockId, at: usize) {
         let Some(ends) = self.ends.get(block.0 as usize) else {
             return;
         };
+        let needed = |key| match key {
+            Key::Slot(_) => true,
+            Key::Value(val) => ends.values.get(&val).is_some_and(|&last| last > at),
+        };
         for &slot in ends.slots.get(&at).into_iter().flatten() {
-            self.facts.forget(Key::Slot(slot), |key| match key {
-                Key::Slot(_) => true,
-                Key::Value(val) => ends.values.get(&val).is_some_and(|&last| last > at),
-            });
+            self.facts.forget(Key::Slot(slot), needed);
+        }
+        for &(val, loaded) in ends.dead.get(&at).into_iter().flatten() {
+            let held = self.holds.remove(&val).is_some();
+            self.val_plus_one.remove(&val);
+            self.val_diff.remove(&val);
+            self.val_shrunk_diff.remove(&val);
+            // ค่าที่อ่านมาและตัวแปรยังไม่เปลี่ยน ถูกจำด้วยชื่อตัวแปรมาตลอด
+            if !(loaded && held) {
+                self.facts.forget(Key::Value(val), needed);
+            }
         }
     }
 
@@ -1259,6 +1294,35 @@ mod tests {
         for (body, lines) in cases {
             assert_eq!(checked_lines(body), lines, "{body}");
         }
+    }
+
+    /// ค่าชั่วคราวที่เลิกใช้แล้วต้องไม่ทำให้เสียสิ่งที่พิสูจน์ได้ผ่านมัน
+    #[test]
+    fn keeps_what_was_learned_through_dead_values() {
+        let cases: [(&str, &[u32]); 4] = [
+            ("j := n % p.len\nk := j / 2\np[j] = 1\np[k] = 1", &[]),
+            ("if n >= p.len { return 0 }\nk := n / 2 / 2\np[k] = 1", &[]),
+            ("j := n / 2\nk := j / 2\np[n] = 1\np[j] = 1\np[k] = 1", &[3]),
+            (
+                "var j usize = n % p.len\nk := j\nj = 7\np[k] = 1\np[j] = 1",
+                &[5],
+            ),
+        ];
+        for (body, lines) in cases {
+            assert_eq!(checked_lines(body), lines, "{body}");
+        }
+    }
+
+    /// ค่าชั่วคราวใน block ยาวต้องไม่สะสมจนทุกคำสั่งช้าลงเรื่อยๆ (`BUG-066`)
+    #[test]
+    fn long_block_of_temporaries_is_checked_quickly() {
+        let lines = |i| format!("t{i} := j\ns += p[t{i}]\nj = (t{i} + 1) % p.len\n");
+        let body: String = (0..1600).map(lines).collect();
+        let start = std::time::Instant::now();
+        let checked = checked_lines(&format!("var s i64 = 0\nvar j usize = n\n{body}"));
+        let took = start.elapsed();
+        assert_eq!(checked, [4]);
+        assert!(took.as_secs() < 5, "{took:?}");
     }
 
     /// ค่าใหม่ของตัวแปรที่เคยเลิกใช้ต้องไม่ได้สิ่งที่รู้จากค่าเก่า

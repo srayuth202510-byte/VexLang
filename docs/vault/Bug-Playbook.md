@@ -405,3 +405,10 @@
 - **อาการ:** ยังไม่พบโปรแกรมที่ผิด แต่ `nofree nosync` ที่ไม่จริงเป็น undefined behavior ของ LLVM
 - **สาเหตุ:** panic ใน task เรียก `cancelScope` (ล็อก mutex) และ `__vex_rt_cleanup` (คืนหน่วยความจำ) ก่อนจบ thread
 - **การแก้ไข:** เหลือ `cold noreturn`; merge sort ของ LeetCode 912 ช้าลงราว 3% โปรแกรมอื่นที่เทียบได้ไบนารีเดิม
+
+## BUG-066 — `--release` ช้าเมื่อ block ยาวมีค่าชั่วคราว `usize` จำนวนมาก
+- **อาการ:** `s += xs[j]` สลับกับ `j = (j + 1) % xs.len` 1,600 ชุดใช้เวลาใน `bounds.rs` ราว 0.7 วินาที และเพิ่มเป็นกำลังสอง
+- **สาเหตุ:** `BUG-059` ทิ้งเฉพาะตัวแปรที่เลิกใช้แล้ว แต่ค่าชั่วคราว (`Key::Value`) และ `Walk::holds` สะสมจนจบ block ซึ่ง `if_convert` รวมให้ยาวได้มาก
+- **การแก้ไข:** `Ends::dead` บอกจุดที่แต่ละค่าถูกใช้ครั้งสุดท้าย แล้วทิ้งด้วย `Facts::forget` แบบเดียวกับตัวแปร
+- **ทดสอบ:** `long_block_of_temporaries_is_checked_quickly`, `keeps_what_was_learned_through_dead_values`
+- **ระวัง:** ค่าที่ใช้คำนวณค่าอื่นต้องอยู่จนค่านั้นเลิกใช้ เวลาที่เหลือของโค้ดแบบนี้อยู่ใน `InstCombine` ของ LLVM และการรวม snapshot ใน `ownership.rs`
