@@ -819,3 +819,21 @@ fn many_equal_usize_variables_build_quickly_in_release() {
         assert!(took.as_secs() < 20, "{kind}: {took:?}");
     }
 }
+
+/// การตรวจ IR ต้องไม่ช้าเป็นกำลังสองตามจำนวน block ของฟังก์ชัน
+#[test]
+fn function_with_many_blocks_checks_quickly() {
+    let dir = TempDir::new("many_blocks");
+    let body = "if s > 10 { s = s - 7 } else { s = s + 3 }\n".repeat(3200);
+    dir.write(
+        "main.vex",
+        &format!(
+            "package main\nfunc f(a i64) i64 {{\nvar s i64 = a\n{body}return s\n}}\nfunc main() {{\n_ = f(3)\n}}\n"
+        ),
+    );
+    let start = std::time::Instant::now();
+    let out = dir.vex_limited(&["check", "main.vex"]);
+    let took = start.elapsed();
+    assert!(out.status.success(), "{took:?} {out:?}");
+    assert!(took.as_secs() < 8, "{took:?}");
+}

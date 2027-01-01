@@ -9,7 +9,7 @@
 //! 6. ไม่มี `DbgPrint` ในโปรไฟล์ `Release` (`E0301`)
 //! 7. ทุก `SlotId`, `StructId`, `FuncId`, `ExternId`, `StringId`, `field_idx` อยู่ในขอบเขต (`E0301`)
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
 use vex_diag::{Diagnostic, Severity, Span};
 use vex_sema::BuildProfile;
 
@@ -21,7 +21,7 @@ use crate::ir::{
 struct FnCheckCtx<'f> {
     func: &'f IrFunction,
     def_map: BTreeMap<ValueId, (usize, usize, IrType)>,
-    dom: Vec<BTreeSet<usize>>,
+    dom: Dominators,
 }
 
 /// ตรวจโมดูลที่ไม่มี enum
@@ -216,13 +216,12 @@ impl<'a> Verifier<'a> {
         }
 
         // 3) คำนวณ reachable blocks และ CFG dominators จาก entry (bb0)
-        let reachable = compute_reachable(block_count, &succs);
-        let dom = compute_dominators(block_count, &reachable, &preds);
+        let dom = Dominators::new(&succs, &preds);
         let ctx = FnCheckCtx { func, def_map, dom };
 
         // 4) ตรวจทุก instruction และ terminator บนทุก reachable block
         for (b_idx, block) in func.blocks.iter().enumerate() {
-            if !reachable.contains(&b_idx) {
+            if !ctx.dom.is_reachable(b_idx) {
                 continue;
             }
             for (i_idx, inst) in block.insts.iter().enumerate() {
@@ -260,7 +259,7 @@ impl<'a> Verifier<'a> {
         let dominates = if def_b == use_b {
             def_pos < use_pos
         } else {
-            ctx.dom.get(use_b).is_some_and(|set| set.contains(&def_b))
+            ctx.dom.dominates(def_b, use_b)
         };
         if !dominates {
             self.emit(
@@ -1624,69 +1623,120 @@ impl<'a> Verifier<'a> {
     }
 }
 
-/// หา set ของ basic block ที่เดินถึงได้จาก entry block (`0`) ด้วย BFS
-fn compute_reachable(block_count: usize, succs: &[Vec<usize>]) -> BTreeSet<usize> {
-    let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    if block_count > 0 {
-        visited.insert(0);
-        queue.push_back(0);
-    }
-    while let Some(cur) = queue.pop_front() {
-        for &next in &succs[cur] {
-            if visited.insert(next) {
-                queue.push_back(next);
-            }
-        }
-    }
-    visited
+/// ต้นไม้ dominator ของ block ที่เดินถึงได้จาก entry
+///
+/// เก็บเฉพาะ dominator ที่ใกล้ที่สุดของแต่ละ block แทนเซ็ตเต็มซึ่งโตเป็นกำลังสอง (`BUG-060`)
+struct Dominators {
+    /// ช่วงเลขลำดับ `[เริ่ม, จบ)` ของต้นไม้ย่อยใต้แต่ละ block; `None` คือเดินไปไม่ถึง
+    spans: Vec<Option<(usize, usize)>>,
 }
 
-/// คำนวณ dominator set ของทุก reachable block แบบ iterative fixed-point
-fn compute_dominators(
-    block_count: usize,
-    reachable: &BTreeSet<usize>,
-    preds: &[Vec<usize>],
-) -> Vec<BTreeSet<usize>> {
-    let mut dom: Vec<BTreeSet<usize>> = (0..block_count)
-        .map(|b| {
-            if b == 0 {
-                BTreeSet::from([0])
-            } else if reachable.contains(&b) {
-                reachable.clone()
-            } else {
-                BTreeSet::new()
-            }
-        })
-        .collect();
+impl Dominators {
+    /// ใช้วิธีของ Cooper, Harvey และ Kennedy ("A Simple, Fast Dominance Algorithm")
+    fn new(succs: &[Vec<usize>], preds: &[Vec<usize>]) -> Self {
+        let order = reverse_postorder(succs);
+        let mut spans = vec![None; succs.len()];
+        let mut rank: Vec<Option<usize>> = vec![None; succs.len()];
+        for (at, &block) in order.iter().enumerate() {
+            rank[block] = Some(at);
+        }
 
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in reachable {
-            if b == 0 {
-                continue;
-            }
-            let mut pred_iter = preds[b].iter().copied().filter(|p| reachable.contains(p));
-            let Some(first) = pred_iter.next() else {
-                continue;
-            };
-            let mut new_set = dom[first].clone();
-            for p in pred_iter {
-                new_set.retain(|node| dom[p].contains(node));
-            }
-            new_set.insert(b);
-            if new_set != dom[b] {
-                dom[b] = new_set;
-                changed = true;
+        // จากนี้เรียก block ด้วยลำดับใน `order` ซึ่ง dominator มาก่อนเสมอ
+        let mut idom: Vec<Option<usize>> = vec![None; order.len()];
+        if let Some(entry) = idom.first_mut() {
+            *entry = Some(0);
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (at, &block) in order.iter().enumerate().skip(1) {
+                let known = preds[block].iter().filter_map(|&pred| rank[pred]);
+                let new = known
+                    .filter(|&pred| idom[pred].is_some())
+                    .reduce(|a, b| common_dominator(&idom, a, b));
+                if new != idom[at] {
+                    idom[at] = new;
+                    changed = true;
+                }
             }
         }
+
+        let mut size = vec![1usize; order.len()];
+        for at in (1..order.len()).rev() {
+            if let Some(parent) = idom[at] {
+                size[parent] += size[at];
+            }
+        }
+        // เลขว่างถัดไปสำหรับลูกของแต่ละ block
+        let mut next = vec![1usize; order.len()];
+        for (at, &block) in order.iter().enumerate() {
+            let start = match idom[at] {
+                Some(parent) if at != 0 => {
+                    let start = next[parent];
+                    next[parent] += size[at];
+                    start
+                }
+                _ => 0,
+            };
+            next[at] = start + 1;
+            spans[block] = Some((start, start + size[at]));
+        }
+        Self { spans }
     }
-    dom
+
+    fn is_reachable(&self, block: usize) -> bool {
+        self.spans.get(block).is_some_and(Option::is_some)
+    }
+
+    /// ทุกทางจาก entry มาถึง `block` ต้องผ่าน `by`
+    fn dominates(&self, by: usize, block: usize) -> bool {
+        let span = |at: usize| self.spans.get(at).copied().flatten();
+        match (span(by), span(block)) {
+            (Some((start, end)), Some((at, _))) => (start..end).contains(&at),
+            _ => false,
+        }
+    }
+}
+
+/// dominator ร่วมที่ใกล้ที่สุดของ `a` และ `b` ซึ่งเป็นลำดับใน reverse postorder
+fn common_dominator(idom: &[Option<usize>], mut a: usize, mut b: usize) -> usize {
+    while a != b {
+        let deeper = if a > b { &mut a } else { &mut b };
+        // ทุก block ที่ส่งเข้ามามี `idom` แล้ว และ `idom` มีลำดับน้อยกว่าเสมอ จึงจบที่ entry
+        *deeper = idom[*deeper].unwrap_or(0);
+    }
+    a
+}
+
+/// block ที่เดินถึงได้จาก entry (`0`) โดยผู้มาก่อนอยู่ก่อนเสมอยกเว้นทางวนกลับ
+fn reverse_postorder(succs: &[Vec<usize>]) -> Vec<usize> {
+    let mut order = Vec::new();
+    let mut seen = vec![false; succs.len()];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    if let Some(entry) = seen.first_mut() {
+        *entry = true;
+        stack.push((0, 0));
+    }
+    while let Some((block, child)) = stack.last_mut() {
+        if let Some(&next) = succs[*block].get(*child) {
+            *child += 1;
+            if !seen[next] {
+                seen[next] = true;
+                stack.push((next, 0));
+            }
+        } else {
+            order.push(*block);
+            stack.pop();
+        }
+    }
+    order.reverse();
+    order
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeSet, VecDeque};
+
     use super::*;
     use crate::ir::{BlockId, FuncId, IrBlock, IrInst, IrInstKind, StringId};
 
@@ -1927,6 +1977,122 @@ mod tests {
             verify_raw_module(&raw_dbg_release)
                 .iter()
                 .any(|d| d.kind == "dbg_in_release_ir")
+        );
+    }
+
+    /// หา set ของ basic block ที่เดินถึงได้จาก entry block (`0`) ด้วย BFS
+    fn compute_reachable(block_count: usize, succs: &[Vec<usize>]) -> BTreeSet<usize> {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        if block_count > 0 {
+            visited.insert(0);
+            queue.push_back(0);
+        }
+        while let Some(cur) = queue.pop_front() {
+            for &next in &succs[cur] {
+                if visited.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+        visited
+    }
+
+    /// ตัวเฉลยแบบตรงตามนิยาม: คำนวณ dominator set ของทุก reachable block แบบ iterative fixed-point
+    fn compute_dominators(
+        block_count: usize,
+        reachable: &BTreeSet<usize>,
+        preds: &[Vec<usize>],
+    ) -> Vec<BTreeSet<usize>> {
+        let mut dom: Vec<BTreeSet<usize>> = (0..block_count)
+            .map(|b| {
+                if b == 0 {
+                    BTreeSet::from([0])
+                } else if reachable.contains(&b) {
+                    reachable.clone()
+                } else {
+                    BTreeSet::new()
+                }
+            })
+            .collect();
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in reachable {
+                if b == 0 {
+                    continue;
+                }
+                let mut pred_iter = preds[b].iter().copied().filter(|p| reachable.contains(p));
+                let Some(first) = pred_iter.next() else {
+                    continue;
+                };
+                let mut new_set = dom[first].clone();
+                for p in pred_iter {
+                    new_set.retain(|node| dom[p].contains(node));
+                }
+                new_set.insert(b);
+                if new_set != dom[b] {
+                    dom[b] = new_set;
+                    changed = true;
+                }
+            }
+        }
+        dom
+    }
+
+    /// เทียบกับตัวเฉลยทุกคู่ block บนกราฟสุ่ม รวมทางวนกลับ ทางซ้ำ และ block ที่เดินไปไม่ถึง
+    #[test]
+    fn dominator_tree_matches_full_sets_on_random_graphs() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let (mut dominated, mut unreachable) = (0, 0);
+        for round in 0..3000 {
+            let count = 1 + random(14);
+            let mut succs = vec![Vec::new(); count];
+            let mut preds = vec![Vec::new(); count];
+            for (from, out) in succs.iter_mut().enumerate() {
+                for _ in 0..random(3) {
+                    // ครึ่งหนึ่งเป็นกราฟที่ไปข้างหน้าเป็นหลักเหมือนโค้ดจริง
+                    let near = round % 2 == 0 && random(4) > 0;
+                    let to = if near {
+                        (from + 1 + random(3)).min(count - 1)
+                    } else {
+                        random(count)
+                    };
+                    out.push(to);
+                    preds[to].push(from);
+                }
+            }
+            let reachable = compute_reachable(count, &succs);
+            let sets = compute_dominators(count, &reachable, &preds);
+            let tree = Dominators::new(&succs, &preds);
+            for (block, set) in sets.iter().enumerate() {
+                assert_eq!(
+                    tree.is_reachable(block),
+                    reachable.contains(&block),
+                    "{succs:?}"
+                );
+                unreachable += usize::from(!reachable.contains(&block));
+                for by in 0..count {
+                    let want = set.contains(&by);
+                    assert_eq!(
+                        tree.dominates(by, block),
+                        want,
+                        "bb{by} -> bb{block}: {succs:?}"
+                    );
+                    dominated += usize::from(want && by != block && by != 0);
+                }
+            }
+        }
+        assert!(
+            dominated > 1000 && unreachable > 1000,
+            "{dominated} {unreachable}"
         );
     }
 }

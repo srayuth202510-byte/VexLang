@@ -375,3 +375,9 @@
 - **การแก้ไข:** `Ends` หาจุดที่แต่ละตัวแปรถูกใช้ครั้งสุดท้าย แล้ว `Facts::forget` ส่งต่อสิ่งที่รู้ผ่านตัวแปรนั้นก่อนทิ้ง และ `MAX_ORDER_PAIRS` จำกัดจำนวนคู่เมื่อตัวแปรยังใช้อยู่จริง
 - **ทดสอบ:** `many_equal_usize_variables_build_quickly_in_release`, `keeps_what_was_learned_through_dead_variables`, `reused_variable_does_not_keep_old_facts`
 - **ระวัง:** จุดทิ้งต้องไม่เลย `Store` ถัดไปของตัวแปรเดียวกัน ไม่เช่นนั้นจะทิ้งเรื่องของค่าใหม่
+
+## BUG-060 — `check` และ build ช้าเป็นกำลังสองตามจำนวน block ของฟังก์ชัน
+- **อาการ:** `if` 3200 ตัวในฟังก์ชันเดียวใช้ 2.7 วินาทีใน `vex check` ทั้งที่ parse และ sema ใช้ไม่ถึง 0.1 วินาที
+- **สาเหตุ:** ตัวตรวจ IR (`verify.rs`) เก็บเซ็ตของ dominator ทั้งหมดแยกให้ทุก block
+- **การแก้ไข:** `Dominators` เก็บเฉพาะ dominator ที่ใกล้ที่สุดเป็นต้นไม้ แล้วตอบด้วยช่วงเลขลำดับ เหลือ 0.08 วินาที
+- **ทดสอบ:** `function_with_many_blocks_checks_quickly`, `dominator_tree_matches_full_sets_on_random_graphs` (เทียบกับวิธีเดิมที่เก็บไว้เป็นตัวเฉลย)
