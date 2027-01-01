@@ -16,6 +16,11 @@ enum Key {
     Value(ValueId),
 }
 
+/// จำนวนคู่ `a <= b` ที่จำได้ก่อนเลิกสืบต่อผ่านตัวแปรอื่น
+///
+/// ตัวแปรที่เท่ากันและยังใช้อยู่พร้อมกัน `n` ตัวมี `n * n` คู่ เกินนี้แล้วตรวจขอบเขตตามเดิมคุ้มกว่า
+const MAX_ORDER_PAIRS: usize = 4096;
+
 /// สิ่งที่รู้แน่ ณ จุดหนึ่งของโปรแกรม; ตัวหลังของคู่ใน `below`/`is_len`/`plus_one` คือ slice หรือ `str`
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Facts {
@@ -55,16 +60,23 @@ impl Facts {
         self.upper.retain(|k, _| keep(*k));
     }
 
+    fn has_order_room(&self) -> bool {
+        self.le.len().max(self.lt.len()) < MAX_ORDER_PAIRS
+    }
+
     /// `to` มีค่าเท่ากับ `from` แล้ว
     fn copy(&mut self, from: Key, to: Key) {
+        let room = self.has_order_room();
+        let order = [&mut self.lt, &mut self.le].into_iter().filter(|_| room);
         for pairs in [
             &mut self.below,
             &mut self.is_len,
             &mut self.le_len,
             &mut self.plus_one,
-            &mut self.lt,
-            &mut self.le,
-        ] {
+        ]
+        .into_iter()
+        .chain(order)
+        {
             let copied: Vec<(Key, Key)> = pairs
                 .iter()
                 .filter(|(a, b)| *a == from || *b == from)
@@ -84,6 +96,44 @@ impl Facts {
         if let Some(&up) = self.upper.get(&from) {
             self.upper.insert(to, up);
         }
+    }
+
+    /// ทิ้ง `dead` ที่ไม่มีใครใช้ต่อ โดยส่งต่อสิ่งที่ `needed` รู้ผ่าน `dead` ไว้ก่อน
+    fn forget(&mut self, dead: Key, needed: impl Fn(Key) -> bool) {
+        // `true` คือน้อยกว่าอย่างเคร่งครัด
+        let mut smaller: BTreeMap<Key, bool> = BTreeMap::new();
+        let mut bigger: BTreeMap<Key, bool> = BTreeMap::new();
+        for (pairs, strict) in [(&self.le, false), (&self.lt, true)] {
+            for &(a, b) in pairs {
+                if b == dead && a != dead && needed(a) {
+                    smaller.insert(a, strict);
+                } else if a == dead && b != dead && needed(b) {
+                    bigger.insert(b, strict);
+                }
+            }
+        }
+        let slices = |pairs: &BTreeSet<(Key, Key)>| -> Vec<Key> {
+            let of_dead = pairs.iter().filter(|(n, s)| *n == dead && *s != dead);
+            of_dead.map(|&(_, s)| s).filter(|s| needed(*s)).collect()
+        };
+        let below = slices(&self.below);
+        let mut within = slices(&self.le_len);
+        within.extend(slices(&self.is_len));
+        let room = self.has_order_room();
+        for (&a, &a_strict) in &smaller {
+            for (&b, &b_strict) in bigger.iter().filter(|(b, _)| room && **b != a) {
+                self.le.insert((a, b));
+                if a_strict || b_strict {
+                    self.lt.insert((a, b));
+                }
+            }
+            self.below.extend(below.iter().map(|&s| (a, s)));
+            self.le_len.extend(within.iter().map(|&s| (a, s)));
+            if a_strict {
+                self.below.extend(within.iter().map(|&s| (a, s)));
+            }
+        }
+        self.retain(|key| key != dead);
     }
 
     fn at_least_len(&mut self, slice: Key, len: u64) {
@@ -277,8 +327,10 @@ pub(crate) fn proven_checks(
         })
         .collect();
     let live = live_slots(func, slots);
+    let ends = func.blocks.iter().map(|b| Ends::new(b, slots, &live));
     let mut walk = Walk {
         slots,
+        ends: ends.collect(),
         usizes: func
             .slots
             .iter()
@@ -374,8 +426,92 @@ fn live_slots(func: &IrFunction, slots: &BTreeMap<ValueId, SlotId>) -> Vec<BTree
     live
 }
 
+/// จุดที่ค่าและตัวแปรใน block หนึ่งถูกใช้เป็นครั้งสุดท้าย
+///
+/// ใช้ทิ้งเรื่องของตัวแปรที่เลิกใช้แล้วระหว่าง block ไม่เช่นนั้นการคัดลอกตัวแปรต่อกันยาว
+/// จะเพิ่มคู่ที่เท่ากันเป็นกำลังสอง (`BUG-059`)
+struct Ends {
+    /// ค่าที่ใช้คำนวณค่าอื่นนับว่าใช้อยู่จนค่านั้นเลิกใช้ เพราะ [`Walk`] สืบย้อนไปหาตัวตั้งต้น
+    values: BTreeMap<ValueId, usize>,
+    /// ตัวแปรที่เลิกใช้หลังคำสั่งลำดับนั้น จนกว่าจะเก็บค่าใหม่
+    slots: BTreeMap<usize, Vec<SlotId>>,
+}
+
+impl Ends {
+    fn new(block: &IrBlock, addrs: &BTreeMap<ValueId, SlotId>, live: &[BTreeSet<SlotId>]) -> Self {
+        // ตัวแปรที่จะถูกอ่านต่อ กับจุดสุดท้ายที่ใช้
+        let mut reads: BTreeMap<SlotId, usize> = BTreeMap::new();
+        let mut leave = |target: &BlockId| {
+            reads.extend(live[target.0 as usize].iter().map(|&s| (s, usize::MAX)));
+        };
+        let mut values: BTreeMap<ValueId, usize> = BTreeMap::new();
+        match &block.terminator {
+            Some(IrTerminator::Br { target, .. }) => leave(target),
+            Some(IrTerminator::CondBr {
+                cond,
+                then_bb,
+                else_bb,
+                ..
+            }) => {
+                leave(then_bb);
+                leave(else_bb);
+                values.insert(*cond, usize::MAX);
+            }
+            Some(IrTerminator::Ret { .. } | IrTerminator::Panic { .. }) | None => {}
+        }
+
+        let mut slots: BTreeMap<usize, Vec<SlotId>> = BTreeMap::new();
+        // การเก็บค่าใหม่ทิ้งเรื่องของค่าเก่าอยู่แล้ว ถ้าทิ้งซ้ำหลังจากนั้นจะเสียเรื่องของค่าใหม่
+        let mut stored: BTreeMap<SlotId, usize> = BTreeMap::new();
+        let mut end_slot = |slot: SlotId, last: usize, next: Option<usize>| {
+            if next.is_none_or(|next| last < next) {
+                slots.entry(last).or_default().push(slot);
+            }
+        };
+        for (at, inst) in block.insts.iter().enumerate().rev() {
+            let end = match &inst.kind {
+                IrInstKind::BinOp { .. } | IrInstKind::Cmp { .. } => {
+                    let result = inst.result.and_then(|val| values.get(&val));
+                    result.copied().unwrap_or(at).max(at)
+                }
+                _ => at,
+            };
+            inst.kind.for_each_operand(|val| {
+                let last = values.entry(val).or_insert(end);
+                *last = end.max(*last);
+            });
+            match &inst.kind {
+                IrInstKind::Load { ptr, .. } => {
+                    if let Some(&slot) = addrs.get(ptr) {
+                        let used = inst.result.and_then(|val| values.get(&val));
+                        let used = used.copied().unwrap_or(at);
+                        let last = reads.entry(slot).or_insert(used);
+                        *last = used.max(*last);
+                    }
+                }
+                IrInstKind::Store { ptr, val, .. } => {
+                    if let Some(&slot) = addrs.get(ptr) {
+                        // ค่าที่เพิ่งเก็บถูกเรียกด้วยชื่อตัวแปรนี้ต่อจากจุดนี้
+                        let used = values.get(val).copied().unwrap_or(at);
+                        let last = reads.remove(&slot).unwrap_or(at).max(used);
+                        end_slot(slot, last, stored.insert(slot, at));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // ช่วงแรกของตัวแปรที่ถือค่ามาจากก่อน block
+        for (slot, last) in reads {
+            end_slot(slot, last, stored.get(&slot).copied());
+        }
+        Self { values, slots }
+    }
+}
+
 struct Walk<'a> {
     slots: &'a BTreeMap<ValueId, SlotId>,
+    /// เรียงตามลำดับ block
+    ends: Vec<Ends>,
     /// ตัวแปรชนิด `usize` ซึ่งเป็นชนิดเดียวที่ใช้เป็น index ได้
     usizes: BTreeSet<SlotId>,
     consts: BTreeMap<ValueId, u64>,
@@ -735,6 +871,20 @@ impl Walk<'_> {
                 }
                 _ => {}
             }
+            self.forget_ended(block.id, at);
+        }
+    }
+
+    /// ทิ้งตัวแปรที่คำสั่งลำดับ `at` ใช้เป็นครั้งสุดท้าย
+    fn forget_ended(&mut self, block: BlockId, at: usize) {
+        let Some(ends) = self.ends.get(block.0 as usize) else {
+            return;
+        };
+        for &slot in ends.slots.get(&at).into_iter().flatten() {
+            self.facts.forget(Key::Slot(slot), |key| match key {
+                Key::Slot(_) => true,
+                Key::Value(val) => ends.values.get(&val).is_some_and(|&last| last > at),
+            });
         }
     }
 
@@ -1084,6 +1234,45 @@ mod tests {
             (
                 "var lo usize = 0\nvar hi usize = p.len\nfor lo < hi {\nmid := lo + (hi - lo) / 2\nif p[mid] < 5 { lo = mid + 1 } else { hi = mid }\n}",
                 &[],
+            ),
+        ];
+        for (body, lines) in cases {
+            assert_eq!(checked_lines(body), lines, "{body}");
+        }
+    }
+
+    /// ตัวแปรกลางที่เลิกใช้แล้วต้องไม่ทำให้เสียสิ่งที่พิสูจน์ได้ผ่านมัน
+    #[test]
+    fn keeps_what_was_learned_through_dead_variables() {
+        let cases: [(&str, &[u32]); 4] = [
+            ("j := n\np[j] = 1\np[n] = 1", &[2]),
+            (
+                "j := n\nk := j\np[k] = 1\nvar z usize = 1\nz = 2\np[n] = 1",
+                &[3],
+            ),
+            (
+                "if n == 0 { return 0 }\nj := n\nk := j - 1\np[j] = 1\nvar z usize = 1\nz = 2\np[k] = 1",
+                &[4],
+            ),
+            ("m := p.len\nk := m\nif n >= k { return 0 }\np[n] = 1", &[]),
+        ];
+        for (body, lines) in cases {
+            assert_eq!(checked_lines(body), lines, "{body}");
+        }
+    }
+
+    /// ค่าใหม่ของตัวแปรที่เคยเลิกใช้ต้องไม่ได้สิ่งที่รู้จากค่าเก่า
+    #[test]
+    fn reused_variable_does_not_keep_old_facts() {
+        let cases: [(&str, &[u32]); 3] = [
+            ("var j usize = n\np[j] = 1\nj = q.len\np[j] = 1", &[2, 4]),
+            (
+                "var j usize = n\np[j] = 1\nk := j\nj = k + 1\np[j] = 1",
+                &[2, 5],
+            ),
+            (
+                "var a []i64 = p\na[n] = 1\na = q\nvar z usize = n\na[z] = 1",
+                &[2, 5],
             ),
         ];
         for (body, lines) in cases {

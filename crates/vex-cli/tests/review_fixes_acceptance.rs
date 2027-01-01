@@ -786,3 +786,25 @@ fn many_short_ifs_build_quickly_in_release() {
         assert_eq!(release.stdout, dev.stdout, "{kind}");
     }
 }
+
+/// ตัวแปร `usize` ที่เท่ากันจำนวนมากใน block เดียวต้องไม่ทำให้การพิสูจน์ขอบเขตช้า
+#[test]
+fn many_equal_usize_variables_build_quickly_in_release() {
+    let dir = TempDir::new("equal_usize");
+    let lines = |line: fn(usize) -> String| (0..1200).map(line).collect::<String>();
+    let chain = lines(|i| format!("var t{i} usize = s\ns = t{i}\n"));
+    let alive = lines(|i| format!("t{i} := p\n")) + &lines(|i| format!("s += t{i}\n"));
+    for (kind, body) in [("chain", chain), ("alive", alive)] {
+        dir.write(
+            "main.vex",
+            &format!(
+                "package main\nfunc f(p usize) usize {{\nvar s usize = p\n{body}return s\n}}\nfunc main() {{\n_ = f(3)\n}}\n"
+            ),
+        );
+        let start = std::time::Instant::now();
+        let out = dir.vex_limited(&["build", "--release", "main.vex", "-o", "main.bin"]);
+        let took = start.elapsed();
+        assert!(out.status.success(), "{kind}: {took:?} {out:?}");
+        assert!(took.as_secs() < 20, "{kind}: {took:?}");
+    }
+}
