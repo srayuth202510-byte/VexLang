@@ -368,3 +368,273 @@ fn write_file_rejects_other_types() {
         check_rejected(&src, "E0202", "`str` or `[]u8`");
     }
 }
+
+#[test]
+fn read_file_fills_the_buffer() {
+    let src = count_program(
+        r#"
+        var b []u8 = arena_alloc(8)
+        show(fs.read_file("f0", inout b))
+        show(fs.read_file("f7", inout b))
+        io.println(b[0], " ", b[6], " ", b[7])
+        show(fs.read_file("f8", inout b))
+        io.println(b[7])
+        show(fs.read_file("f9", inout b))
+        show(fs.read_file("f0", inout b[:0]))
+        show(fs.read_file("f1", inout b[:0]))
+        for var i usize = 0; i < b.len; i += 1 { b[i] = 9 }
+        show(fs.read_file("f1", inout b[4:]))
+        io.println(b[3], " ", b[4], " ", b[5])"#,
+    );
+    check_all(
+        &src,
+        |dir| {
+            for n in [0, 1, 7, 8, 9] {
+                must(
+                    std::fs::write(dir.join(format!("f{n}")), &b"abcdefghi"[..n]),
+                    "write",
+                );
+            }
+        },
+        "ok 0\nok 7\n97 103 0\nok 8\n104\nerr file too large\nok 0\nerr file too large\nok 1\n9 97 9\n",
+    );
+}
+
+#[test]
+fn read_file_reports_why_it_failed() {
+    let src = count_program(
+        r#"
+        var b []u8 = arena_alloc(8)
+        show(fs.read_file("none", inout b))
+        show(fs.read_file("dir", inout b))
+        show(fs.read_file("dir", inout b[:0]))
+        show(fs.read_file("a.txt\0x", inout b))
+        show(fs.read_file("", inout b))"#,
+    );
+    check_all(
+        &src,
+        |dir| {
+            must(std::fs::create_dir(dir.join("dir")), "mkdir");
+            must(std::fs::write(dir.join("a.txt"), "x"), "write");
+        },
+        "err not found\nerr is a directory\nerr is a directory\nerr invalid path\nerr invalid path\n",
+    );
+}
+
+#[test]
+fn read_file_reports_missing_permission() {
+    if permissions_are_ignored() {
+        return;
+    }
+    check_all(
+        &count_program("var b []u8 = arena_alloc(8)\nshow(fs.read_file(\"locked\", inout b))"),
+        |dir| {
+            must(std::fs::write(dir.join("locked"), "x"), "write");
+            set_mode(&dir.join("locked"), 0o000);
+        },
+        "err permission denied\n",
+    );
+}
+
+/// `/proc` บอกขนาดเป็น 0 แต่มีเนื้อหา ส่วน `/dev/zero` ไม่มีวันจบ
+#[test]
+#[cfg(target_os = "linux")]
+fn read_file_ignores_the_reported_size() {
+    let src = count_program(
+        r#"
+        var b []u8 = arena_alloc(65536)
+        match fs.read_file("/proc/self/status", inout b) {
+            Ok(n) { io.println(n > 0, " ", b[0] == 'N') }
+            Err(e) { io.println(e) }
+        }
+        show(fs.read_file("/dev/zero", inout b))"#,
+    );
+    check_all(&src, |_| {}, "true true\nerr file too large\n");
+}
+
+#[test]
+fn read_file_round_trips_large_data() {
+    let src = count_program(
+        r#"
+        var b []u8 = arena_alloc(8388608)
+        for var i usize = 0; i < b.len; i += 1 { b[i] = u8(i % 251) }
+        show(fs.write_file("big", b))
+        for var i usize = 0; i < b.len; i += 1 { b[i] = 0 }
+        show(fs.read_file("big", inout b))
+        var wrong i64 = 0
+        for var i usize = 0; i < b.len; i += 1 {
+            if b[i] != u8(i % 251) { wrong += 1 }
+        }
+        io.println(wrong)"#,
+    );
+    check_all(&src, |_| {}, "ok 8388608\nok 8388608\n0\n");
+}
+
+/// `read_file` เขียนแค่ไบต์ ไม่เก็บ path ไว้ใน `buf` จึงใช้ path จาก `@arena` ชั้นในและใช้ `?` ได้
+#[test]
+fn path_from_inner_arena_is_accepted() {
+    let src = r#"package main
+use std/fs
+use std/io
+func load(dir str, inout buf []u8) Result[usize, str] {
+    @arena(64) {
+        n := fs.read_file(arena_str(dir, "/a.txt"), inout buf)?
+        return Ok(n)
+    }
+}
+func main() Result[void, str] {
+    @arena(64) {
+        var buf []u8 = arena_alloc(8)
+        io.println(load("d", inout buf)?, " ", buf[0])
+    }
+    return Ok()
+}
+"#;
+    check_all(
+        src,
+        |dir| {
+            must(std::fs::create_dir(dir.join("d")), "mkdir");
+            must(std::fs::write(dir.join("d/a.txt"), "hey"), "write");
+        },
+        "3 104\n",
+    );
+}
+
+#[test]
+fn read_file_arguments_follow_the_inout_rules() {
+    let with_buf =
+        |call: &str| count_program(&format!("var b []u8 = arena_alloc(8)\nshow({call})"));
+    check_rejected(&with_buf("fs.read_file(\"a\", b)"), "E0204", "`inout`");
+    check_rejected(
+        &count_program(
+            "var b []u8 = arena_alloc(8)\nvar p str = \"a\"\nshow(fs.read_file(inout p, inout b))",
+        ),
+        "E0204",
+        "`let`",
+    );
+    check_rejected(
+        &count_program("var a []u8 = arena_alloc(8)\nb := a\nshow(fs.read_file(\"a\", inout b))"),
+        "E0205",
+        "`b`",
+    );
+    check_rejected(
+        "package main\nuse std/fs\nfunc f(b []u8) bool {\n return fs.read_file(\"a\", inout b).is_ok\n}\nfunc main() {}\n",
+        "E0205",
+        "`b`",
+    );
+    check_rejected(
+        &count_program("var b []i64 = arena_alloc(8)\nshow(fs.read_file(\"a\", inout b))"),
+        "E0202",
+        "`[]u8`",
+    );
+    let suggests = TempDir::new();
+    suggests.write("main.vex", with_buf("fs.read_file(\"a\", b)"));
+    let json = text(&suggests.vex(&["check", "--format=json", "main.vex"]).stdout);
+    assert!(json.contains("\"replacement\":\"inout b\""), "{json}");
+}
+
+/// อาร์กิวเมนต์อื่นห้ามอ่าน `buf` ในการเรียกเดียวกัน เหมือนฟังก์ชันของผู้ใช้
+#[test]
+fn read_file_keeps_exclusivity() {
+    let src = r#"package main
+use std/fs
+func pick(b []u8) str { return "a.txt" }
+func main() {
+    @arena(64) {
+        var b []u8 = arena_alloc(8)
+        _ = fs.read_file(pick(b), inout b)
+    }
+}
+"#;
+    check_rejected(src, "E0204", "exclusivity");
+}
+
+/// โปรแกรมที่ `load` เขียน `b` ด้วย `write` แล้ว `tasks` เรียก `load` พร้อมกัน
+fn task_program(write: &str, tasks: &str) -> String {
+    format!(
+        "package main
+use std/fs
+use std/io
+func load(path str, inout b []u8) i64 {{
+    {write}
+    return 0
+}}
+func main() {{
+    @arena(64) {{
+        var b []u8 = arena_alloc(8)
+        @scope {{
+{tasks}
+        }}
+        io.println(b.len)
+    }}
+}}
+"
+    )
+}
+
+const READ: &str = "match fs.read_file(path, inout b) { Ok(_) {} Err(_) {} }";
+
+/// error ของโปรแกรมที่ `load` อ่านไฟล์ต้องเหมือนของโปรแกรมที่ `load` เขียน `b[0]` เอง
+#[test]
+fn tasks_cannot_read_into_one_buffer() {
+    let both = "s := spawn load(\"a\", inout b)\nt := spawn load(\"b\", inout b)\nio.println(s.join() + t.join())";
+    let copied = "var c []u8 = b\ns := spawn load(\"a\", inout b)\nt := spawn load(\"b\", inout c)\nio.println(s.join() + t.join())";
+    let parent = "s := spawn load(\"a\", inout b)\n_ = load(\"b\", inout b)\nio.println(s.join())";
+    for tasks in [both, copied, parent] {
+        let errors = |write: &str| {
+            let dir = TempDir::new();
+            dir.write("main.vex", task_program(write, tasks));
+            let out = dir.vex(&["check", "--lang=en", "main.vex"]);
+            assert_eq!(out.status.code(), Some(1), "accepted:\n{write}\n{tasks}");
+            text(&out.stderr)
+                .lines()
+                .filter(|l| l.starts_with("error"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(errors(READ), errors("b[0] = 1"), "{tasks}");
+    }
+    // เรียก `fs.read_file` ตรงๆ จากตัวแม่ ทั้งผ่านชื่อเดิมและชื่ออื่นที่ชี้ก้อนเดียวกัน
+    for name in ["b", "c"] {
+        let direct = format!(
+            "var c []u8 = b\ns := spawn load(\"a\", inout b)\nmatch fs.read_file(\"b\", inout {name}) {{ Ok(_) {{}} Err(_) {{}} }}\nio.println(s.join())"
+        );
+        check_rejected(&task_program("b[0] = 1", &direct), "E02", "");
+    }
+}
+
+#[test]
+fn tasks_can_read_into_separate_ranges() {
+    let tasks = "s := spawn load(\"a\", inout b[:4])\nt := spawn load(\"b\", inout b[4:])\nio.println(s.join() + t.join())";
+    let setup = |dir: &Path| {
+        must(std::fs::write(dir.join("a"), "aaaa"), "write");
+        must(std::fs::write(dir.join("b"), "bbbb"), "write");
+    };
+    check_all(&task_program(READ, tasks), setup, "0\n8\n");
+}
+
+/// จำนวนไบต์ไม่ใช่เนื้อหาของ `@arena(..., zero_on_free)` แต่ตัวไบต์ใช่ (`INH-002`)
+#[test]
+fn byte_count_of_a_secret_is_not_secret() {
+    let program = |shown: &str| {
+        format!(
+            "package main
+use std/fs
+func main() Result[void, str] {{
+    @arena(64, zero_on_free) {{
+        var b []u8 = arena_alloc(8)
+        n := fs.read_file(\"key\", inout b)?
+        _ = dbg({shown})
+        _ = n
+    }}
+    return Ok()
+}}
+"
+        )
+    };
+    let dir = TempDir::new();
+    dir.write("main.vex", program("n"));
+    let out = dir.vex(&["check", "--lang=en", "main.vex"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    check_rejected(&program("b[0]"), "E0221", "zero_on_free");
+}

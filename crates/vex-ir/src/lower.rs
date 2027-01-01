@@ -3705,6 +3705,14 @@ impl<'m> FnLowerer<'m> {
                 },
                 Some((IrType::Bool, IrType::Str)),
             ),
+            ("fs", "read_file") => (
+                StdOp::FsReadFile,
+                Type::Result {
+                    ok: Box::new(Type::Usize),
+                    err: Box::new(Type::Str),
+                },
+                Some((IrType::Usize, IrType::Str)),
+            ),
             ("fs", "write_file") => (
                 StdOp::FsWriteFile { text: false },
                 Type::Result {

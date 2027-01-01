@@ -353,6 +353,13 @@ unsafe extern "C" {
         out_l: *mut u64,
     ) -> i32;
     pub(crate) fn __vex_fs_exists(path: *const u8, path_len: u64, out: *mut u8) -> u8;
+    pub(crate) fn __vex_fs_read_file(
+        path: *const u8,
+        path_len: u64,
+        buf: *mut u8,
+        buf_len: u64,
+        out: *mut u8,
+    ) -> u8;
     pub(crate) fn __vex_fs_write_file(
         path: *const u8,
         path_len: u64,

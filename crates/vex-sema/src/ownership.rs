@@ -286,7 +286,7 @@ pub(crate) fn verify_ownership(mut checked: TypeCheckedAst) -> Result<TypedAst, 
 }
 
 /// ตัวตรวจ ownership, Law of Exclusivity, อายุ `@arena`/`&local` และ taint `zero_on_free`
-struct OwnershipVerifier {
+pub(crate) struct OwnershipVerifier {
     functions: BTreeMap<String, FuncSig>,
     structs: BTreeMap<String, StructInfo>,
     enums: BTreeMap<String, crate::EnumInfo>,
@@ -2358,6 +2358,13 @@ impl OwnershipVerifier {
                     self.check_expr(&arg.expr);
                 }
                 self.touch_opaque_args(args, None);
+                // std เขียนเฉพาะข้อมูลลงพารามิเตอร์ `inout` ไม่เก็บอาร์กิวเมนต์อื่นไว้ในนั้น
+                // จึงไม่ต้องตรวจว่ามีอะไรหลุดออกทางนี้แบบฟังก์ชันของผู้ใช้
+                if args.iter().any(|a| a.mode == ParamMode::Inout)
+                    && let ExprKind::Ident(module) = &base.kind
+                {
+                    self.check_call_exclusivity(&format!("{module}.{name}"), args, is_spawned);
+                }
                 return;
             }
             let written = matches!(
@@ -2972,7 +2979,31 @@ impl OwnershipVerifier {
             }
         }
 
-        // 3) ตรวจ O(n) Intra-Function Law of Exclusivity ข้ามทุกอาร์กิวเมนต์ในจุดเรียกเดียว
+        // 3)
+        self.check_call_exclusivity(name, args, is_spawned);
+
+        // 4) บันทึกสถานะ `Moved` สำหรับอาร์กิวเมนต์ที่ส่งด้วย `move`
+        for arg in args {
+            if arg.mode == ParamMode::Move
+                && let ExprKind::Ident(var_name) = &arg.expr.kind
+                && let Some(var) = self.lookup_var_mut(var_name)
+                && !var.is_inout_param
+                && !var.is_let_param
+            {
+                var.state = MoveState::Moved(arg.span.clone());
+            } else if arg.mode == ParamMode::Move && !is_place_expr(&arg.expr) {
+                // เช่น `f(move Ok(v))` โอน `v` ไปพร้อมค่าที่ห่ออยู่
+                self.consume_owned(&arg.expr);
+            } else if arg.mode == ParamMode::Move && self.movable_field_root(&arg.expr).is_some() {
+                self.consume_owned(&arg.expr);
+            } else if arg.mode == ParamMode::Let {
+                self.consume_temporary(&arg.expr);
+            }
+        }
+    }
+
+    /// ตรวจ O(n) Intra-Function Law of Exclusivity ข้ามทุกอาร์กิวเมนต์ในจุดเรียกเดียว และกับ task ที่ยังทำงานอยู่
+    fn check_call_exclusivity(&mut self, name: &str, args: &[CallArg], is_spawned: bool) {
         let mut accesses = Vec::new();
         for (idx, arg) in args.iter().enumerate() {
             match arg.mode {
@@ -3089,25 +3120,6 @@ impl OwnershipVerifier {
                 }
             }
         }
-
-        // 4) บันทึกสถานะ `Moved` สำหรับอาร์กิวเมนต์ที่ส่งด้วย `move`
-        for arg in args {
-            if arg.mode == ParamMode::Move
-                && let ExprKind::Ident(var_name) = &arg.expr.kind
-                && let Some(var) = self.lookup_var_mut(var_name)
-                && !var.is_inout_param
-                && !var.is_let_param
-            {
-                var.state = MoveState::Moved(arg.span.clone());
-            } else if arg.mode == ParamMode::Move && !is_place_expr(&arg.expr) {
-                // เช่น `f(move Ok(v))` โอน `v` ไปพร้อมค่าที่ห่ออยู่
-                self.consume_owned(&arg.expr);
-            } else if arg.mode == ParamMode::Move && self.movable_field_root(&arg.expr).is_some() {
-                self.consume_owned(&arg.expr);
-            } else if arg.mode == ParamMode::Let {
-                self.consume_temporary(&arg.expr);
-            }
-        }
     }
 
     /// คืนชื่อโมดูล std เมื่อ `base` เป็น alias ของโมดูล ไม่ใช่ตัวแปรที่ชื่อซ้ำกัน
@@ -3143,7 +3155,7 @@ impl OwnershipVerifier {
             ("clock", "now_ms") => Some(Type::U64),
             ("net", "tcp_connect") => Some(str_result(Type::I32)),
             ("fs", "exists") => Some(str_result(Type::Bool)),
-            ("fs", "write_file") => Some(str_result(Type::Usize)),
+            ("fs", "read_file" | "write_file") => Some(str_result(Type::Usize)),
             _ => None,
         }
     }
@@ -4478,6 +4490,10 @@ impl OwnershipVerifier {
                     {
                         return self.region_stack.last().is_some_and(|r| r.zero_on_free);
                     }
+                    // ผลเป็นจำนวนไบต์, `bool` หรือข้อความคงที่ ไม่มีเนื้อหาของไฟล์
+                    if self.std_module_alias(base) == Some("fs") {
+                        return false;
+                    }
                     if self.std_module_alias(base) == Some("text")
                         && name == "from_utf8"
                         && self.region_stack.last().is_some_and(|r| r.zero_on_free)
@@ -4558,7 +4574,7 @@ impl OwnershipVerifier {
     }
 
     /// คืนชื่อโหมดพารามิเตอร์เป็นสตริงตัวพิมพ์เล็กสำหรับข้อความ diagnostic
-    const fn mode_name(mode: ParamMode) -> &'static str {
+    pub(crate) const fn mode_name(mode: ParamMode) -> &'static str {
         match mode {
             ParamMode::Let => "let",
             ParamMode::Inout => "inout",
@@ -4567,7 +4583,7 @@ impl OwnershipVerifier {
     }
 
     /// สร้างข้อความย่อของ expression (`x` หรือ `x.f`) สำหรับใส่ใน `suggested_edits`
-    fn expr_snippet(expr: &Expr) -> String {
+    pub(crate) fn expr_snippet(expr: &Expr) -> String {
         match &expr.kind {
             ExprKind::Ident(name) => name.clone(),
             ExprKind::Field { base, name } => format!("{}.{name}", Self::expr_snippet(base)),

@@ -4421,8 +4421,13 @@ impl Checker {
             );
             return None;
         }
-        for arg in args {
-            if arg.mode != ParamMode::Let {
+        let modes = modules::std_param_modes(module, func);
+        for (i, arg) in args.iter().enumerate() {
+            let want = modes.get(i).copied().unwrap_or(ParamMode::Let);
+            if arg.mode == want {
+                continue;
+            }
+            if modes.is_empty() {
                 self.emit(
                     "E0204",
                     "param_mode_mismatch",
@@ -4430,7 +4435,35 @@ impl Checker {
                     format!("`{module}.{func}` does not accept `inout`/`move` arguments"),
                     format!("`{module}.{func}` ไม่รับอาร์กิวเมนต์แบบ `inout`/`move`"),
                 );
+                continue;
             }
+            let (want, found) = (
+                ownership::OwnershipVerifier::mode_name(want),
+                ownership::OwnershipVerifier::mode_name(arg.mode),
+            );
+            let snippet = ownership::OwnershipVerifier::expr_snippet(&arg.expr);
+            self.emit_with_edits(
+                "E0204",
+                "param_mode_mismatch",
+                arg.span.clone(),
+                format!(
+                    "argument {} to `{module}.{func}` requires `{want}`, found `{found}`",
+                    i + 1
+                ),
+                format!(
+                    "อาร์กิวเมนต์ที่ {} ของ `{module}.{func}` ต้องระบุโหมด `{want}` แต่พบ `{found}`",
+                    i + 1
+                ),
+                vec![SuggestedEdit {
+                    span: arg.span.clone(),
+                    replacement: if want == "let" {
+                        snippet
+                    } else {
+                        format!("{want} {snippet}")
+                    },
+                    description: format!("เปลี่ยนโหมดอาร์กิวเมนต์ที่ {} ให้เป็น `{want}`", i + 1),
+                }],
+            );
         }
         let check_arity = |this: &mut Self, want: usize| -> bool {
             if args.len() != want {
@@ -4563,6 +4596,24 @@ impl Checker {
                 let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
                 Some(Type::Result {
                     ok: Box::new(Type::Bool),
+                    err: Box::new(Type::Str),
+                })
+            }
+            ("fs", "read_file") => {
+                if !check_arity(self, 2) {
+                    return None;
+                }
+                let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
+                let bytes = Type::Slice(Box::new(Type::U8));
+                let buf = &args[1];
+                if buf.mode == ParamMode::Inout
+                    && let Some(found) = self.check_inout_arg(&buf.expr)
+                    && found != bytes
+                {
+                    self.emit_type_mismatch(&buf.expr, &bytes, &found);
+                }
+                Some(Type::Result {
+                    ok: Box::new(Type::Usize),
                     err: Box::new(Type::Str),
                 })
             }

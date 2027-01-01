@@ -8,7 +8,7 @@ use vex_diag::{Diagnostic, Severity, Span};
 use vex_parser::{
     Ast, Block, CallArg, ContractClause, DeferBody, ElseBranch, EnumDecl, EnumVariantDecl, Expr,
     ExprKind, ExternBlock, ExternFn, FieldDecl, FieldInit, ForStmt, FuncDecl, IfStmt, MatchArm,
-    MatchStmt, Param, Stmt, StructDecl, TopDecl, TypeExpr, TypeKind,
+    MatchStmt, Param, ParamMode, Stmt, StructDecl, TopDecl, TypeExpr, TypeKind,
 };
 
 /// รายชื่อ built-in standard library modules ที่รู้จักใน Phase 3 (`D-022`)
@@ -27,6 +27,15 @@ pub const BUILTIN_STD_MODULES: &[&str] = &[
 #[must_use]
 pub fn is_builtin_std_module(path: &str) -> bool {
     BUILTIN_STD_MODULES.contains(&path)
+}
+
+/// โหมดของพารามิเตอร์ใน `std/*` ที่ไม่ได้เขียนด้วย Vex; slice ว่างแปลว่าเป็น `let` ทุกตัว
+#[must_use]
+pub fn std_param_modes(module: &str, func: &str) -> &'static [ParamMode] {
+    match (module, func) {
+        ("fs", "read_file") => &[ParamMode::Let, ParamMode::Inout],
+        _ => &[],
+    }
 }
 
 /// การคำนวณหรืออ่าน bit ของ `f64` ที่เป็นคำสั่งของ CPU ซึ่ง `std/math` เรียกเป็น `f64_sqrt`, `f64_floor` ฯลฯ (`D-055`)

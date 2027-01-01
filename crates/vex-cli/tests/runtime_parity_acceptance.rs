@@ -934,6 +934,15 @@ const SYSTEM: &[Case] = &[
         match fs.write_file("out.txt", "hello") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }
         match fs.write_file("none/out.txt", "") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }"#,
     ),
+    case(
+        "file_read",
+        &["fs_read_file"],
+        r#"
+        var b []u8 = arena_alloc(16)
+        _ = fs.write_file("in.txt", "hello")
+        match fs.read_file("in.txt", inout b) { Ok(v) { io.println(v, " ", b[4]) } Err(e) { io.println(e) } }
+        match fs.read_file("in.txt", inout b[:4]) { Ok(v) { io.println(v) } Err(e) { io.println(e) } }"#,
+    ),
 ];
 
 #[test]

@@ -757,8 +757,9 @@ impl OwnershipVerifier {
                 }
                 None => matches!(found, Some(Type::MutPtr(_))),
             };
-            let mut touch = self.touch(cells, write, &arg.expr, &arg.span);
-            touch.name_write = false;
+            let is_inout = arg.mode == ParamMode::Inout;
+            let mut touch = self.touch(cells, write || is_inout, &arg.expr, &arg.span);
+            touch.name_write = is_inout;
             let _ = self.add_touch(touch, false);
         }
     }

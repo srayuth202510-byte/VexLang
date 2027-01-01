@@ -127,6 +127,10 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
     );
     builder.symbol("__vex_fs_exists", runtime::__vex_fs_exists as *const u8);
     builder.symbol(
+        "__vex_fs_read_file",
+        runtime::__vex_fs_read_file as *const u8,
+    );
+    builder.symbol(
         "__vex_fs_write_file",
         runtime::__vex_fs_write_file as *const u8,
     );

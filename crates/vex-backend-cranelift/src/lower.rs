@@ -339,6 +339,7 @@ struct RuntimeIds {
     clock_now_ms: ClFuncId,
     net_tcp_connect: ClFuncId,
     fs_exists: ClFuncId,
+    fs_read_file: ClFuncId,
     fs_write_file: ClFuncId,
     vec_new: ClFuncId,
     vec_push: ClFuncId,
@@ -1068,6 +1069,7 @@ fn declare_runtime_helpers<M: Module>(
         clock_now_ms: decl(module, "__vex_clock_now_ms", &clock_sig)?,
         net_tcp_connect: decl(module, "__vex_net_tcp_connect", &str_out_pair_i32_sig)?,
         fs_exists: decl(module, "__vex_fs_exists", &fs_path_sig)?,
+        fs_read_file: decl(module, "__vex_fs_read_file", &fs_data_sig)?,
         fs_write_file: decl(module, "__vex_fs_write_file", &fs_data_sig)?,
         vec_new: decl(module, "__vex_vec_new", &vec_new_sig)?,
         vec_push: decl(module, "__vex_vec_push", &vec_push_sig)?,
@@ -3682,6 +3684,9 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     }
                     StdOp::FsExists => {
                         self.lower_fs_call(self.rt.fs_exists, args, *result_id, &inst.span)?
+                    }
+                    StdOp::FsReadFile => {
+                        self.lower_fs_call(self.rt.fs_read_file, args, *result_id, &inst.span)?
                     }
                     StdOp::FsWriteFile { .. } => {
                         self.lower_fs_call(self.rt.fs_write_file, args, *result_id, &inst.span)?
