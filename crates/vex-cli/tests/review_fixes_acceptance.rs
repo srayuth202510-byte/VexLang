@@ -27,6 +27,22 @@ impl TempDir {
         )
     }
 
+    /// เหมือน `vex` แต่หยุดเมื่อใช้ CPU เกิน 20 วินาทีหรือหน่วยความจำเกิน 2 GB
+    ///
+    /// ใช้กับโค้ดที่เคยทำให้ compiler ไม่จบ เพราะ vac-check รันเทสต์นี้กับ compiler เดิมด้วย
+    /// ถ้าไม่จำกัดจะกินหน่วยความจำจนเครื่อง CI ล้มแทนที่เทสต์จะตก
+    fn vex_limited(&self, args: &[&str]) -> Output {
+        must(
+            Command::new("sh")
+                .args(["-c", "ulimit -t 20; ulimit -v 2097152; exec \"$0\" \"$@\""])
+                .arg(env!("CARGO_BIN_EXE_vex"))
+                .args(args)
+                .current_dir(&self.0)
+                .output(),
+            "run vex with limits",
+        )
+    }
+
     /// รัน `main.vex` ทั้งแบบ dev และ `--release` แล้วเทียบ stdout
     fn check_both(&self, expected: &str) {
         let dev = self.vex(&["run", "--lang=en", "main.vex"]);
@@ -71,7 +87,7 @@ fn check_cases(tag: &str, cases: &[(&str, String, &str)]) {
     let mut wrong = Vec::new();
     for (name, src, code) in cases {
         dir.write("main.vex", src);
-        let out = dir.vex(&["check", "--lang=en", "main.vex"]);
+        let out = dir.vex_limited(&["check", "--lang=en", "main.vex"]);
         let err = text(&out.stderr);
         let good = if code.is_empty() {
             out.status.success()
@@ -733,7 +749,7 @@ fn many_small_calls_build_quickly_in_release() {
             ),
         );
         let start = std::time::Instant::now();
-        let out = dir.vex(&["build", "--release", "main.vex", "-o", "main.bin"]);
+        let out = dir.vex_limited(&["build", "--release", "main.vex", "-o", "main.bin"]);
         let took = start.elapsed();
         assert!(out.status.success(), "{out:?}");
         // ก่อนแก้เกิน 45 วินาที เผื่อไว้มากเพราะเครื่องที่รันเทสต์อาจช้า
