@@ -1334,6 +1334,16 @@ pub struct IrFunction {
 }
 
 impl IrFunction {
+    /// ค่า `id` เป็นจำนวนเต็มมีเครื่องหมายหรือไม่ ใช้เลือกวิธีขยายขนาดตาม C ABI
+    #[must_use]
+    pub fn is_signed_value(&self, id: ValueId) -> bool {
+        let params = self.params.iter().map(|p| (Some(p.val), p.ty));
+        let insts = self.blocks.iter().flat_map(|b| &b.insts);
+        params
+            .chain(insts.map(|i| (i.result, i.result_ty)))
+            .any(|(val, ty)| val == Some(id) && ty.is_signed_int())
+    }
+
     /// เลข [`ValueId`] แรกที่ยังไม่ถูกใช้
     pub(crate) fn next_value(&self) -> u32 {
         let params = self.params.iter().map(|p| p.val.0);

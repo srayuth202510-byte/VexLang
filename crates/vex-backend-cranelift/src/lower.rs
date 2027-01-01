@@ -1683,8 +1683,8 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             .builder
             .ins()
             .icmp(IntCC::UnsignedGreaterThan, end, fast_end);
-        // จำนวนที่ไม่เกิน 32 บิตคูณกับขนาดแล้วไม่ล้น 64 บิต
-        let high = self.builder.ins().ushr_imm(count, 32);
+        // จำนวนที่ไม่เกิน 31 บิตคูณกับขนาด 32 บิตได้ไม่ถึง 2^63 บวก `start` แล้วจึงไม่ล้น
+        let high = self.builder.ins().ushr_imm(count, 31);
         let huge = self.builder.ins().icmp_imm(IntCC::NotEqual, high, 0);
         let slow = self.builder.ins().bor(full, huge);
         self.builder.ins().brif(slow, slow_bb, &[], fast_bb, &[]);
@@ -4507,10 +4507,16 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         let mut cl_args: Vec<ClValue> = Vec::with_capacity(args.len());
         for (idx, &a) in args.iter().enumerate() {
             let mut v = self.scalar(a, span)?;
-            // ตามกฎ C varargs ต้องขยาย f32 เป็น f64 สำหรับอาร์กิวเมนต์ส่วน variadic
-            if is_variadic && idx >= fixed_len && self.builder.func.dfg.value_type(v) == types::F32
-            {
-                v = self.builder.ins().fpromote(types::F64, v);
+            // ตามกฎ C varargs ส่วน variadic ต้องขยาย f32 เป็น f64 และจำนวนเต็มเล็กเป็น i32
+            if is_variadic && idx >= fixed_len {
+                match self.builder.func.dfg.value_type(v) {
+                    types::F32 => v = self.builder.ins().fpromote(types::F64, v),
+                    types::I8 | types::I16 if self.func.is_signed_value(a) => {
+                        v = self.builder.ins().sextend(types::I32, v);
+                    }
+                    types::I8 | types::I16 => v = self.builder.ins().uextend(types::I32, v),
+                    _ => {}
+                }
             }
             cl_args.push(v);
         }

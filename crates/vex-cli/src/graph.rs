@@ -183,7 +183,7 @@ pub fn run_graph(
         );
     }
 
-    let manifest = match load_and_verify_manifest(target_path, locked) {
+    let manifest = match load_and_verify_manifest(target_path, locked, false) {
         Ok(m) => m,
         Err((code, diags)) => {
             let to_stdout = format == OutputFormat::Json;
@@ -303,7 +303,7 @@ pub fn run_graph(
         let Some(p_str) = file.to_str() else {
             continue;
         };
-        let ir = match compile_to_ir(p_str, release, locked) {
+        let ir = match compile_to_ir(p_str, release, locked, false) {
             Ok(ir) => ir,
             Err((_, mut ds)) => {
                 diags.append(&mut ds);

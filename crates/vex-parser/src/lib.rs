@@ -173,6 +173,8 @@ pub fn parse(file: &str, tokens: &[Token]) -> Result<Ast<Unchecked>, Box<Diagnos
         file,
         tokens,
         pos: 0,
+        depth: 0,
+        height: 0,
     };
     parser.parse_file(file_span)
 }
@@ -182,9 +184,61 @@ struct Parser<'a> {
     file: &'a str,
     tokens: &'a [Token],
     pos: usize,
+    /// จำนวนชั้นที่กำลังอ่านค้างอยู่
+    depth: usize,
+    /// ความสูงของต้นไม้ที่อ่านเสร็จแล้วภายในชั้นปัจจุบัน
+    height: usize,
 }
 
+/// จำนวนชั้นสูงสุดที่ซ้อนกันได้ เช่น วงเล็บ block และชนิด
+///
+/// ทุกขั้นของ compiler เดินต้นไม้แบบเรียกตัวเอง โค้ดที่ลึกกว่านี้จึงต้องได้ error แทน stack overflow (`BUG-051`)
+/// และการตรวจ loop ที่ซ้อนกันใช้หน่วยความจำเพิ่มเร็วกว่าจำนวนชั้นมาก
+const MAX_NESTING: usize = 256;
+
+/// ความสูงสูงสุดของ AST รวมสายที่ต่อกันโดยไม่ได้ซ้อน เช่น `a + b + c` และ `else if`
+const MAX_HEIGHT: usize = 1000;
+
+/// ขนาด stack ที่ผู้เรียกต้องมีเพื่อเดิน AST สูง [`MAX_HEIGHT`] ซึ่ง dev build ของ compiler ใช้ราว 22 KB ต่อชั้น
+pub const STACK_SIZE: usize = 128 << 20;
+
 impl<'a> Parser<'a> {
+    /// อ่านหนึ่งชั้นของต้นไม้ด้วย `read`
+    fn nested<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, Box<Diagnostic>>,
+    ) -> Result<T, Box<Diagnostic>> {
+        self.depth += 1;
+        self.check_limit(self.depth, MAX_NESTING)?;
+        let siblings = std::mem::take(&mut self.height);
+        let node = read(self)?;
+        self.grow()?;
+        self.height = self.height.max(siblings);
+        self.depth -= 1;
+        Ok(node)
+    }
+
+    /// ครอบสิ่งที่อ่านแล้วด้วยอีกชั้น เช่น `a + b` ใน `a + b + c` ซึ่งลึกขึ้นโดยไม่ได้เรียกซ้อน
+    fn grow(&mut self) -> Result<(), Box<Diagnostic>> {
+        self.height += 1;
+        self.check_limit(self.height, MAX_HEIGHT)
+    }
+
+    fn check_limit(&self, depth: usize, limit: usize) -> Result<(), Box<Diagnostic>> {
+        if depth <= limit {
+            return Ok(());
+        }
+        Err(parse_error(
+            "E0151",
+            "nesting_too_deep",
+            self.current().span.clone(),
+            format!(
+                "code is nested more than {limit} levels deep; split it into variables or functions"
+            ),
+            format!("โค้ดซ้อนลึกเกิน {limit} ชั้น ให้แยกเป็นตัวแปรหรือฟังก์ชัน"),
+        ))
+    }
+
     /// คืน token ปัจจุบัน (หากเกินขอบจะคืน token สุดท้ายที่เป็น `Eof`)
     fn current(&self) -> &'a Token {
         self.tokens
@@ -741,8 +795,12 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// อ่านชนิดข้อมูล: `*const T`, `*mut T`, `[]T`, `Result[T, E]`, `SlotMap[T]`, `Handle[T]`, หรือชื่อชนิด
     fn parse_type_expr(&mut self) -> Result<TypeExpr, Box<Diagnostic>> {
+        self.nested(Self::parse_type_expr_level)
+    }
+
+    /// อ่านชนิดข้อมูล: `*const T`, `*mut T`, `[]T`, `Result[T, E]`, `SlotMap[T]`, `Handle[T]`, หรือชื่อชนิด
+    fn parse_type_expr_level(&mut self) -> Result<TypeExpr, Box<Diagnostic>> {
         if self.check(&TokenKind::Star) {
             let star_tok = self.bump();
             let qual_tok = self.current();
@@ -889,8 +947,12 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// อ่านบล็อกคำสั่ง `{ stmt* }`
     fn parse_block(&mut self) -> Result<Block, Box<Diagnostic>> {
+        self.nested(Self::parse_block_level)
+    }
+
+    /// อ่านบล็อกคำสั่ง `{ stmt* }`
+    fn parse_block_level(&mut self) -> Result<Block, Box<Diagnostic>> {
         let open = self.expect(&TokenKind::LBrace, "`{`")?;
         let mut stmts = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
@@ -1180,31 +1242,46 @@ impl<'a> Parser<'a> {
         Ok(Stmt::If(if_node))
     }
 
-    /// อ่านโครงสร้าง `if ... { ... } [else if ... | else { ... }]` แบบเรียกซ้ำเพื่อต่อ `else if`
+    /// อ่าน `if ... { ... } [else if ... | else { ... }]` โดยเก็บทุกแขนก่อนแล้วประกอบจากท้ายมาต้น
     fn parse_if_node(&mut self) -> Result<IfStmt, Box<Diagnostic>> {
-        let kw = self.expect(&TokenKind::KwIf, "`if`")?;
-        let cond = self.parse_expr(false)?;
-        let then_block = self.parse_block()?;
-        let (else_branch, end_span) = if self.check(&TokenKind::KwElse) {
+        let mut arms = Vec::new();
+        let mut last = self.parse_if_arm()?;
+        let mut else_branch = None;
+        while self.check(&TokenKind::KwElse) {
             let _ = self.bump();
-            if self.check(&TokenKind::KwIf) {
-                let nested = self.parse_if_node()?;
-                let end = nested.span.clone();
-                (Some(ElseBranch::If(Box::new(nested))), end)
-            } else {
-                let else_block = self.parse_block()?;
-                let end = else_block.span.clone();
-                (Some(ElseBranch::Block(else_block)), end)
+            if !self.check(&TokenKind::KwIf) {
+                else_branch = Some(ElseBranch::Block(self.parse_block()?));
+                break;
             }
-        } else {
-            (None, then_block.span.clone())
+            arms.push(std::mem::replace(&mut last, self.parse_if_arm()?));
+        }
+        let mut node = Self::if_node(last, else_branch);
+        while let Some(arm) = arms.pop() {
+            self.grow()?;
+            node = Self::if_node(arm, Some(ElseBranch::If(Box::new(node))));
+        }
+        Ok(node)
+    }
+
+    /// อ่าน `if cond { ... }` หนึ่งแขน
+    fn parse_if_arm(&mut self) -> Result<(Span, Expr, Block), Box<Diagnostic>> {
+        let kw = self.expect(&TokenKind::KwIf, "`if`")?.span.clone();
+        Ok((kw, self.parse_expr(false)?, self.parse_block()?))
+    }
+
+    fn if_node(arm: (Span, Expr, Block), else_branch: Option<ElseBranch>) -> IfStmt {
+        let (kw, cond, then_block) = arm;
+        let end = match &else_branch {
+            Some(ElseBranch::If(nested)) => &nested.span,
+            Some(ElseBranch::Block(block)) => &block.span,
+            None => &then_block.span,
         };
-        Ok(IfStmt {
+        IfStmt {
+            span: merge_span(&kw, end),
             cond,
             then_block,
             else_branch,
-            span: merge_span(&kw.span, &end_span),
-        })
+        }
     }
 
     /// อ่าน `match value { Variant(a, _) { ... } ... [else { ... }] }` (`D-028`)
@@ -1372,8 +1449,16 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// แปลงนิพจน์แบบ Pratt binding-power
     fn parse_expr_bp(
+        &mut self,
+        min_bp: u8,
+        allow_struct_lit: bool,
+    ) -> Result<Expr, Box<Diagnostic>> {
+        self.nested(|p| p.parse_expr_bp_level(min_bp, allow_struct_lit))
+    }
+
+    /// แปลงนิพจน์แบบ Pratt binding-power
+    fn parse_expr_bp_level(
         &mut self,
         min_bp: u8,
         allow_struct_lit: bool,
@@ -1386,6 +1471,7 @@ impl<'a> Parser<'a> {
             }
             let _ = self.bump();
             let rhs = self.parse_expr_bp(r_bp, allow_struct_lit)?;
+            self.grow()?;
             let span = merge_span(&lhs.span, &rhs.span);
             lhs = Expr {
                 kind: ExprKind::Binary {
@@ -1859,6 +1945,7 @@ impl<'a> Parser<'a> {
                 }
                 _ => break,
             }
+            self.grow()?;
         }
         Ok(expr)
     }

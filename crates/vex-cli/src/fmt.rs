@@ -588,7 +588,10 @@ pub fn format_source(path: &str, bytes: &[u8]) -> Result<String, Box<Diagnostic>
             && match tok.kind {
                 TokenKind::Bang | TokenKind::Tilde => true,
                 TokenKind::Minus | TokenKind::Plus | TokenKind::Star | TokenKind::Amp => {
-                    if had_comment_in_gap && newline_count > 0 {
+                    // นอก `()` และ `[]` บรรทัดใหม่จบคำสั่งเดิม (ASI) ตัวดำเนินการต้นบรรทัดจึงเป็นตัวนำหน้า
+                    let starts_stmt =
+                        newline_count > 0 && open_delims.iter().all(|d| **d == TokenKind::LBrace);
+                    if starts_stmt || had_comment_in_gap && newline_count > 0 {
                         true
                     } else {
                         match prev_tok {

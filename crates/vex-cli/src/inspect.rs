@@ -625,7 +625,7 @@ pub fn run_inspect(
     lang: Lang,
 ) -> (u8, String, bool) {
     let entry = Path::new(path);
-    let manifest = match load_and_verify_manifest(entry, locked) {
+    let manifest = match load_and_verify_manifest(entry, locked, false) {
         Ok(m) => m,
         Err((code, diags)) => {
             let to_stdout = format == OutputFormat::Json;

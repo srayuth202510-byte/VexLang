@@ -1145,6 +1145,25 @@ impl Checker {
         format!("{name}${joined}")
     }
 
+    /// รายงานเมื่อชนิดซ้อนกันเกินกว่าที่คนเขียน ซึ่งแปลว่า generic สร้างชนิดใหม่จากตัวเองไม่รู้จบ (`BUG-052`)
+    ///
+    /// นับจากชื่อภายใน เพราะชื่อยาวขึ้นทุกครั้งที่ซ้อน และโตทวีคูณเมื่อใช้ `T` หลายที่
+    fn is_endless_generic(&mut self, name: &str, mangled: &str, span: &Span) -> bool {
+        const MAX_PARTS: usize = 100;
+        let parts = mangled.chars().filter(|c| matches!(c, '$' | '[')).count();
+        if parts <= MAX_PARTS {
+            return false;
+        }
+        self.emit(
+            "E0202",
+            "recursive_generic_instantiation",
+            span.clone(),
+            format!("generic `{name}` keeps creating new types from itself without end"),
+            format!("generic `{name}` สร้างชนิดใหม่จากตัวเองไม่รู้จบ"),
+        );
+        true
+    }
+
     /// สร้าง concrete `struct`/`enum` จาก template ของ generic type พร้อมกัน recursion ไม่สิ้นสุด
     fn instantiate_generic_type(
         &mut self,
@@ -1194,6 +1213,9 @@ impl Checker {
         }
         if self.enums.contains_key(&mangled) {
             return Some(Type::Enum(mangled));
+        }
+        if self.is_endless_generic(name, &mangled, span) {
+            return None;
         }
         if !self.instantiating_types.insert(mangled.clone()) {
             self.emit(
@@ -3821,6 +3843,9 @@ impl Checker {
         }
         let mangled = format!("{name}${}", arg_type_names.join(","));
         if !self.functions.contains_key(&mangled) && !self.pending_funcs.contains_key(&mangled) {
+            if self.is_endless_generic(name, &mangled, span) {
+                return None;
+            }
             let spec = transform::specialize_func(&template, &mangled, &subst);
             let mut params = Vec::new();
             let mut param_modes = Vec::new();

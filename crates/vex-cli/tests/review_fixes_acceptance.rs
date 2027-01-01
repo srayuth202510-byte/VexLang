@@ -506,3 +506,216 @@ fn file_discovery_does_not_follow_symlinks_out_or_around() {
         "{graph}"
     );
 }
+
+/// `BUG-050`: C ได้ค่าเดิมของจำนวนเต็มเล็กที่ส่งผ่าน `...` ทั้งสอง backend
+#[test]
+fn small_integers_keep_their_value_in_variadic_calls() {
+    let dir = TempDir::new("variadic");
+    dir.write(
+        "main.vex",
+        "package main
+extern \"C\" { func printf(f *const u8, ...) i32 }
+func main() {
+    a := i8(-1)
+    b := i16(-2)
+    c := u8(200)
+    d := u16(60000)
+    unsafe { _ = printf(\"%d %d %d %d %d\\n\".ptr, a, b, c, d, true) }
+}
+",
+    );
+    dir.check_both("-1 -2 200 60000 1\n");
+}
+
+/// `BUG-051`: โค้ดที่ซ้อนลึกได้ error ไม่ใช่ stack overflow และความลึกที่ใช้จริงยังผ่าน
+#[test]
+fn deep_nesting_is_an_error_not_a_crash() {
+    let wrap = |body: String| format!("package main\nfunc main() {{\n{body}\n}}\n");
+    let value = |expr: String| wrap(format!("x := {expr}\n_ = x"));
+    let shape = |kind: &str, n: usize| match kind {
+        "paren" => value(format!("{}1{}", "(".repeat(n), ")".repeat(n))),
+        "chain" => value(format!("1{}", " + 1".repeat(n))),
+        "nested chains" => value(format!(
+            "{}1{}",
+            "(".repeat(40),
+            format!("{})", " + 1".repeat(n / 40)).repeat(40)
+        )),
+        "unary" => value(format!("{}1", "~".repeat(n))),
+        "block" => wrap(format!("{}{}", "if true {\n".repeat(n), "}\n".repeat(n))),
+        "else if" => wrap(format!("if false {{ }}{}", " else if false { }".repeat(n))),
+        "type" => format!(
+            "package main\nfunc f(a {}i64) {{ }}\nfunc main() {{ }}\n",
+            "[]".repeat(n)
+        ),
+        _ => format!(
+            "package main\nfunc f(a []i64) {{\nb := a{}\n_ = b\n}}\nfunc main() {{ }}\n",
+            "[0:]".repeat(n)
+        ),
+    };
+    let kinds = [
+        "paren",
+        "chain",
+        "nested chains",
+        "unary",
+        "block",
+        "else if",
+        "type",
+        "postfix",
+    ];
+    let dir = TempDir::new("deep");
+    let mut wrong = Vec::new();
+    for kind in kinds {
+        let long = matches!(kind, "chain" | "nested chains" | "else if" | "postfix");
+        for (n, code) in [(if long { 800 } else { 200 }, 0), (40_000, 1)] {
+            dir.write("main.vex", &shape(kind, n));
+            for command in [
+                &["build", "main.vex", "-o", "main.bin"][..],
+                &["fmt", "main.vex"],
+                &["inspect", "main.vex"],
+                &["graph", "main.vex"],
+            ] {
+                let mut args = command.to_vec();
+                args.push("--lang=en");
+                let out = dir.vex(&args);
+                let err = text(&out.stderr) + &text(&out.stdout);
+                if out.status.code() != Some(code) || code == 1 && !err.contains("error[E0151]") {
+                    let head: String = err.chars().take(200).collect();
+                    wrong.push(format!(
+                        "{kind} {n} {}: {:?} {head}",
+                        command[0], out.status
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `BUG-052`: generic ที่สร้างชนิดใหม่จากตัวเองไม่รู้จบได้ error
+#[test]
+fn endless_generic_instantiation_is_an_error() {
+    let bodies = [
+        (
+            "struct",
+            "type A[T] struct { x A[Result[T, i32]] }\nfunc f(a A[i64]) { }\nfunc main() { }",
+            "E0202",
+        ),
+        (
+            "enum",
+            "type A[T] enum { N\n S(A[Result[T, i32]]) }\nfunc f(a A[i64]) { }\nfunc main() { }",
+            "E0202",
+        ),
+        (
+            "function",
+            "type Box[T] struct { v T }\nfunc f[T](x T) { f(Box[T] { v: x }) }\nfunc main() { f(1) }",
+            "E0202",
+        ),
+        (
+            "doubling",
+            "type P[T] struct { a T\n b T }\nfunc f[T](x T) { f(P[T] { a: x, b: x }) }\nfunc main() { f(1) }",
+            "E0202",
+        ),
+        (
+            "same type",
+            "func f[T](x T, n i64) { if n > 0 { f(x, n - 1) } }\nfunc main() { f(1, 3) }",
+            "",
+        ),
+        (
+            "nested by hand",
+            "type Box[T] struct { v T }\nfunc main() { b := Box[Box[Box[Box[i64]]]] { v: Box[Box[Box[i64]]] { v: Box[Box[i64]] { v: Box[i64] { v: 1 } } } }\n _ = b.v.v.v.v }",
+            "",
+        ),
+    ];
+    check_cases(
+        "generic",
+        &bodies.map(|(n, s, c)| (n, format!("package main\n{s}\n"), c)),
+    );
+}
+
+/// `BUG-053`: โมดูลที่ถูก `use` ใช้งานพร้อมกันได้เหมือนไฟล์หลัก
+#[test]
+fn imported_modules_can_use_channels_and_tasks() {
+    let dir = TempDir::new("chan_mod");
+    dir.write(
+        "work.vex",
+        "package work
+func one(ch Channel[i64]) i64 {
+    _ = ch.send(move 4)
+    return 1
+}
+func stopped(tok CancelToken) bool { return tok.is_cancelled() }
+func wait(move t Task[i64]) i64 { return t.join() }
+pub func run() i64 {
+    var ch Channel[i64] = chan_new(1)
+    var sum i64 = 0
+    @scope(tok) {
+        t := spawn one(ch)
+        sum = wait(move t)
+        if stopped(tok) { sum = 100 }
+    }
+    match ch.recv() { Ok(n) { sum += n } Err(_) { } }
+    return sum
+}
+",
+    );
+    dir.write(
+        "main.vex",
+        "package main\nuse std/io\nuse work\nfunc main() { io.println(work.run()) }\n",
+    );
+    dir.check_both("5\n");
+}
+
+/// `BUG-054`: `*`, `-` และ `&` ต้นคำสั่งเป็นตัวนำหน้า ไม่ใช่การคูณหรือลบ
+#[test]
+fn fmt_keeps_prefix_operators_at_the_start_of_a_statement() {
+    let dir = TempDir::new("fmt");
+    let src = "package main\n\nfunc f(p *mut i64, a i64) i64 {\n    unsafe {\n        x := 1\n        *p = x\n    }\n    b := (a\n    * 2\n    - 1)\n    return b\n}\n\nfunc main() { }\n";
+    dir.write("main.vex", src);
+    let out = dir.vex(&["fmt", "main.vex"]);
+    let done = text(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(done.contains("\n        *p = x\n"), "{done}");
+    assert!(done.contains("* 2") && done.contains("- 1"), "{done}");
+}
+
+/// `BUG-055`: ไฟล์ที่เป็น symlink ออกนอก dependency ไม่ถูกนับเข้า `vex.lock`
+#[cfg(unix)]
+#[test]
+fn dependency_file_links_must_stay_inside() {
+    let dir = TempDir::new("dep_link");
+    must(std::fs::create_dir_all(dir.0.join("dep")), "create dir");
+    dir.write(
+        "vex.toml",
+        "name = \"a\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = { path = \"dep\" }\n",
+    );
+    dir.write("main.vex", "package main\nfunc main() { }\n");
+    dir.write("dep/dep.vex", "package dep\n");
+    dir.write("outside.vex", "package outside\n");
+    let link = |to: &str, at: &str| must(std::os::unix::fs::symlink(to, dir.0.join(at)), "link");
+    link("dep.vex", "dep/inside.vex");
+    let out = dir.vex(&["check", "--lang=en", "main.vex"]);
+    assert!(out.status.success(), "{out:?}");
+
+    link("../outside.vex", "dep/outside.vex");
+    let out = dir.vex(&["check", "--lang=en", "main.vex"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        text(&out.stderr).contains("outside the dependency root"),
+        "{out:?}"
+    );
+}
+
+/// `BUG-056`: คำสั่งที่แค่ถามข้อมูลไม่สร้างหรือแก้ `vex.lock`
+#[test]
+fn query_commands_do_not_write_the_lock_file() {
+    let dir = TempDir::new("query_lock");
+    dir.write("vex.toml", "name = \"a\"\nversion = \"0.1.0\"\n");
+    dir.write("main.vex", "package main\nfunc main() { }\n");
+    for command in ["check", "inspect", "graph"] {
+        let out = dir.vex(&[command, "main.vex"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!dir.0.join("vex.lock").exists(), "{command} wrote vex.lock");
+        let out = dir.vex(&[command, "--locked", "main.vex"]);
+        assert!(!out.status.success(), "{command} --locked needs a lock");
+    }
+}

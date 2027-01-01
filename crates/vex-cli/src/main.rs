@@ -458,10 +458,29 @@ fn diag_exit_code(diag: &Diagnostic) -> u8 {
     }
 }
 
+/// รัน `work` บน stack ที่พอสำหรับโค้ดที่ซ้อนลึกที่สุดที่ parser รับ (`BUG-051`)
+fn on_big_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(vex_parser::STACK_SIZE);
+        match thread.spawn_scoped(scope, work) {
+            Ok(handle) => handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(err) => {
+                eprintln!("vex: cannot start the compiler thread: {err}");
+                std::process::exit(i32::from(EXIT_SOFTWARE));
+            }
+        }
+    })
+}
+
 /// ค้นหา `vex.toml` และตรวจ/ซิงก์ `vex.lock` ก่อนคอมไพล์ (fail-closed เมื่อใช้ `--locked`)
+///
+/// คำสั่งที่แค่ถามข้อมูลส่ง `write_lock` เป็น `false` เพื่อไม่แก้ไฟล์ของโปรเจกต์ (`BUG-056`)
 fn load_and_verify_manifest(
     start_path: &Path,
     locked: bool,
+    write_lock: bool,
 ) -> Result<Option<manifest::Manifest>, (u8, Vec<Diagnostic>)> {
     let Some(mp) = manifest::discover_manifest(start_path) else {
         if locked {
@@ -473,7 +492,12 @@ fn load_and_verify_manifest(
         return Ok(None);
     };
     let m = manifest::parse_manifest(&mp).map_err(|d| (diag_exit_code(&d), vec![*d]))?;
-    manifest::sync_or_verify_lock(&m, locked).map_err(|d| (diag_exit_code(&d), vec![*d]))?;
+    let lock = if locked || write_lock {
+        manifest::sync_or_verify_lock(&m, locked)
+    } else {
+        manifest::compute_lock_content(&m).map(drop)
+    };
+    lock.map_err(|d| (diag_exit_code(&d), vec![*d]))?;
     Ok(Some(m))
 }
 
@@ -482,9 +506,19 @@ fn compile_to_ir(
     path: &str,
     release: bool,
     locked: bool,
+    write_lock: bool,
+) -> Result<IrModule<Verified>, (u8, Vec<Diagnostic>)> {
+    on_big_stack(|| compile_to_ir_here(path, release, locked, write_lock))
+}
+
+fn compile_to_ir_here(
+    path: &str,
+    release: bool,
+    locked: bool,
+    write_lock: bool,
 ) -> Result<IrModule<Verified>, (u8, Vec<Diagnostic>)> {
     let entry = Path::new(path);
-    let manifest = load_and_verify_manifest(entry, locked)?;
+    let manifest = load_and_verify_manifest(entry, locked, write_lock)?;
     let ast = modules::load_program_ast(entry, manifest.as_ref())?;
     let mut opts = if release {
         CheckOptions::release()
@@ -569,7 +603,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             };
-            match compile_to_ir(path, parsed.release, parsed.locked) {
+            match compile_to_ir(path, parsed.release, parsed.locked, false) {
                 Ok(_ir) => {
                     let out = match parsed.format {
                         OutputFormat::Json => {
@@ -607,7 +641,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             };
-            let mut ir = match compile_to_ir(path, parsed.release, parsed.locked) {
+            let mut ir = match compile_to_ir(path, parsed.release, parsed.locked, true) {
                 Ok(ir) => ir,
                 Err((code, diags)) => {
                     let to_stdout = parsed.format == OutputFormat::Json;
@@ -682,12 +716,13 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             }
-            let compiled = compile_to_ir(path, parsed.release, parsed.locked).and_then(|ir| {
-                inline_small_functions(ir)
-                    .and_then(if_convert)
-                    .and_then(rotate_loops)
-                    .map_err(|diags| (EXIT_COMPILE_ERROR, diags))
-            });
+            let compiled =
+                compile_to_ir(path, parsed.release, parsed.locked, true).and_then(|ir| {
+                    inline_small_functions(ir)
+                        .and_then(if_convert)
+                        .and_then(rotate_loops)
+                        .map_err(|diags| (EXIT_COMPILE_ERROR, diags))
+                });
             let ir = match compiled {
                 Ok(ir) => ir,
                 Err((code, diags)) => {
@@ -832,7 +867,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
             },
         },
         Command::Test => run_test_command(&parsed),
-        Command::Fmt => run_fmt_command(&parsed),
+        Command::Fmt => on_big_stack(|| run_fmt_command(&parsed)),
         Command::Inspect => {
             let Some(path) = parsed.first_input() else {
                 let diag = *cli_err(
@@ -848,24 +883,28 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             };
-            inspect::run_inspect(
-                path,
-                parsed.unsafe_only,
-                parsed.release,
-                parsed.locked,
-                parsed.format,
-                parsed.lang,
-            )
+            on_big_stack(|| {
+                inspect::run_inspect(
+                    path,
+                    parsed.unsafe_only,
+                    parsed.release,
+                    parsed.locked,
+                    parsed.format,
+                    parsed.lang,
+                )
+            })
         }
         Command::Graph => {
             let target = parsed.first_input().unwrap_or(".");
-            graph::run_graph(
-                target,
-                parsed.release,
-                parsed.locked,
-                parsed.format,
-                parsed.lang,
-            )
+            on_big_stack(|| {
+                graph::run_graph(
+                    target,
+                    parsed.release,
+                    parsed.locked,
+                    parsed.format,
+                    parsed.lang,
+                )
+            })
         }
     }
 }
@@ -1185,7 +1224,7 @@ fn render_test_json(summary: &TestSuiteSummary<'_>, lang: Lang) -> String {
 fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
     let target = parsed.first_input().unwrap_or(".");
     if parsed.locked
-        && let Err((code, diags)) = load_and_verify_manifest(Path::new(target), true)
+        && let Err((code, diags)) = load_and_verify_manifest(Path::new(target), true, false)
     {
         let to_stdout = parsed.format == OutputFormat::Json;
         return (
@@ -1225,7 +1264,7 @@ fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
         let Some(p_str) = file_path.to_str() else {
             continue;
         };
-        let mut ir = match compile_to_ir(p_str, parsed.release, parsed.locked) {
+        let mut ir = match compile_to_ir(p_str, parsed.release, parsed.locked, true) {
             Ok(ir) => ir,
             Err((code, diags)) => {
                 let to_stdout = parsed.format == OutputFormat::Json;

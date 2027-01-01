@@ -702,7 +702,26 @@ pub fn compute_lock_content(manifest: &Manifest) -> Result<String, Box<Diagnosti
         files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
         let mut tree_buf = String::new();
+        let root = std::fs::canonicalize(dep_path).ok();
         for (rel, full_path) in &files {
+            // ไฟล์อาจเป็น symlink เนื้อหานอก dependency ต้องไม่ถูกนับเป็นของ dependency (`BUG-055`)
+            if let (Some(root), Ok(real)) = (&root, std::fs::canonicalize(full_path))
+                && !real.starts_with(root)
+            {
+                return Err(manifest_err(
+                    "E0201",
+                    "dependency_escape",
+                    None,
+                    format!(
+                        "file symlink points outside the dependency root: `{}`",
+                        full_path.display()
+                    ),
+                    format!(
+                        "symlink ของไฟล์ชี้ออกนอกโฟลเดอร์ของ dependency: `{}`",
+                        full_path.display()
+                    ),
+                ));
+            }
             let bytes = std::fs::read(full_path).map_err(|err| {
                 manifest_err(
                     "E0003",

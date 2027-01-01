@@ -113,7 +113,17 @@ impl<'a> Merger<'a> {
     /// ตรวจว่าเป็นชื่อชนิด primitive หรือ built-in generic ที่ไม่ต้องเติม prefix โมดูล
     fn is_builtin_type_name(name: &str) -> bool {
         crate::Type::from_primitive_name(name).is_some()
-            || matches!(name, "Vec" | "Map" | "Result" | "SlotMap" | "Handle")
+            || matches!(
+                name,
+                "Vec"
+                    | "Map"
+                    | "Result"
+                    | "SlotMap"
+                    | "Handle"
+                    | "Channel"
+                    | "Task"
+                    | "CancelToken"
+            )
     }
 
     /// ตรวจว่าเป็นฟังก์ชัน/constructor พื้นฐานที่คอมไพเลอร์รู้จักโดยไม่ต้องเติม prefix
@@ -121,7 +131,13 @@ impl<'a> Merger<'a> {
         crate::Type::from_primitive_name(name).is_some()
             || matches!(
                 name,
-                "Ok" | "Err" | "arena_alloc" | "arena_str" | "slotmap_new" | "vec_new" | "map_new"
+                "Ok" | "Err"
+                    | "arena_alloc"
+                    | "arena_str"
+                    | "slotmap_new"
+                    | "vec_new"
+                    | "map_new"
+                    | "chan_new"
             )
     }
 

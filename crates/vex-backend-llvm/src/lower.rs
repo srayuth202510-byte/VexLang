@@ -2670,8 +2670,9 @@ impl FnEmitter<'_, '_> {
         let _ = writeln!(self.body, "  {fast_end} = load i64, ptr {fe_ptr}, align 8");
         let full = self.fresh();
         let _ = writeln!(self.body, "  {full} = icmp ugt i64 {end}, {fast_end}");
+        // จำนวนที่ไม่เกิน 31 บิตคูณกับขนาด 32 บิตได้ไม่ถึง 2^63 บวก `start` แล้วจึงไม่ล้น
         let high = self.fresh();
-        let _ = writeln!(self.body, "  {high} = lshr i64 {count}, 32");
+        let _ = writeln!(self.body, "  {high} = lshr i64 {count}, 31");
         let huge = self.fresh();
         let _ = writeln!(self.body, "  {huge} = icmp ne i64 {high}, 0");
         let slow = self.fresh();
@@ -3367,7 +3368,9 @@ impl FnEmitter<'_, '_> {
                     v = d;
                 } else if matches!(ty, "i8" | "i16") {
                     let w = self.fresh();
-                    let _ = writeln!(self.body, "  {w} = zext {ty} {v} to i32");
+                    let signed = self.func.is_signed_value(a);
+                    let ext = if signed { "sext" } else { "zext" };
+                    let _ = writeln!(self.body, "  {w} = {ext} {ty} {v} to i32");
                     ty = "i32";
                     v = w;
                 }
