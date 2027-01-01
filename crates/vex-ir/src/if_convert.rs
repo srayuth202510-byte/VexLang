@@ -5,8 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::ir::{
-    BinOpKind, BlockId, IrBlock, IrFunction, IrInst, IrInstKind, IrTerminator, IrType, SlotId,
-    ValueId,
+    BinOpKind, BlockId, IrFunction, IrInst, IrInstKind, IrTerminator, IrType, SlotId, ValueId,
 };
 
 /// จำนวนคำสั่งสูงสุดรวมทั้งสองแขนที่จะแปลงเป็น `Select`
@@ -15,16 +14,26 @@ const MAX_ARM_INSTS: usize = 16;
 const MAX_LIVE_OUT_SLOTS: usize = 3;
 
 /// คืน `true` เมื่อมีการแปลงอย่างน้อยหนึ่ง diamond
+///
+/// แต่ละรอบเดินผ่านทุก block ครั้งเดียว โดย [`Facts`] ถูกปรับเฉพาะส่วนที่เปลี่ยนหลังแปลงแต่ละจุด
+/// รอบถัดไปมีไว้สำหรับ `if` ซ้อน ซึ่งชั้นนอกแปลงได้หลังชั้นในถูกแปลงแล้วเท่านั้น
 pub(crate) fn run(func: &mut IrFunction) -> bool {
-    let max_iters = func.blocks.len().saturating_add(1);
+    // `simplify_cfg` รวมสายของ block ได้ทีละช่วง จึงให้ทำซ้ำได้ตามจำนวนที่แปลง
+    // ไม่ทำจนสุดเสมอ เพราะ block ที่ยาวมากทำให้การพิสูจน์ขอบเขตใน backend ช้า (`BUG-057`)
+    let mut rounds = 1;
     let mut any_changed = false;
-    for _ in 0..max_iters {
-        let simplified = simplify_cfg(func);
-        any_changed |= simplified;
-        if !convert_one(func) {
-            break;
+    while rounds > 0 {
+        for _ in 0..rounds {
+            if !simplify_cfg(func) {
+                break;
+            }
+            any_changed = true;
         }
-        any_changed = true;
+        rounds = convert_pass(func);
+        if rounds > 0 {
+            compact_blocks(func);
+            any_changed = true;
+        }
     }
     any_changed
 }
@@ -117,35 +126,153 @@ fn simplify_cfg(func: &mut IrFunction) -> bool {
     changed
 }
 
-fn convert_one(func: &mut IrFunction) -> bool {
-    let reg_slots = crate::register_slots(func);
-    let reg_slot_ids: BTreeSet<SlotId> = reg_slots.values().copied().collect();
-    let slot_types: BTreeMap<SlotId, IrType> = func.slots.iter().map(|s| (s.id, s.ty)).collect();
-    let pred_count = count_preds(func);
-
-    let Some(plan) = (0..func.blocks.len()).find_map(|head_idx| {
-        if pred_count.get(head_idx).copied().unwrap_or(0) == 0 {
-            return None;
+/// แปลงทุก diamond ที่พบในการเดินผ่าน block หนึ่งเที่ยว คืนจำนวนที่แปลงโดยยังไม่ลบ block ที่ว่างลง
+fn convert_pass(func: &mut IrFunction) -> usize {
+    let mut facts = Facts::new(func);
+    let mut converted = 0;
+    for head_idx in 0..func.blocks.len() {
+        // หลังรวม merge เข้ามา head เดิมอาจจบด้วย `if` ตัวถัดไป
+        while facts.preds.get(head_idx).is_some_and(|&p| p > 0)
+            && let Some(plan) = try_match_diamond(func, head_idx, &mut facts)
+        {
+            apply_diamond(func, plan, &mut facts);
+            converted += 1;
         }
-        try_match_diamond(
-            func,
-            head_idx,
-            &pred_count,
-            &reg_slots,
-            &reg_slot_ids,
-            &slot_types,
-        )
-    }) else {
-        return false;
-    };
+    }
+    converted
+}
 
-    apply_diamond(func, plan, &reg_slots, &slot_types);
-    compact_blocks(func);
-    true
+/// จำนวนครั้งที่อ่านและเขียนตัวแปรที่อยู่ใน register ได้
+#[derive(Default, Clone, Copy)]
+struct SlotUses {
+    /// นับทั้ง `SlotAddr` และ `Load`
+    reads: usize,
+    stores: usize,
+}
+
+/// ข้อมูลทั้งฟังก์ชันที่ใช้ตัดสินว่าแปลงได้หรือไม่
+///
+/// เก็บเป็นจำนวนนับเพื่อให้ตอบว่า "มีใช้นอกแขนไหม" ได้จากยอดรวมลบยอดในแขน โดยไม่ต้องอ่านทั้งฟังก์ชันใหม่
+struct Facts {
+    reg_slots: BTreeMap<ValueId, SlotId>,
+    reg_slot_ids: BTreeSet<SlotId>,
+    slot_types: BTreeMap<SlotId, IrType>,
+    preds: Vec<usize>,
+    value_uses: BTreeMap<ValueId, usize>,
+    slot_uses: BTreeMap<SlotId, SlotUses>,
+    head_reads: BTreeMap<usize, HeadReads>,
+    next_value: u32,
+}
+
+impl Facts {
+    fn new(func: &IrFunction) -> Self {
+        let reg_slots = crate::register_slots(func);
+        let mut facts = Self {
+            reg_slot_ids: reg_slots.values().copied().collect(),
+            reg_slots,
+            slot_types: func.slots.iter().map(|s| (s.id, s.ty)).collect(),
+            preds: count_preds(func),
+            value_uses: BTreeMap::new(),
+            slot_uses: BTreeMap::new(),
+            head_reads: BTreeMap::new(),
+            next_value: func.next_value(),
+        };
+        for block in &func.blocks {
+            facts.add(&block.insts);
+            match &block.terminator {
+                Some(IrTerminator::CondBr { cond, .. }) => facts.add_use(*cond),
+                Some(IrTerminator::Ret { value, .. }) => {
+                    value.iter().for_each(|&val| facts.add_use(val));
+                }
+                Some(IrTerminator::Br { .. } | IrTerminator::Panic { .. }) | None => {}
+            }
+        }
+        facts
+    }
+
+    fn fresh(&mut self) -> ValueId {
+        let id = ValueId(self.next_value);
+        self.next_value += 1;
+        id
+    }
+
+    fn add_use(&mut self, val: ValueId) {
+        *self.value_uses.entry(val).or_default() += 1;
+    }
+
+    fn add(&mut self, insts: &[IrInst]) {
+        for inst in insts {
+            inst.kind.for_each_operand(|val| self.add_use(val));
+        }
+        for (slot, uses) in count_slot_uses(insts, &self.reg_slots) {
+            let total = self.slot_uses.entry(slot).or_default();
+            total.reads += uses.reads;
+            total.stores += uses.stores;
+        }
+    }
+
+    fn remove(&mut self, insts: &[IrInst]) {
+        for (val, uses) in count_value_uses(insts) {
+            if let Some(total) = self.value_uses.get_mut(&val) {
+                *total = total.saturating_sub(uses);
+            }
+        }
+        for (slot, uses) in count_slot_uses(insts, &self.reg_slots) {
+            if let Some(total) = self.slot_uses.get_mut(&slot) {
+                total.reads = total.reads.saturating_sub(uses.reads);
+                total.stores = total.stores.saturating_sub(uses.stores);
+            }
+        }
+    }
+}
+
+fn count_value_uses(insts: &[IrInst]) -> BTreeMap<ValueId, usize> {
+    let mut uses = BTreeMap::new();
+    for inst in insts {
+        inst.kind
+            .for_each_operand(|val| *uses.entry(val).or_default() += 1);
+    }
+    uses
+}
+
+fn count_slot_uses(
+    insts: &[IrInst],
+    reg_slots: &BTreeMap<ValueId, SlotId>,
+) -> BTreeMap<SlotId, SlotUses> {
+    let mut uses: BTreeMap<SlotId, SlotUses> = BTreeMap::new();
+    for inst in insts {
+        match &inst.kind {
+            IrInstKind::SlotAddr { slot } => uses.entry(*slot).or_default().reads += 1,
+            IrInstKind::Load { ptr, .. } => {
+                if let Some(&slot) = reg_slots.get(ptr) {
+                    uses.entry(slot).or_default().reads += 1;
+                }
+            }
+            IrInstKind::Store { ptr, .. } => {
+                if let Some(&slot) = reg_slots.get(ptr) {
+                    uses.entry(slot).or_default().stores += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    uses
 }
 
 /// `(is_str_byte, slice_slot, index_slot, elem_ty)` ของการอ่าน slice/str ใน `head`
 type SliceReadKey = (bool, SlotId, SlotId, IrType);
+
+/// การอ่าน slice/str ใน `head` ที่ยังใช้ค่าเดิมแทนได้ ณ ท้าย block
+///
+/// block ที่เป็น `head` มีแต่คำสั่งต่อท้ายเพิ่ม จึงอ่านต่อจากที่ค้างไว้ได้
+/// ค่าที่โหลดจากตัวแปรใช้ได้เมื่อ `versions` ของตัวแปรนั้นยังเท่าเดิม คือยังไม่ถูกเขียนทับ
+#[derive(Default)]
+struct HeadReads {
+    scanned: usize,
+    versions: BTreeMap<SlotId, usize>,
+    holds: BTreeMap<ValueId, (SlotId, usize)>,
+    reads: BTreeMap<SliceReadKey, (usize, usize, ValueId)>,
+}
 
 struct DiamondPlan {
     head_idx: usize,
@@ -189,14 +316,8 @@ fn count_preds(func: &IrFunction) -> Vec<usize> {
     preds
 }
 
-fn try_match_diamond(
-    func: &IrFunction,
-    head_idx: usize,
-    pred_count: &[usize],
-    reg_slots: &BTreeMap<ValueId, SlotId>,
-    reg_slot_ids: &BTreeSet<SlotId>,
-    slot_types: &BTreeMap<SlotId, IrType>,
-) -> Option<DiamondPlan> {
+fn try_match_diamond(func: &IrFunction, head_idx: usize, facts: &mut Facts) -> Option<DiamondPlan> {
+    let pred_count = &facts.preds;
     let head = func.blocks.get(head_idx)?;
     let Some(IrTerminator::CondBr {
         cond,
@@ -268,37 +389,47 @@ fn try_match_diamond(
         return None;
     }
 
-    let (head_holds, head_reads) = collect_head_slice_reads(head, reg_slots);
+    let merge_exclusive =
+        merge_idx != 0 && pred_count.get(merge_idx).copied() == Some(expected_merge_preds);
 
-    let check_arm = |idx: Option<usize>| match idx {
-        None => Some(BTreeMap::new()),
-        Some(i) => {
-            let block = &func.blocks[i];
-            if !keeps_values_inside(func, block) {
-                return None;
-            }
-            match_pure_arm(
-                block,
-                reg_slots,
-                reg_slot_ids,
-                slot_types,
-                &head_holds,
-                &head_reads,
-            )
+    let arm_insts = |idx: Option<usize>| idx.map_or(&[][..], |i| func.blocks[i].insts.as_slice());
+    let (then_insts, else_insts) = (arm_insts(then_idx), arm_insts(else_idx));
+    if !keeps_values_inside(then_insts, facts) || !keeps_values_inside(else_insts, facts) {
+        return None;
+    }
+
+    let mut head_reads = facts.head_reads.remove(&head_idx).unwrap_or_default();
+    if then_insts.iter().chain(else_insts).any(|i| {
+        matches!(
+            i.kind,
+            IrInstKind::SliceIndex { .. } | IrInstKind::StrByteAt { .. }
+        )
+    }) {
+        head_reads.scan(&head.insts, &facts.reg_slots);
+    }
+    let reused = match_pure_arm(then_insts, facts, &head_reads)
+        .and_then(|then| Some((then, match_pure_arm(else_insts, facts, &head_reads)?)));
+    facts.head_reads.insert(head_idx, head_reads);
+    let (then_reused, else_reused) = reused?;
+
+    let (then_read_before_write, then_written) = analyze_arm_slots(then_insts, &facts.reg_slots);
+    let (else_read_before_write, else_written) = analyze_arm_slots(else_insts, &facts.reg_slots);
+
+    let then_uses = count_slot_uses(then_insts, &facts.reg_slots);
+    let else_uses = count_slot_uses(else_insts, &facts.reg_slots);
+    let uses_outside = |slot: &SlotId| {
+        let get = |uses: &BTreeMap<SlotId, SlotUses>| uses.get(slot).copied().unwrap_or_default();
+        let (all, then, els) = (get(&facts.slot_uses), get(&then_uses), get(&else_uses));
+        SlotUses {
+            reads: all.reads.saturating_sub(then.reads + els.reads),
+            stores: all.stores.saturating_sub(then.stores + els.stores),
         }
     };
-    let then_reused = check_arm(then_idx)?;
-    let else_reused = check_arm(else_idx)?;
-
-    let (then_read_before_write, then_written) = then_idx.map_or_else(Default::default, |i| {
-        analyze_arm_slots(&func.blocks[i], reg_slots)
-    });
-    let (else_read_before_write, else_written) = else_idx.map_or_else(Default::default, |i| {
-        analyze_arm_slots(&func.blocks[i], reg_slots)
-    });
-
-    let all_written: BTreeSet<SlotId> = then_written.union(&else_written).copied().collect();
-    let live_out_writes = find_live_out_writes(func, then_idx, else_idx, &all_written, reg_slots);
+    let live_out_writes: BTreeSet<SlotId> = then_written
+        .union(&else_written)
+        .copied()
+        .filter(|slot| uses_outside(slot).reads > 0)
+        .collect();
     if live_out_writes.len() > MAX_LIVE_OUT_SLOTS {
         return None;
     }
@@ -313,15 +444,9 @@ fn try_match_diamond(
         }
     }
 
-    if !needs_old.is_empty() {
-        let stored_outside = slots_stored_outside(func, then_idx, else_idx, reg_slots);
-        if needs_old.iter().any(|s| !stored_outside.contains(s)) {
-            return None;
-        }
+    if needs_old.iter().any(|slot| uses_outside(slot).stores == 0) {
+        return None;
     }
-
-    let merge_exclusive =
-        merge_idx != 0 && pred_count.get(merge_idx).copied() == Some(expected_merge_preds);
 
     Some(DiamondPlan {
         head_idx,
@@ -338,85 +463,96 @@ fn try_match_diamond(
     })
 }
 
-fn collect_head_slice_reads(
-    head: &IrBlock,
-    reg_slots: &BTreeMap<ValueId, SlotId>,
-) -> (BTreeMap<ValueId, SlotId>, BTreeMap<SliceReadKey, ValueId>) {
-    let mut head_holds: BTreeMap<ValueId, SlotId> = BTreeMap::new();
-    let mut head_reads: BTreeMap<SliceReadKey, ValueId> = BTreeMap::new();
-    for inst in &head.insts {
-        match (&inst.kind, inst.result) {
-            (IrInstKind::Load { ptr, .. }, Some(res)) => {
-                if let Some(&slot) = reg_slots.get(ptr) {
-                    head_holds.insert(res, slot);
-                } else {
-                    head_reads.clear();
-                }
-            }
-            (IrInstKind::Store { ptr, .. }, _) => {
-                if let Some(&slot) = reg_slots.get(ptr) {
-                    head_holds.retain(|_, held| *held != slot);
-                    head_reads.retain(|k, _| k.1 != slot && k.2 != slot);
-                } else {
-                    head_reads.clear();
-                }
-            }
-            (
-                IrInstKind::SliceIndex {
-                    slice,
-                    index,
-                    elem_ty,
-                },
-                Some(res),
-            ) => {
-                if let (Some(&ss), Some(&is)) = (head_holds.get(slice), head_holds.get(index)) {
-                    head_reads.insert((false, ss, is, *elem_ty), res);
-                }
-            }
-            (IrInstKind::StrByteAt { val, index }, Some(res)) => {
-                if let (Some(&ss), Some(&is)) = (head_holds.get(val), head_holds.get(index)) {
-                    head_reads.insert((true, ss, is, IrType::U8), res);
-                }
-            }
-            (
-                IrInstKind::ConstInt { .. }
-                | IrInstKind::ConstFloat { .. }
-                | IrInstKind::ConstBool(_)
-                | IrInstKind::ConstStr { .. }
-                | IrInstKind::SlotAddr { .. }
-                | IrInstKind::UnaryNeg { .. }
-                | IrInstKind::UnaryNot { .. }
-                | IrInstKind::Cast { .. }
-                | IrInstKind::Select { .. }
-                | IrInstKind::StrLen { .. }
-                | IrInstKind::StrPtr { .. }
-                | IrInstKind::SliceLen { .. }
-                | IrInstKind::SlicePtr { .. },
-                _,
-            ) => {}
-            (IrInstKind::Cmp { ty, .. }, _) if *ty != IrType::Str => {}
-            (IrInstKind::BinOp { op, .. }, _) if !matches!(op, BinOpKind::Div | BinOpKind::Rem) => {
-            }
-            _ => head_reads.clear(),
+impl HeadReads {
+    fn version(&self, slot: SlotId) -> usize {
+        self.versions.get(&slot).copied().unwrap_or(0)
+    }
+
+    /// ตัวแปรที่ `val` ถูกโหลดมา ถ้าตัวแปรนั้นยังไม่ถูกเขียนทับหลังจากนั้น
+    fn held(&self, val: &ValueId) -> Option<SlotId> {
+        let &(slot, version) = self.holds.get(val)?;
+        (self.version(slot) == version).then_some(slot)
+    }
+
+    /// ผลของการอ่านแบบ `key` ที่ยังใช้แทนได้
+    fn read(&self, key: &SliceReadKey) -> Option<ValueId> {
+        let &(slice, index, res) = self.reads.get(key)?;
+        (self.version(key.1) == slice && self.version(key.2) == index).then_some(res)
+    }
+
+    fn record(&mut self, is_str: bool, slice: &ValueId, index: &ValueId, ty: IrType, res: ValueId) {
+        if let (Some(ss), Some(is)) = (self.held(slice), self.held(index)) {
+            let entry = (self.version(ss), self.version(is), res);
+            self.reads.insert((is_str, ss, is, ty), entry);
         }
     }
-    (head_holds, head_reads)
+
+    fn scan(&mut self, insts: &[IrInst], reg_slots: &BTreeMap<ValueId, SlotId>) {
+        for inst in insts.iter().skip(self.scanned) {
+            match (&inst.kind, inst.result) {
+                (IrInstKind::Load { ptr, .. }, Some(res)) => {
+                    if let Some(&slot) = reg_slots.get(ptr) {
+                        self.holds.insert(res, (slot, self.version(slot)));
+                    } else {
+                        self.reads.clear();
+                    }
+                }
+                (IrInstKind::Store { ptr, .. }, _) => {
+                    if let Some(&slot) = reg_slots.get(ptr) {
+                        *self.versions.entry(slot).or_default() += 1;
+                    } else {
+                        self.reads.clear();
+                    }
+                }
+                (
+                    IrInstKind::SliceIndex {
+                        slice,
+                        index,
+                        elem_ty,
+                    },
+                    Some(res),
+                ) => self.record(false, slice, index, *elem_ty, res),
+                (IrInstKind::StrByteAt { val, index }, Some(res)) => {
+                    self.record(true, val, index, IrType::U8, res);
+                }
+                (
+                    IrInstKind::ConstInt { .. }
+                    | IrInstKind::ConstFloat { .. }
+                    | IrInstKind::ConstBool(_)
+                    | IrInstKind::ConstStr { .. }
+                    | IrInstKind::SlotAddr { .. }
+                    | IrInstKind::UnaryNeg { .. }
+                    | IrInstKind::UnaryNot { .. }
+                    | IrInstKind::Cast { .. }
+                    | IrInstKind::Select { .. }
+                    | IrInstKind::StrLen { .. }
+                    | IrInstKind::StrPtr { .. }
+                    | IrInstKind::SliceLen { .. }
+                    | IrInstKind::SlicePtr { .. },
+                    _,
+                ) => {}
+                (IrInstKind::Cmp { ty, .. }, _) if *ty != IrType::Str => {}
+                (IrInstKind::BinOp { op, .. }, _)
+                    if !matches!(op, BinOpKind::Div | BinOpKind::Rem) => {}
+                _ => self.reads.clear(),
+            }
+        }
+        self.scanned = insts.len();
+    }
 }
 
 fn match_pure_arm(
-    block: &IrBlock,
-    reg_slots: &BTreeMap<ValueId, SlotId>,
-    reg_slot_ids: &BTreeSet<SlotId>,
-    slot_types: &BTreeMap<SlotId, IrType>,
-    head_holds: &BTreeMap<ValueId, SlotId>,
-    head_reads: &BTreeMap<SliceReadKey, ValueId>,
+    insts: &[IrInst],
+    facts: &Facts,
+    head: &HeadReads,
 ) -> Option<BTreeMap<ValueId, ValueId>> {
+    let reg_slots = &facts.reg_slots;
     let mut arm_modified: BTreeSet<SlotId> = BTreeSet::new();
     let mut arm_holds: BTreeMap<ValueId, SlotId> = BTreeMap::new();
     let mut reused: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     let mut non_scalar_loads: BTreeSet<ValueId> = BTreeSet::new();
 
-    for inst in &block.insts {
+    for inst in insts {
         match (&inst.kind, inst.result) {
             (
                 IrInstKind::ConstInt { .. }
@@ -434,10 +570,10 @@ fn match_pure_arm(
                 _,
             ) => {}
             (IrInstKind::SlotAddr { slot }, _) => {
-                if !reg_slot_ids.contains(slot) {
+                if !facts.reg_slot_ids.contains(slot) {
                     return None;
                 }
-                let ty = slot_types.get(slot)?;
+                let ty = facts.slot_types.get(slot)?;
                 if !(ty.is_selectable_scalar() || matches!(ty, IrType::Slice | IrType::Str)) {
                     return None;
                 }
@@ -477,21 +613,21 @@ fn match_pure_arm(
                 },
                 Some(res),
             ) => {
-                let &ss = arm_holds.get(slice).or_else(|| head_holds.get(slice))?;
-                let &is = arm_holds.get(index).or_else(|| head_holds.get(index))?;
+                let ss = arm_holds.get(slice).copied().or_else(|| head.held(slice))?;
+                let is = arm_holds.get(index).copied().or_else(|| head.held(index))?;
                 if arm_modified.contains(&ss) || arm_modified.contains(&is) {
                     return None;
                 }
-                let &prev = head_reads.get(&(false, ss, is, *elem_ty))?;
+                let prev = head.read(&(false, ss, is, *elem_ty))?;
                 reused.insert(res, prev);
             }
             (IrInstKind::StrByteAt { val, index }, Some(res)) => {
-                let &ss = arm_holds.get(val).or_else(|| head_holds.get(val))?;
-                let &is = arm_holds.get(index).or_else(|| head_holds.get(index))?;
+                let ss = arm_holds.get(val).copied().or_else(|| head.held(val))?;
+                let is = arm_holds.get(index).copied().or_else(|| head.held(index))?;
                 if arm_modified.contains(&ss) || arm_modified.contains(&is) {
                     return None;
                 }
-                let &prev = head_reads.get(&(true, ss, is, IrType::U8))?;
+                let prev = head.read(&(true, ss, is, IrType::U8))?;
                 reused.insert(res, prev);
             }
             (IrInstKind::Cmp { ty, .. }, _) if *ty != IrType::Str => {}
@@ -502,7 +638,7 @@ fn match_pure_arm(
     }
 
     if !non_scalar_loads.is_empty() {
-        for inst in &block.insts {
+        for inst in insts {
             if inst.result.is_some_and(|r| reused.contains_key(&r)) {
                 continue;
             }
@@ -518,33 +654,21 @@ fn match_pure_arm(
     Some(reused)
 }
 
-fn keeps_values_inside(func: &IrFunction, arm: &IrBlock) -> bool {
-    let defined: BTreeSet<ValueId> = arm.insts.iter().filter_map(|i| i.result).collect();
-    if defined.is_empty() {
-        return true;
-    }
-    let mut inside = true;
-    for block in func.blocks.iter().filter(|b| b.id != arm.id) {
-        let mut check = |val: ValueId| inside &= !defined.contains(&val);
-        for inst in &block.insts {
-            inst.kind.for_each_operand(&mut check);
-        }
-        match &block.terminator {
-            Some(IrTerminator::CondBr { cond, .. }) => check(*cond),
-            Some(IrTerminator::Ret { value, .. }) => value.iter().copied().for_each(check),
-            Some(IrTerminator::Br { .. } | IrTerminator::Panic { .. }) | None => {}
-        }
-    }
-    inside
+/// ทุกค่าที่สร้างใน `arm` ถูกใช้ภายใน `arm` เท่านั้น
+fn keeps_values_inside(arm: &[IrInst], facts: &Facts) -> bool {
+    let inside = count_value_uses(arm);
+    arm.iter()
+        .filter_map(|inst| inst.result)
+        .all(|val| facts.value_uses.get(&val).unwrap_or(&0) == inside.get(&val).unwrap_or(&0))
 }
 
 fn analyze_arm_slots(
-    arm: &IrBlock,
+    arm: &[IrInst],
     reg_slots: &BTreeMap<ValueId, SlotId>,
 ) -> (BTreeSet<SlotId>, BTreeSet<SlotId>) {
     let mut read_before_write = BTreeSet::new();
     let mut written = BTreeSet::new();
-    for inst in &arm.insts {
+    for inst in arm {
         match &inst.kind {
             IrInstKind::Load { ptr, ty } => {
                 if ty.is_selectable_scalar()
@@ -565,168 +689,103 @@ fn analyze_arm_slots(
     (read_before_write, written)
 }
 
-fn find_live_out_writes(
-    func: &IrFunction,
-    then_idx: Option<usize>,
-    else_idx: Option<usize>,
-    written: &BTreeSet<SlotId>,
-    reg_slots: &BTreeMap<ValueId, SlotId>,
-) -> BTreeSet<SlotId> {
-    if written.is_empty() {
-        return BTreeSet::new();
-    }
-    let mut live_out = BTreeSet::new();
-    for (idx, block) in func.blocks.iter().enumerate() {
-        if Some(idx) == then_idx || Some(idx) == else_idx {
-            continue;
-        }
-        for inst in &block.insts {
-            match &inst.kind {
-                IrInstKind::SlotAddr { slot } if written.contains(slot) => {
-                    live_out.insert(*slot);
-                }
-                IrInstKind::Load { ptr, .. } => {
-                    if let Some(slot) = reg_slots.get(ptr)
-                        && written.contains(slot)
-                    {
-                        live_out.insert(*slot);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    live_out
-}
-
-fn slots_stored_outside(
-    func: &IrFunction,
-    then_idx: Option<usize>,
-    else_idx: Option<usize>,
-    reg_slots: &BTreeMap<ValueId, SlotId>,
-) -> BTreeSet<SlotId> {
-    let mut stored = BTreeSet::new();
-    for (idx, block) in func.blocks.iter().enumerate() {
-        if Some(idx) == then_idx || Some(idx) == else_idx {
-            continue;
-        }
-        for inst in &block.insts {
-            if let IrInstKind::Store { ptr, .. } = &inst.kind
-                && let Some(&slot) = reg_slots.get(ptr)
-            {
-                stored.insert(slot);
-            }
-        }
-    }
-    stored
-}
-
-fn apply_diamond(
-    func: &mut IrFunction,
-    plan: DiamondPlan,
-    reg_slots: &BTreeMap<ValueId, SlotId>,
-    slot_types: &BTreeMap<SlotId, IrType>,
-) {
-    let mut next_value = func.next_value();
-    let mut fresh = || {
-        let id = ValueId(next_value);
-        next_value += 1;
-        id
+fn apply_diamond(func: &mut IrFunction, plan: DiamondPlan, facts: &mut Facts) {
+    // แขนทั้งสองมีทางเข้าเดียวคือ `head` จึงหายไปจากฟังก์ชันหลังแปลง
+    let mut take_arm = |idx: Option<usize>| {
+        idx.map_or_else(Vec::new, |i| {
+            let arm = &mut func.blocks[i];
+            arm.terminator = None;
+            facts.preds[i] = 0;
+            let insts = std::mem::take(&mut arm.insts);
+            facts.remove(&insts);
+            insts
+        })
     };
+    let then_insts = take_arm(plan.then_idx);
+    let else_insts = take_arm(plan.else_idx);
 
-    let then_insts = plan
-        .then_idx
-        .map_or_else(Vec::new, |i| func.blocks[i].insts.clone());
-    let else_insts = plan
-        .else_idx
-        .map_or_else(Vec::new, |i| func.blocks[i].insts.clone());
-    let head_insts = &mut func.blocks[plan.head_idx].insts;
+    let mut added: Vec<IrInst> = Vec::new();
+    let push = |insts: &mut Vec<IrInst>, result: Option<ValueId>, result_ty, kind| {
+        insts.push(IrInst {
+            result,
+            result_ty,
+            kind,
+            span: plan.span.clone(),
+        });
+    };
 
     let mut then_env: BTreeMap<SlotId, ValueId> = BTreeMap::new();
     let mut else_env: BTreeMap<SlotId, ValueId> = BTreeMap::new();
 
     for &slot in &plan.needs_old {
-        let Some(&ty) = slot_types.get(&slot) else {
+        let Some(&ty) = facts.slot_types.get(&slot) else {
             continue;
         };
-        let addr = fresh();
-        head_insts.push(IrInst {
-            result: Some(addr),
-            result_ty: IrType::Ptr,
-            kind: IrInstKind::SlotAddr { slot },
-            span: plan.span.clone(),
-        });
-        let old = fresh();
-        head_insts.push(IrInst {
-            result: Some(old),
-            result_ty: ty,
-            kind: IrInstKind::Load { ptr: addr, ty },
-            span: plan.span.clone(),
-        });
+        let (addr, old) = (facts.fresh(), facts.fresh());
+        facts.reg_slots.insert(addr, slot);
+        let addr_kind = IrInstKind::SlotAddr { slot };
+        push(&mut added, Some(addr), IrType::Ptr, addr_kind);
+        push(
+            &mut added,
+            Some(old),
+            ty,
+            IrInstKind::Load { ptr: addr, ty },
+        );
         then_env.insert(slot, old);
         else_env.insert(slot, old);
     }
 
-    replay_arm(
-        then_insts,
-        reg_slots,
-        plan.then_reused,
-        &mut then_env,
-        head_insts,
-    );
-    replay_arm(
-        else_insts,
-        reg_slots,
-        plan.else_reused,
-        &mut else_env,
-        head_insts,
-    );
+    for (insts, reused, env) in [
+        (then_insts, plan.then_reused, &mut then_env),
+        (else_insts, plan.else_reused, &mut else_env),
+    ] {
+        replay_arm(insts, &facts.reg_slots, reused, env, &mut added);
+    }
 
     for &slot in &plan.live_out_writes {
         let (Some(&ty), Some(&then_val), Some(&else_val)) = (
-            slot_types.get(&slot),
+            facts.slot_types.get(&slot),
             then_env.get(&slot),
             else_env.get(&slot),
         ) else {
             continue;
         };
-        let sel = fresh();
-        head_insts.push(IrInst {
-            result: Some(sel),
-            result_ty: ty,
-            kind: IrInstKind::Select {
-                ty,
-                cond: plan.cond,
-                then_val,
-                else_val,
-            },
-            span: plan.span.clone(),
-        });
-        let addr = fresh();
-        head_insts.push(IrInst {
-            result: Some(addr),
-            result_ty: IrType::Ptr,
-            kind: IrInstKind::SlotAddr { slot },
-            span: plan.span.clone(),
-        });
-        head_insts.push(IrInst {
-            result: None,
-            result_ty: IrType::Void,
-            kind: IrInstKind::Store {
-                ptr: addr,
-                val: sel,
-                ty,
-            },
-            span: plan.span.clone(),
-        });
+        let (sel, addr) = (facts.fresh(), facts.fresh());
+        facts.reg_slots.insert(addr, slot);
+        let select = IrInstKind::Select {
+            ty,
+            cond: plan.cond,
+            then_val,
+            else_val,
+        };
+        let store = IrInstKind::Store {
+            ptr: addr,
+            val: sel,
+            ty,
+        };
+        push(&mut added, Some(sel), ty, select);
+        let addr_kind = IrInstKind::SlotAddr { slot };
+        push(&mut added, Some(addr), IrType::Ptr, addr_kind);
+        push(&mut added, None, IrType::Void, store);
     }
 
+    facts.add(&added);
+    // `CondBr` ของ `head` หายไป
+    if let Some(total) = facts.value_uses.get_mut(&plan.cond) {
+        *total = total.saturating_sub(1);
+    }
+    func.blocks[plan.head_idx].insts.append(&mut added);
+
     if plan.merge_exclusive {
-        let mut merge_insts = std::mem::take(&mut func.blocks[plan.merge_idx].insts);
-        let merge_term = func.blocks[plan.merge_idx].terminator.take();
+        let merge = &mut func.blocks[plan.merge_idx];
+        let mut merge_insts = std::mem::take(&mut merge.insts);
+        let merge_term = merge.terminator.take();
+        facts.preds[plan.merge_idx] = 0;
         func.blocks[plan.head_idx].insts.append(&mut merge_insts);
         func.blocks[plan.head_idx].terminator = merge_term;
     } else {
+        // เดิมมีสองทางเข้าจาก diamond นี้ ตอนนี้เหลือทางเดียว
+        facts.preds[plan.merge_idx] = facts.preds[plan.merge_idx].saturating_sub(1);
         func.blocks[plan.head_idx].terminator = Some(IrTerminator::Br {
             target: BlockId(plan.merge_idx as u32),
             span: plan.span,
