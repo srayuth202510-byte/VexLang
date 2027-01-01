@@ -276,8 +276,15 @@ pub(crate) fn proven_checks(
             _ => None,
         })
         .collect();
+    let live = live_slots(func, slots);
     let mut walk = Walk {
         slots,
+        usizes: func
+            .slots
+            .iter()
+            .filter(|s| s.ty == IrType::Usize)
+            .map(|s| s.id)
+            .collect(),
         consts,
         holds: BTreeMap::new(),
         val_plus_one: BTreeMap::new(),
@@ -300,7 +307,7 @@ pub(crate) fn proven_checks(
         };
         let block = &func.blocks[at];
         walk.block(block, facts);
-        for (target, facts) in walk.exits(block) {
+        for (target, facts) in walk.exits(block, &live) {
             let known = &mut entry[target.0 as usize];
             let mut met = known.clone().unwrap_or_else(|| facts.clone());
             met.meet(&facts);
@@ -322,8 +329,55 @@ pub(crate) fn proven_checks(
     proven
 }
 
+/// ตัวแปรที่ยังมีคนอ่านต่อ ณ ต้นของแต่ละ block
+///
+/// การแทนฟังก์ชันเล็กเพิ่มตัวแปรชั่วคราวจำนวนมาก ถ้าจำเรื่องของตัวที่เลิกใช้แล้วไว้
+/// คู่ที่เท่ากันจะเพิ่มเป็นกำลังสองและถูกคัดลอกทุก block (`BUG-057`)
+fn live_slots(func: &IrFunction, slots: &BTreeMap<ValueId, SlotId>) -> Vec<BTreeSet<SlotId>> {
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for (at, block) in func.blocks.iter().enumerate() {
+        match &block.terminator {
+            Some(IrTerminator::Br { target, .. }) => preds[target.0 as usize].push(at),
+            Some(IrTerminator::CondBr {
+                then_bb, else_bb, ..
+            }) => {
+                preds[then_bb.0 as usize].push(at);
+                preds[else_bb.0 as usize].push(at);
+            }
+            Some(IrTerminator::Ret { .. } | IrTerminator::Panic { .. }) | None => {}
+        }
+    }
+    let mut live: Vec<BTreeSet<SlotId>> = vec![BTreeSet::new(); func.blocks.len()];
+    let mut live_out = live.clone();
+    let mut work: BTreeSet<usize> = (0..func.blocks.len()).collect();
+    while let Some(at) = work.pop_last() {
+        let mut now = live_out[at].clone();
+        for inst in func.blocks[at].insts.iter().rev() {
+            match &inst.kind {
+                IrInstKind::Load { ptr, .. } => now.extend(slots.get(ptr)),
+                IrInstKind::Store { ptr, .. } => {
+                    if let Some(slot) = slots.get(ptr) {
+                        now.remove(slot);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if now != live[at] {
+            for &pred in &preds[at] {
+                live_out[pred].extend(&now);
+                work.insert(pred);
+            }
+            live[at] = now;
+        }
+    }
+    live
+}
+
 struct Walk<'a> {
     slots: &'a BTreeMap<ValueId, SlotId>,
+    /// ตัวแปรชนิด `usize` ซึ่งเป็นชนิดเดียวที่ใช้เป็น index ได้
+    usizes: BTreeSet<SlotId>,
     consts: BTreeMap<ValueId, u64>,
     /// ตัวแปรที่ยังเก็บค่านี้อยู่
     holds: BTreeMap<ValueId, SlotId>,
@@ -728,7 +782,7 @@ impl Walk<'_> {
         self.val_shrunk_diff
             .retain(|_, (lo, hi)| *lo != to && *hi != to);
         self.facts.copy(from, to);
-        if matches!(from, Key::Slot(_)) {
+        if matches!(from, Key::Slot(_)) && self.usizes.contains(&slot) {
             self.facts.le.insert((from, to));
             self.facts.le.insert((to, from));
         }
@@ -753,14 +807,15 @@ impl Walk<'_> {
         known
     }
 
-    /// สิ่งที่รู้เมื่อออกไปแต่ละทาง; ค่าที่ไม่ได้อยู่ในตัวแปรไม่ข้าม block
-    fn exits(&self, block: &IrBlock) -> Vec<(BlockId, Facts)> {
-        let leave = |mut facts: Facts| {
-            facts.retain(|key| matches!(key, Key::Slot(_)));
-            facts
+    /// สิ่งที่รู้เมื่อออกไปแต่ละทาง; ค่าที่ไม่ได้อยู่ในตัวแปรและตัวแปรที่เลิกใช้แล้วไม่ข้าม block
+    fn exits(&self, block: &IrBlock, live: &[BTreeSet<SlotId>]) -> Vec<(BlockId, Facts)> {
+        let leave = |target: BlockId, mut facts: Facts| {
+            let live = &live[target.0 as usize];
+            facts.retain(|key| matches!(key, Key::Slot(slot) if live.contains(&slot)));
+            (target, facts)
         };
         match &block.terminator {
-            Some(IrTerminator::Br { target, .. }) => vec![(*target, leave(self.facts.clone()))],
+            Some(IrTerminator::Br { target, .. }) => vec![leave(*target, self.facts.clone())],
             Some(IrTerminator::CondBr {
                 cond,
                 then_bb,
@@ -816,10 +871,10 @@ impl Walk<'_> {
                 }
                 let mut out = Vec::with_capacity(2);
                 if take_then {
-                    out.push((*then_bb, leave(then_facts)));
+                    out.push(leave(*then_bb, then_facts));
                 }
                 if take_else {
-                    out.push((*else_bb, leave(else_facts)));
+                    out.push(leave(*else_bb, else_facts));
                 }
                 out
             }

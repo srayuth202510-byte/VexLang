@@ -719,3 +719,24 @@ fn query_commands_do_not_write_the_lock_file() {
         assert!(!out.status.success(), "{command} --locked needs a lock");
     }
 }
+
+/// `BUG-057`: เวลาคอมไพล์ไม่ระเบิดตามจำนวนครั้งที่เรียกฟังก์ชันเล็ก
+#[test]
+fn many_small_calls_build_quickly_in_release() {
+    let dir = TempDir::new("many_calls");
+    for (kind, ty) in [("number", "i64"), ("index", "usize")] {
+        dir.write(
+            "main.vex",
+            &format!(
+                "package main\nfunc g(a {ty}) {ty} {{ return a }}\nfunc main() {{\nvar s {ty} = 0\n{}_ = s\n}}\n",
+                "s = g(s)\n".repeat(400)
+            ),
+        );
+        let start = std::time::Instant::now();
+        let out = dir.vex(&["build", "--release", "main.vex", "-o", "main.bin"]);
+        let took = start.elapsed();
+        assert!(out.status.success(), "{out:?}");
+        // ก่อนแก้เกิน 45 วินาที เผื่อไว้มากเพราะเครื่องที่รันเทสต์อาจช้า
+        assert!(took.as_secs() < 20, "{kind}: {took:?}");
+    }
+}
