@@ -110,10 +110,9 @@ pub func trunc(x f64) f64 {
 
 // ครึ่งพอดีปัดออกจากศูนย์
 pub func round(x f64) f64 {
-    whole := f64_trunc(x)
-    if x - whole >= 0.5 { return whole + 1.0 }
-    if whole - x >= 0.5 { return whole - 1.0 }
-    return whole
+    // ใช้ค่าที่น้อยกว่าครึ่งหนึ่งขั้น มิฉะนั้น 0.49999999999999994 จะปัดขึ้น
+    sign := f64_to_bits(x) & 0x8000000000000000
+    return f64_trunc(x + f64_from_bits(f64_to_bits(0.49999999999999994) | sign))
 }
 
 // `exp`, `log`, `sin` และ `cos` ใช้วิธีของ fdlibm ผิดไม่เกิน 1 หลักท้าย และได้ผลเดียวกันทุกเครื่อง (`D-055`)
@@ -125,20 +124,16 @@ pub func round(x f64) f64 {
 // is preserved.
 // ====================================================
 
+// 2^n โดย `n` อยู่ระหว่าง -1022 ถึง 1023
+func power_of_two(n i64) f64 {
+    return f64_from_bits(u64(n + 1023) << 52)
+}
+
 // `x * 2^n` ที่ปัดเศษครั้งเดียว โดย `x` อยู่ระหว่าง 0.5 ถึง 2
 func scale(x f64, n i64) f64 {
-    var y = x
-    var left = n
-    for left >= 60 {
-        y *= 1152921504606846976.0
-        left -= 60
-    }
-    for left <= -60 {
-        y *= 0.0000000000000000008673617379884035
-        left += 60
-    }
-    if left < 0 { return y / f64(u64(1) << u64(-left)) }
-    return y * f64(u64(1) << u64(left))
+    if n < -1021 { return x * power_of_two(n + 60) * 0.0000000000000000008673617379884035 }
+    if n > 1023 { return x * 2.0 * power_of_two(n - 1) }
+    return x * power_of_two(n)
 }
 
 pub func exp(x f64) f64 {
@@ -162,67 +157,19 @@ pub func log(x f64) f64 {
     if x < 0.0 { return (x - x) / (x - x) }
     if x == 0.0 { return -1.0 / (x * x) }
     if x - x != 0.0 { return x }
+    // ค่าที่เล็กกว่านี้เก็บเลขชี้กำลังใน bit ไม่ครบ
+    var bits = f64_to_bits(x)
+    var bias i64 = 1023
+    if x < 0.000000000000001 {
+        bits = f64_to_bits(x * 18014398509481984.0)
+        bias = 1077
+    }
     // x = y * 2^n โดย y อยู่ระหว่าง sqrt(0.5) ถึง sqrt(2)
-    var y = x
-    var n f64 = 0.0
-    for y >= 4294967296.0 {
-        y *= 0.00000000023283064365386963
-        n += 32.0
-    }
-    for y < 0.00000000023283064365386963 {
-        y *= 4294967296.0
-        n -= 32.0
-    }
-    if y >= 2.0 {
-        if y >= 65536.0 {
-            y *= 0.0000152587890625
-            n += 16.0
-        }
-        if y >= 256.0 {
-            y *= 0.00390625
-            n += 8.0
-        }
-        if y >= 16.0 {
-            y *= 0.0625
-            n += 4.0
-        }
-        if y >= 4.0 {
-            y *= 0.25
-            n += 2.0
-        }
-        if y >= 2.0 {
-            y *= 0.5
-            n += 1.0
-        }
-    } else if y < 0.5 {
-        if y < 0.0000152587890625 {
-            y *= 65536.0
-            n -= 16.0
-        }
-        if y < 0.00390625 {
-            y *= 256.0
-            n -= 8.0
-        }
-        if y < 0.0625 {
-            y *= 16.0
-            n -= 4.0
-        }
-        if y < 0.25 {
-            y *= 4.0
-            n -= 2.0
-        }
-        if y < 0.5 {
-            y *= 2.0
-            n -= 1.0
-        }
-    }
-    if y > 1.4142135623730951 {
-        y *= 0.5
-        n += 1.0
-    } else if y < 0.7071067811865476 {
-        y *= 2.0
-        n -= 1.0
-    }
+    fraction := bits & 0xFFFFFFFFFFFFF
+    // เป็น 1 เมื่อเศษเกิน sqrt(2) คิดด้วยการทดเลขแทน `if` ที่ CPU เดาไม่ได้
+    above := (fraction + 0x95F619980C432) >> 52
+    y := f64_from_bits(fraction | ((1023 - above) << 52))
+    n := f64(i64((bits >> 52) + above) - bias)
     f := y - 1.0
     s := f / (2.0 + f)
     z := s * s
@@ -298,28 +245,15 @@ func two_over_pi_bits(at u64) u64 {
 
 // วิธีของ Payne-Hanek: คูณด้วยเฉพาะบิตของ 2/pi ที่มีผลต่อมุม จึงแม่นแม้ `x` ใหญ่มาก
 func reduce_large(x f64) Angle {
-    // x = m * 2^power โดย m เป็นจำนวนเต็ม 53 บิต
-    var m = x
-    var power u64 = 64
-    for m >= 38685626227668133590597632.0 {
-        m *= 0.00000000023283064365386963
-        power += 32
-    }
-    for m >= 9007199254740992.0 {
-        m *= 0.5
-        power += 1
-    }
-    for m < 4503599627370496.0 {
-        m *= 2.0
-        power -= 1
-    }
+    // x = whole * 2^e โดย whole เป็นจำนวนเต็ม 53 บิต
+    bits := f64_to_bits(x)
+    whole := (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
     // บิตก่อนหน้านี้คูณแล้วได้จำนวนเต็มเท่าของ 4 รอบ จึงข้ามได้
-    at := power - 2
+    at := (bits >> 52) - 1013
     var t2 = two_over_pi_bits(at)
     var t1 = two_over_pi_bits(at + 64)
     var t0 = two_over_pi_bits(at + 128)
     mask := u64(4294967295)
-    whole := u64(m)
     m0 := whole & mask
     m1 := whole >> 32
     // ผลคูณ 192 บิตล่าง ทีละ 32 บิต

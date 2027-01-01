@@ -28,13 +28,17 @@ pub fn is_builtin_std_module(path: &str) -> bool {
     BUILTIN_STD_MODULES.contains(&path)
 }
 
-/// การคำนวณ `f64` ที่เป็นคำสั่งของ CPU ซึ่ง `std/math` เรียกเป็น `f64_sqrt`, `f64_floor` ฯลฯ (`D-055`)
+/// การคำนวณหรืออ่าน bit ของ `f64` ที่เป็นคำสั่งของ CPU ซึ่ง `std/math` เรียกเป็น `f64_sqrt`, `f64_floor` ฯลฯ (`D-055`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloatOp {
     Sqrt,
     Floor,
     Ceil,
     Trunc,
+    /// bit ของ `f64` เป็น `u64` โดยไม่แปลงค่า
+    ToBits,
+    /// `f64` จาก bit ใน `u64`
+    FromBits,
 }
 
 impl FloatOp {
@@ -45,6 +49,8 @@ impl FloatOp {
             Self::Floor => "$floor",
             Self::Ceil => "$ceil",
             Self::Trunc => "$trunc",
+            Self::ToBits => "$to_bits",
+            Self::FromBits => "$from_bits",
         }
     }
 
@@ -54,15 +60,40 @@ impl FloatOp {
             "f64_floor" => Some(Self::Floor),
             "f64_ceil" => Some(Self::Ceil),
             "f64_trunc" => Some(Self::Trunc),
+            "f64_to_bits" => Some(Self::ToBits),
+            "f64_from_bits" => Some(Self::FromBits),
             _ => None,
         }
     }
 
     #[must_use]
     pub fn from_internal_name(name: &str) -> Option<Self> {
-        [Self::Sqrt, Self::Floor, Self::Ceil, Self::Trunc]
-            .into_iter()
-            .find(|op| op.internal_name() == name)
+        [
+            Self::Sqrt,
+            Self::Floor,
+            Self::Ceil,
+            Self::Trunc,
+            Self::ToBits,
+            Self::FromBits,
+        ]
+        .into_iter()
+        .find(|op| op.internal_name() == name)
+    }
+
+    #[must_use]
+    pub const fn operand_type(self) -> crate::Type {
+        match self {
+            Self::FromBits => crate::Type::U64,
+            _ => crate::Type::F64,
+        }
+    }
+
+    #[must_use]
+    pub const fn result_type(self) -> crate::Type {
+        match self {
+            Self::ToBits => crate::Type::U64,
+            _ => crate::Type::F64,
+        }
     }
 }
 

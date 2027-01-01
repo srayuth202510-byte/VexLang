@@ -1934,6 +1934,8 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     FloatOp::Floor => ins.floor(val),
                     FloatOp::Ceil => ins.ceil(val),
                     FloatOp::Trunc => ins.trunc(val),
+                    FloatOp::ToBits => ins.bitcast(types::I64, MemFlags::new(), val),
+                    FloatOp::FromBits => ins.bitcast(types::F64, MemFlags::new(), val),
                 })
             }
             IrInstKind::UnaryNeg { ty, operand } => {

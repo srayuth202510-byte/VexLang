@@ -1420,18 +1420,23 @@ impl FnEmitter<'_, '_> {
             }
             IrInstKind::FloatUnary { op, operand } => {
                 let (oty, val) = self.scalar(*operand, &inst.span)?;
-                let name = match op {
-                    FloatOp::Sqrt => "sqrt",
-                    FloatOp::Floor => "floor",
-                    FloatOp::Ceil => "ceil",
-                    FloatOp::Trunc => "trunc",
+                let (ty, code) = match op {
+                    FloatOp::Sqrt => ("double", format!("call double @llvm.sqrt.f64({oty} {val})")),
+                    FloatOp::Floor => (
+                        "double",
+                        format!("call double @llvm.floor.f64({oty} {val})"),
+                    ),
+                    FloatOp::Ceil => ("double", format!("call double @llvm.ceil.f64({oty} {val})")),
+                    FloatOp::Trunc => (
+                        "double",
+                        format!("call double @llvm.trunc.f64({oty} {val})"),
+                    ),
+                    FloatOp::ToBits => ("i64", format!("bitcast {oty} {val} to i64")),
+                    FloatOp::FromBits => ("double", format!("bitcast {oty} {val} to double")),
                 };
                 let r = self.fresh();
-                let _ = writeln!(
-                    self.body,
-                    "  {r} = call {oty} @llvm.{name}.f64({oty} {val})"
-                );
-                LlvmVal::Scalar { ty: oty, name: r }
+                let _ = writeln!(self.body, "  {r} = {code}");
+                LlvmVal::Scalar { ty, name: r }
             }
             IrInstKind::UnaryNeg { ty, operand } => {
                 let (oty, op) = self.scalar(*operand, &inst.span)?;

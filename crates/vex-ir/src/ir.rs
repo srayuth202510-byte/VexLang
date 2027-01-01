@@ -493,7 +493,7 @@ pub enum IrInstKind {
         val: ValueId,
         ty: IrType,
     },
-    /// รากที่สองหรือการปัดเศษของ `F64` ซึ่ง IEEE 754 กำหนดผลไว้ทุก bit (`D-055`)
+    /// รากที่สอง การปัดเศษ หรือการอ่าน bit ของ `F64` ซึ่ง IEEE 754 กำหนดผลไว้ทุก bit (`D-055`)
     FloatUnary {
         op: FloatOp,
         operand: ValueId,

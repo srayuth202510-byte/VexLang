@@ -3684,6 +3684,8 @@ impl OwnershipVerifier {
                 ExprKind::Ident(name) => {
                     if name == "arena_str" {
                         Some(Type::Str)
+                    } else if let Some(op) = crate::FloatOp::from_internal_name(name) {
+                        Some(op.result_type())
                     } else if name == "Ok" {
                         let ok = args
                             .first()

@@ -3503,12 +3503,12 @@ impl Checker {
             return self.check_map_new(args, expected, span);
         }
 
-        if FloatOp::from_internal_name(name).is_some() {
+        if let Some(op) = FloatOp::from_internal_name(name) {
             let [arg] = args else {
                 return None;
             };
-            let _ = self.check_expr(&arg.expr, Some(&Type::F64));
-            return Some(Type::F64);
+            let _ = self.check_expr(&arg.expr, Some(&op.operand_type()));
+            return Some(op.result_type());
         }
 
         // built-in constructor `chan_new(cap)` สำหรับ bounded `Channel[T]` (`D-041`)

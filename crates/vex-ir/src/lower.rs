@@ -3274,13 +3274,15 @@ impl<'m> FnLowerer<'m> {
             return self.lower_map_new(args, expected, span);
         }
         if let Some(op) = vex_sema::FloatOp::from_internal_name(name) {
-            let (operand, _, _) = self.lower_expr(&args.first()?.expr, Some(&Type::F64))?;
+            let (operand, _, _) = self.lower_expr(&args.first()?.expr, Some(&op.operand_type()))?;
+            let result = op.result_type();
+            let result_ir = self.module.sema_to_ir(&result, span)?;
             let val = self.emit_val(
-                IrType::F64,
+                result_ir,
                 IrInstKind::FloatUnary { op, operand },
                 span.clone(),
             );
-            return Some((val, Type::F64, IrType::F64));
+            return Some((val, result, result_ir));
         }
         if name == "chan_new" {
             return self.lower_chan_new(args, expected, span);

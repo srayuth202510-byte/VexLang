@@ -450,6 +450,8 @@ fn internal_sqrt_is_not_reachable_from_user_code() {
     };
     refused("package main\nfunc main() { _ = f64_sqrt(2.0) }\n");
     refused("package main\nuse std/math\nfunc main() { _ = math.f64_sqrt(2.0) }\n");
+    refused("package main\nfunc main() { _ = f64_to_bits(2.0) }\n");
+    refused("package main\nfunc main() { _ = f64_from_bits(2) }\n");
     dir.write(
         "math.vex",
         "package math\npub func sqrt(x f64) f64 { return f64_sqrt(x) }\n",

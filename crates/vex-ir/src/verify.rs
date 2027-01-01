@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use vex_diag::{Diagnostic, Severity, Span};
-use vex_sema::BuildProfile;
+use vex_sema::{BuildProfile, FloatOp};
 
 use crate::ir::{
     IrEnum, IrFunction, IrInst, IrInstKind, IrTerminator, IrType, RawIrModule, ValueId,
@@ -380,11 +380,18 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, IrType::Void, span, "Store");
             }
-            IrInstKind::FloatUnary { op: _, operand } => {
+            IrInstKind::FloatUnary { op, operand } => {
+                let (from, to) = match op {
+                    FloatOp::ToBits => (IrType::F64, IrType::U64),
+                    FloatOp::FromBits => (IrType::U64, IrType::F64),
+                    FloatOp::Sqrt | FloatOp::Floor | FloatOp::Ceil | FloatOp::Trunc => {
+                        (IrType::F64, IrType::F64)
+                    }
+                };
                 if let Some(t) = self.check_value_use(ctx, *operand, b_idx, use_pos, span) {
-                    self.verify_type_eq(t, IrType::F64, span, "FloatUnary");
+                    self.verify_type_eq(t, from, span, "FloatUnary");
                 }
-                self.verify_type_eq(inst.result_ty, IrType::F64, span, "FloatUnary.result");
+                self.verify_type_eq(inst.result_ty, to, span, "FloatUnary.result");
             }
             IrInstKind::UnaryNeg { ty, operand } => {
                 if let Some(t) = self.check_value_use(ctx, *operand, b_idx, use_pos, span) {
