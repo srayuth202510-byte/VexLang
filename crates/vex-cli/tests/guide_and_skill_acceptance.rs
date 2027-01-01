@@ -326,3 +326,25 @@ fn skill_does_not_call_working_features_missing() {
         assert!(!missing.contains(works), "`{works}` works now");
     }
 }
+
+/// `NaN` ตัวเดียวทำให้ `sort` คืนข้อมูลที่ยังไม่เรียงได้โดยไม่มี error ผู้ใช้จึงต้องรู้ก่อน (`D-052`)
+#[test]
+fn guide_and_skill_warn_that_nan_breaks_sorting() {
+    let skill = read(&repo_root().join("skills/vex/SKILL.md"));
+    let guide = |lang: &str| {
+        let out =
+            run_cmd(Command::new(vex_bin()).args(["guide", "std", &format!("--lang={lang}")]));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (place, text) in [
+        ("skill", skill),
+        ("guide en", guide("en")),
+        ("guide th", guide("th")),
+    ] {
+        assert!(
+            text.lines()
+                .any(|l| l.contains("`std/slices`:") && l.contains("NaN")),
+            "{place} does not warn about NaN"
+        );
+    }
+}
