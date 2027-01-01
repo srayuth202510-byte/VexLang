@@ -9,6 +9,8 @@ extern fn calloc(count: usize, size: usize) ?*anyopaque;
 extern fn free(ptr: ?*anyopaque) void;
 extern fn write(fd: c_int, ptr: [*]const u8, len: usize) isize;
 extern fn access(path: [*:0]const u8, mode: c_int) c_int;
+extern fn open(path: [*:0]const u8, flags: std.c.O, ...) c_int;
+extern fn close(fd: c_int) c_int;
 extern fn exit(code: c_int) noreturn;
 extern fn getentropy(out: *anyopaque, len: usize) c_int;
 extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
@@ -1807,6 +1809,46 @@ export fn __vex_fs_exists(path_p: ?[*]const u8, path_l: u64, out: *FsResult) u8 
         else => return out.fail(),
     };
     out.* = .{ .found = @intFromBool(found) };
+    return 0;
+}
+
+fn interrupted() bool {
+    return errno().* == @intFromEnum(std.c.E.INTR);
+}
+
+fn openFile(path: [*:0]const u8, flags: std.c.O) ?c_int {
+    while (true) {
+        // สิทธิ์ของไฟล์ใหม่ ก่อนหักด้วย umask
+        const fd = open(path, flags, @as(c_uint, 0o666));
+        if (fd >= 0) return fd;
+        if (!interrupted()) return null;
+    }
+}
+
+/// macOS ไม่รับการอ่านหรือเขียนเกิน `INT_MAX` ในครั้งเดียว
+const max_io = 1 << 30;
+
+/// ถ้าล้มกลางทาง ไฟล์อาจเหลือแค่บางส่วน (`D-056` ข้อ 3)
+export fn __vex_fs_write_file(path_p: ?[*]const u8, path_l: u64, data_p: ?[*]const u8, data_l: u64, out: *FsResult) u8 {
+    var cpath: CPath = undefined;
+    const path = cpath.set(path_p, path_l) orelse return out.err("invalid path");
+    const fd = openFile(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }) orelse
+        return out.fail();
+    const data = view(data_p, data_l);
+    var done: usize = 0;
+    while (done < data.len) {
+        const n = write(fd, data[done..].ptr, @min(data.len - done, max_io));
+        if (n > 0) {
+            done += @intCast(n);
+        } else if (n == 0 or !interrupted()) {
+            const tag = if (n == 0) out.err("io error") else out.fail();
+            _ = close(fd);
+            return tag;
+        }
+    }
+    // บางระบบไฟล์รายงานว่าเขียนไม่สำเร็จตอนปิด; เมื่อถูก signal ขัด fd ปิดไปแล้วจึงห้ามปิดซ้ำ
+    if (close(fd) != 0 and !interrupted()) return out.fail();
+    out.* = .{ .count = data.len };
     return 0;
 }
 

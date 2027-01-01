@@ -339,6 +339,7 @@ struct RuntimeIds {
     clock_now_ms: ClFuncId,
     net_tcp_connect: ClFuncId,
     fs_exists: ClFuncId,
+    fs_write_file: ClFuncId,
     vec_new: ClFuncId,
     vec_push: ClFuncId,
     vec_get: ClFuncId,
@@ -869,6 +870,15 @@ fn declare_runtime_helpers<M: Module>(
     fs_path_sig.params.push(AbiParam::new(ptr_ty));
     fs_path_sig.returns.push(AbiParam::new(types::I8));
 
+    // `(path, len, data, data_len, out) -> tag`
+    let mut fs_data_sig = module.make_signature();
+    fs_data_sig.params.push(AbiParam::new(ptr_ty));
+    fs_data_sig.params.push(AbiParam::new(types::I64));
+    fs_data_sig.params.push(AbiParam::new(ptr_ty));
+    fs_data_sig.params.push(AbiParam::new(types::I64));
+    fs_data_sig.params.push(AbiParam::new(ptr_ty));
+    fs_data_sig.returns.push(AbiParam::new(types::I8));
+
     let mut str_out_pair_i32_sig = module.make_signature();
     str_out_pair_i32_sig.params.push(AbiParam::new(ptr_ty));
     str_out_pair_i32_sig.params.push(AbiParam::new(types::I64));
@@ -1058,6 +1068,7 @@ fn declare_runtime_helpers<M: Module>(
         clock_now_ms: decl(module, "__vex_clock_now_ms", &clock_sig)?,
         net_tcp_connect: decl(module, "__vex_net_tcp_connect", &str_out_pair_i32_sig)?,
         fs_exists: decl(module, "__vex_fs_exists", &fs_path_sig)?,
+        fs_write_file: decl(module, "__vex_fs_write_file", &fs_data_sig)?,
         vec_new: decl(module, "__vex_vec_new", &vec_new_sig)?,
         vec_push: decl(module, "__vex_vec_push", &vec_push_sig)?,
         vec_get: decl(module, "__vex_vec_get", &vec_get_sig)?,
@@ -3671,6 +3682,9 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     }
                     StdOp::FsExists => {
                         self.lower_fs_call(self.rt.fs_exists, args, *result_id, &inst.span)?
+                    }
+                    StdOp::FsWriteFile { .. } => {
+                        self.lower_fs_call(self.rt.fs_write_file, args, *result_id, &inst.span)?
                     }
                     StdOp::NetTcpConnect => {
                         let rid = (*result_id).ok_or_else(|| {

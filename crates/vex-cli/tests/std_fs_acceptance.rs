@@ -220,3 +220,151 @@ fn user_module_named_fs_still_works() {
     let out = dir.vex(&["run", "--lang=en", "main.vex"]);
     assert_eq!(text(&out.stdout), "42\n", "{}", text(&out.stderr));
 }
+
+/// โปรแกรมที่พิมพ์ผลของ `Result[usize, str]` ด้วย `show`
+fn count_program(body: &str) -> String {
+    format!(
+        "package main
+use std/fs
+use std/io
+func show(r Result[usize, str]) {{
+    match r {{
+        Ok(n) {{ io.println(\"ok \", n) }}
+        Err(e) {{ io.println(\"err \", e) }}
+    }}
+}}
+func main() {{
+    @arena(9MB) {{
+{body}
+    }}
+}}
+"
+    )
+}
+
+fn read(dir: &Path, name: &str) -> Vec<u8> {
+    must(std::fs::read(dir.join(name)), name)
+}
+
+#[test]
+fn write_file_replaces_the_whole_file() {
+    let src = count_program(
+        r#"
+        show(fs.write_file("new.txt", "สวัสดี"))
+        show(fs.write_file("old.txt", "ab"))
+        var b []u8 = arena_alloc(3)
+        b[1] = 255
+        b[2] = 10
+        show(fs.write_file("bytes", b))
+        show(fs.write_file("empty1", ""))
+        show(fs.write_file("empty2", b[:0]))
+        show(fs.write_file("link", "via link"))"#,
+    );
+    check_files(
+        &src,
+        |dir| {
+            must(std::fs::write(dir.join("old.txt"), "0123456789"), "write");
+            must(std::fs::write(dir.join("empty1"), "old"), "write");
+            must(std::fs::write(dir.join("empty2"), "old"), "write");
+            must(symlink("target.txt", dir.join("link")), "symlink");
+        },
+        "ok 18\nok 2\nok 3\nok 0\nok 0\nok 8\n",
+        |dir, how| {
+            assert_eq!(read(dir, "new.txt"), "สวัสดี".as_bytes(), "{how}");
+            assert_eq!(read(dir, "old.txt"), b"ab", "{how}");
+            assert_eq!(read(dir, "bytes"), [0, 255, 10], "{how}");
+            assert_eq!(read(dir, "empty1"), b"", "{how}");
+            assert_eq!(read(dir, "empty2"), b"", "{how}");
+            assert_eq!(read(dir, "target.txt"), b"via link", "{how}");
+            assert!(dir.join("link").is_symlink(), "{how}");
+        },
+    );
+}
+
+#[test]
+fn write_file_reports_why_it_failed() {
+    let src = count_program(
+        r#"
+        show(fs.write_file("dir", "x"))
+        show(fs.write_file("none/b", "x"))
+        show(fs.write_file("", "x"))
+        show(fs.write_file("a\0b", "x"))"#,
+    );
+    check_files(
+        &src,
+        |dir| must(std::fs::create_dir(dir.join("dir")), "mkdir"),
+        "err is a directory\nerr not found\nerr invalid path\nerr invalid path\n",
+        |dir, how| assert!(!dir.join("a").exists(), "{how}"),
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn write_file_reports_a_full_disk() {
+    check_all(
+        &count_program("show(fs.write_file(\"/dev/full\", \"x\"))"),
+        |_| {},
+        "err io error\n",
+    );
+}
+
+#[test]
+fn write_file_reports_missing_permission() {
+    if permissions_are_ignored() {
+        return;
+    }
+    check_files(
+        &count_program("show(fs.write_file(\"locked\", \"x\"))"),
+        |dir| {
+            must(std::fs::write(dir.join("locked"), "old"), "write");
+            set_mode(&dir.join("locked"), 0o444);
+        },
+        "err permission denied\n",
+        |dir, how| assert_eq!(read(dir, "locked"), b"old", "{how}"),
+    );
+}
+
+#[test]
+fn write_file_writes_large_data() {
+    let src = count_program(
+        r#"
+        var b []u8 = arena_alloc(8388608)
+        for var i usize = 0; i < b.len; i += 1 { b[i] = u8(i % 251) }
+        show(fs.write_file("big", b))"#,
+    );
+    check_files(
+        &src,
+        |_| {},
+        "ok 8388608\n",
+        |dir, how| {
+            let data = read(dir, "big");
+            assert_eq!(data.len(), 8_388_608, "{how}");
+            assert!(
+                data.iter()
+                    .enumerate()
+                    .all(|(i, b)| usize::from(*b) == i % 251),
+                "{how}"
+            );
+        },
+    );
+}
+
+/// `vex check` ต้องไม่ผ่านด้วย `code` และข้อความที่มี `message`
+fn check_rejected(src: &str, code: &str, message: &str) {
+    let dir = TempDir::new();
+    dir.write("main.vex", src);
+    let out = dir.vex(&["check", "--lang=en", "main.vex"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "accepted:\n{src}");
+    assert!(err.contains(code) && err.contains(message), "{err}\n{src}");
+}
+
+#[test]
+fn write_file_rejects_other_types() {
+    for data in ["5", "true", "wide"] {
+        let src = count_program(&format!(
+            "var wide []i64 = arena_alloc(1)\nwide[0] = 1\nshow(fs.write_file(\"a\", {data}))"
+        ));
+        check_rejected(&src, "E0202", "`str` or `[]u8`");
+    }
+}

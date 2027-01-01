@@ -4566,6 +4566,29 @@ impl Checker {
                     err: Box::new(Type::Str),
                 })
             }
+            ("fs", "write_file") => {
+                if !check_arity(self, 2) {
+                    return None;
+                }
+                let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
+                let data = &args[1].expr;
+                let found = self.check_expr(data, None)?;
+                if found != Type::Str && found != Type::Slice(Box::new(Type::U8)) {
+                    let found = found.display_name();
+                    self.emit(
+                        "E0202",
+                        "type_mismatch",
+                        data.span.clone(),
+                        format!("`fs.write_file` writes `str` or `[]u8`, found `{found}`"),
+                        format!("`fs.write_file` เขียนได้เฉพาะ `str` หรือ `[]u8` แต่พบ `{found}`"),
+                    );
+                    return None;
+                }
+                Some(Type::Result {
+                    ok: Box::new(Type::Usize),
+                    err: Box::new(Type::Str),
+                })
+            }
             ("collections", "vec_new") => self.check_vec_new(args, expected, span),
             ("collections", "map_new") => self.check_map_new(args, expected, span),
             _ => {

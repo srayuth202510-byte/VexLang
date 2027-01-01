@@ -126,6 +126,10 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
         runtime::__vex_net_tcp_connect as *const u8,
     );
     builder.symbol("__vex_fs_exists", runtime::__vex_fs_exists as *const u8);
+    builder.symbol(
+        "__vex_fs_write_file",
+        runtime::__vex_fs_write_file as *const u8,
+    );
     builder.symbol("__vex_vec_new", runtime::__vex_vec_new as *const u8);
     builder.symbol("__vex_vec_push", runtime::__vex_vec_push as *const u8);
     builder.symbol("__vex_vec_get", runtime::__vex_vec_get as *const u8);

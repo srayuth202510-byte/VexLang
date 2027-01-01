@@ -346,6 +346,7 @@ declare void @__vex_os_exit(i32)\n\
 declare i64 @__vex_clock_now_ms()\n\
 declare i32 @__vex_net_tcp_connect(ptr, i64, ptr, ptr)\n\
 declare zeroext i8 @__vex_fs_exists(ptr, i64, ptr)\n\
+declare zeroext i8 @__vex_fs_write_file(ptr, i64, ptr, i64, ptr)\n\
 declare ptr @__vex_vec_new(i64, i64, i64)\n\
 declare zeroext i8 @__vex_vec_grow(ptr)\n\
 declare zeroext i8 @__vex_vec_get(ptr, i64, ptr)\n\
@@ -3758,6 +3759,9 @@ impl FnEmitter<'_, '_> {
                 Ok(LlvmVal::Scalar { ty: "i64", name: r })
             }
             StdOp::FsExists => self.lower_fs_call("__vex_fs_exists", args, result_id, span),
+            StdOp::FsWriteFile { .. } => {
+                self.lower_fs_call("__vex_fs_write_file", args, result_id, span)
+            }
             StdOp::NetTcpConnect => {
                 let rid = result_id.ok_or_else(|| {
                     backend_err(span, "missing ResultId for net.tcp_connect", "ขาด ResultId")

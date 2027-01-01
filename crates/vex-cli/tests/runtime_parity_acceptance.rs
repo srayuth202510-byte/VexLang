@@ -927,6 +927,13 @@ const SYSTEM: &[Case] = &[
         match fs.exists("none") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }
         match fs.exists("") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }"#,
     ),
+    case(
+        "file_write",
+        &["fs_write_file"],
+        r#"
+        match fs.write_file("out.txt", "hello") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }
+        match fs.write_file("none/out.txt", "") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }"#,
+    ),
 ];
 
 #[test]

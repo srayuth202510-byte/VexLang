@@ -3655,7 +3655,7 @@ impl<'m> FnLowerer<'m> {
             self.lower_print(func, args, span)?;
             return None;
         }
-        let (op, ret_sema, res_pair) = match (module, func) {
+        let (mut op, ret_sema, res_pair) = match (module, func) {
             ("text", "from_utf8") => (
                 StdOp::TextFromUtf8,
                 Type::Result {
@@ -3705,6 +3705,14 @@ impl<'m> FnLowerer<'m> {
                 },
                 Some((IrType::Bool, IrType::Str)),
             ),
+            ("fs", "write_file") => (
+                StdOp::FsWriteFile { text: false },
+                Type::Result {
+                    ok: Box::new(Type::Usize),
+                    err: Box::new(Type::Str),
+                },
+                Some((IrType::Usize, IrType::Str)),
+            ),
             _ => return None,
         };
         let mut arg_vals = Vec::with_capacity(args.len() + 1);
@@ -3722,7 +3730,12 @@ impl<'m> FnLowerer<'m> {
                     IrType::I32 => Some(Type::I32),
                     _ => None,
                 });
-            let (v, _, _) = self.lower_expr(&a.expr, want.as_ref())?;
+            let (v, _, ty) = self.lower_expr(&a.expr, want.as_ref())?;
+            if let StdOp::FsWriteFile { text } = &mut op
+                && arg_vals.len() == 1
+            {
+                *text = ty == IrType::Str;
+            }
             arg_vals.push(v);
         }
         let result_id = res_pair.map(|(ok_ir, err_ir)| self.module.intern_result(ok_ir, err_ir));

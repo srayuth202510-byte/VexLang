@@ -1404,7 +1404,8 @@ impl<'a> Verifier<'a> {
                     | crate::StdOp::IoReadLine
                     | crate::StdOp::OsGetenv
                     | crate::StdOp::NetTcpConnect
-                    | crate::StdOp::FsExists => match result_id {
+                    | crate::StdOp::FsExists
+                    | crate::StdOp::FsWriteFile { .. } => match result_id {
                         Some(rid) if (rid.0 as usize) < self.raw.results.len() => {
                             IrType::Result(*rid)
                         }
