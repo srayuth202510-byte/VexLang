@@ -3117,7 +3117,7 @@ impl OwnershipVerifier {
                 if self.lookup_var(alias).is_none()
                     && matches!(
                         alias.as_str(),
-                        "text" | "io" | "collections" | "os" | "net" | "clock"
+                        "text" | "io" | "collections" | "os" | "net" | "clock" | "fs"
                     ) =>
             {
                 Some(alias)
@@ -3142,6 +3142,7 @@ impl OwnershipVerifier {
             ("os", "args") => Some(Type::Slice(Box::new(Type::Str))),
             ("clock", "now_ms") => Some(Type::U64),
             ("net", "tcp_connect") => Some(str_result(Type::I32)),
+            ("fs", "exists") => Some(str_result(Type::Bool)),
             _ => None,
         }
     }

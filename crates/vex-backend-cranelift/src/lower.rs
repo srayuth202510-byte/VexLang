@@ -338,6 +338,7 @@ struct RuntimeIds {
     os_exit: ClFuncId,
     clock_now_ms: ClFuncId,
     net_tcp_connect: ClFuncId,
+    fs_exists: ClFuncId,
     vec_new: ClFuncId,
     vec_push: ClFuncId,
     vec_get: ClFuncId,
@@ -861,6 +862,13 @@ fn declare_runtime_helpers<M: Module>(
     str_out_pair_u8_sig.params.push(AbiParam::new(ptr_ty));
     str_out_pair_u8_sig.returns.push(AbiParam::new(types::I8));
 
+    // `(path, len, out) -> tag`
+    let mut fs_path_sig = module.make_signature();
+    fs_path_sig.params.push(AbiParam::new(ptr_ty));
+    fs_path_sig.params.push(AbiParam::new(types::I64));
+    fs_path_sig.params.push(AbiParam::new(ptr_ty));
+    fs_path_sig.returns.push(AbiParam::new(types::I8));
+
     let mut str_out_pair_i32_sig = module.make_signature();
     str_out_pair_i32_sig.params.push(AbiParam::new(ptr_ty));
     str_out_pair_i32_sig.params.push(AbiParam::new(types::I64));
@@ -1049,6 +1057,7 @@ fn declare_runtime_helpers<M: Module>(
         os_exit: decl(module, "__vex_os_exit", &exit_sig)?,
         clock_now_ms: decl(module, "__vex_clock_now_ms", &clock_sig)?,
         net_tcp_connect: decl(module, "__vex_net_tcp_connect", &str_out_pair_i32_sig)?,
+        fs_exists: decl(module, "__vex_fs_exists", &fs_path_sig)?,
         vec_new: decl(module, "__vex_vec_new", &vec_new_sig)?,
         vec_push: decl(module, "__vex_vec_push", &vec_push_sig)?,
         vec_get: decl(module, "__vex_vec_get", &vec_get_sig)?,
@@ -1241,6 +1250,45 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 format!("คาดว่า v{} เป็นค่า str แต่พบ {other:?}", id.0),
             )),
         }
+    }
+
+    /// เรียกฟังก์ชัน `std/fs` ซึ่งรับ `str`/slice ทุกตัวเป็นคู่ pointer กับความยาว แล้วเขียน payload ของ `Result` เอง (`D-056`)
+    fn lower_fs_call(
+        &mut self,
+        func: ClFuncId,
+        args: &[ValueId],
+        result_id: Option<ResultId>,
+        span: &Span,
+    ) -> Result<LoweredVal, Box<Diagnostic>> {
+        let rid = result_id
+            .ok_or_else(|| backend_err(span, "missing ResultId for std/fs", "ขาด ResultId"))?;
+        let res = self.ir.results()[rid.0 as usize].clone();
+        let mut call_args = Vec::with_capacity(args.len() * 2 + 1);
+        for arg in args {
+            let (ptr, len) = self.str_pair(*arg, span)?;
+            call_args.push(ptr);
+            call_args.push(if self.ptr_ty == types::I64 {
+                len
+            } else {
+                self.builder.ins().uextend(types::I64, len)
+            });
+        }
+        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            res.size,
+            align_shift(res.align),
+        ));
+        let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+        call_args.push(
+            self.builder
+                .ins()
+                .iadd_imm(base, i64::from(res.payload_offset)),
+        );
+        let f = self.module.declare_func_in_func(func, self.builder.func);
+        let call = self.builder.ins().call(f, &call_args);
+        let tag = self.builder.inst_results(call)[0];
+        self.builder.ins().store(MemFlags::new(), tag, base, 0);
+        Ok(LoweredVal::Scalar(base))
     }
 
     /// ดึง Cranelift `Block` ที่ตรงกับ `BlockId`
@@ -3620,6 +3668,9 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                             .declare_func_in_func(self.rt.clock_now_ms, self.builder.func);
                         let call = self.builder.ins().call(f, &[]);
                         LoweredVal::Scalar(self.builder.inst_results(call)[0])
+                    }
+                    StdOp::FsExists => {
+                        self.lower_fs_call(self.rt.fs_exists, args, *result_id, &inst.span)?
                     }
                     StdOp::NetTcpConnect => {
                         let rid = (*result_id).ok_or_else(|| {

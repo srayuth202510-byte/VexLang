@@ -294,6 +294,12 @@ impl Checker {
                     "importing `std/clock`",
                     "การนำเข้า `std/clock`",
                 ),
+                "std/fs" => self.require_capability(
+                    "fs",
+                    &imp.span,
+                    "importing `std/fs`",
+                    "การนำเข้า `std/fs`",
+                ),
                 _ => {}
             }
         }
@@ -3467,13 +3473,13 @@ impl Checker {
                 .push((span.clone(), enum_name.clone(), name.clone()));
             return Some(Type::Enum(enum_name.clone()));
         }
-        // Stdlib module calls (`text.*`, `io.*`, `collections.*`, `os.*`, `net.*`, `clock.*`) — `D-022`
+        // Stdlib module calls (`text.*`, `io.*`, `collections.*`, `os.*`, `net.*`, `clock.*`, `fs.*`) — `D-022`
         if let ExprKind::Field { base, name } = &callee.kind
             && let ExprKind::Ident(alias) = &base.kind
             && self.lookup_var(alias).is_none()
             && matches!(
                 alias.as_str(),
-                "text" | "io" | "collections" | "os" | "net" | "clock"
+                "text" | "io" | "collections" | "os" | "net" | "clock" | "fs"
             )
         {
             return self.check_std_call(alias, name, args, expected, span);
@@ -4547,6 +4553,16 @@ impl Checker {
                 let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
                 Some(Type::Result {
                     ok: Box::new(Type::I32),
+                    err: Box::new(Type::Str),
+                })
+            }
+            ("fs", "exists") => {
+                if !check_arity(self, 1) {
+                    return None;
+                }
+                let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
+                Some(Type::Result {
+                    ok: Box::new(Type::Bool),
                     err: Box::new(Type::Str),
                 })
             }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use vex_diag::{Diagnostic, Severity, Span};
 
 /// รายชื่อ capability ที่อนุญาตใน `vex.toml` (`D-019`)
-pub const ALLOWED_CAPABILITIES: &[&str] = &["unsafe", "ffi", "os", "net", "clock"];
+pub const ALLOWED_CAPABILITIES: &[&str] = &["unsafe", "ffi", "os", "net", "clock", "fs"];
 
 /// ข้อมูล manifest ที่ผ่านการตรวจจาก `vex.toml`
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -8,6 +8,7 @@ extern fn realloc(ptr: ?*anyopaque, size: usize) ?*anyopaque;
 extern fn calloc(count: usize, size: usize) ?*anyopaque;
 extern fn free(ptr: ?*anyopaque) void;
 extern fn write(fd: c_int, ptr: [*]const u8, len: usize) isize;
+extern fn access(path: [*:0]const u8, mode: c_int) c_int;
 extern fn exit(code: c_int) noreturn;
 extern fn getentropy(out: *anyopaque, len: usize) c_int;
 extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
@@ -1755,6 +1756,58 @@ export fn __vex_net_tcp_connect(_: ?[*]const u8, _: u64, out_p: *[*]const u8, ou
     const out: TextResult = .{ .ptr = out_p, .len = out_l };
     _ = out.err("network disabled in safe runtime");
     return -1;
+}
+
+// --- std/fs (`D-056`) ---
+
+/// payload ของ `Result` ทั้งสามแบบเริ่มที่ offset เดียวกัน เพราะ `Err` เป็น `str` เสมอ
+const FsResult = extern union {
+    count: u64,
+    found: u8,
+    text: Str,
+
+    fn err(out: *FsResult, comptime msg: []const u8) u8 {
+        out.* = .{ .text = .of(msg) };
+        return 1;
+    }
+    /// แปลง `errno` ของคำสั่งที่เพิ่งล้ม
+    fn fail(out: *FsResult) u8 {
+        return switch (@as(std.c.E, @enumFromInt(errno().*))) {
+            .NOENT, .NOTDIR => out.err("not found"),
+            .ACCES, .PERM => out.err("permission denied"),
+            .ISDIR => out.err("is a directory"),
+            .NAMETOOLONG => out.err("invalid path"),
+            else => out.err("io error"),
+        };
+    }
+};
+
+/// path ที่จบด้วย NUL บน stack; ถ้ามี NUL อยู่ข้างใน C จะตัดชื่อแล้วไปเปิดไฟล์อื่น จึงต้องปฏิเสธก่อน
+const CPath = struct {
+    buf: [4096]u8,
+
+    fn set(self: *CPath, ptr: ?[*]const u8, len: u64) ?[*:0]const u8 {
+        const path = view(ptr, len);
+        if (path.len == 0 or path.len >= self.buf.len) return null;
+        if (std.mem.indexOfScalar(u8, path, 0) != null) return null;
+        @memcpy(self.buf[0..path.len], path);
+        self.buf[path.len] = 0;
+        return self.buf[0..path.len :0];
+    }
+};
+
+/// ใช้ `access` เพราะ glibc รุ่นเก่าไม่มีสัญลักษณ์ `stat`
+export fn __vex_fs_exists(path_p: ?[*]const u8, path_l: u64, out: *FsResult) u8 {
+    var cpath: CPath = undefined;
+    const path = cpath.set(path_p, path_l) orelse return out.err("invalid path");
+    // 0 คือ `F_OK`
+    const found = access(path, 0) == 0;
+    if (!found) switch (@as(std.c.E, @enumFromInt(errno().*))) {
+        .NOENT, .NOTDIR => {},
+        else => return out.fail(),
+    };
+    out.* = .{ .found = @intFromBool(found) };
+    return 0;
 }
 
 // --- Phase 4 Structured Concurrency M1 (`@scope`, `spawn`, `Task[T]`, `D-041`) ---

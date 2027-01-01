@@ -59,6 +59,7 @@ const PRELUDE: &str = r#"package main
 
 use std/clock
 use std/collections
+use std/fs
 use std/io
 use std/net
 use std/os
@@ -917,6 +918,14 @@ const SYSTEM: &[Case] = &[
         "network",
         &["net_tcp_connect"],
         "match net.tcp_connect(\"127.0.0.1:1\") {\nOk(_) { io.println(\"connected\") }\nErr(e) { io.println(e) }\n}",
+    ),
+    case(
+        "file_exists",
+        &["fs_exists"],
+        r#"
+        match fs.exists(".") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }
+        match fs.exists("none") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }
+        match fs.exists("") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }"#,
     ),
 ];
 

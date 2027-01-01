@@ -3255,7 +3255,7 @@ impl<'m> FnLowerer<'m> {
                 && self.lookup_var(alias).is_none()
                 && matches!(
                     alias.as_str(),
-                    "text" | "io" | "collections" | "os" | "net" | "clock"
+                    "text" | "io" | "collections" | "os" | "net" | "clock" | "fs"
                 )
             {
                 return self.lower_std_call(alias, name, args, expected, span);
@@ -3634,7 +3634,7 @@ impl<'m> FnLowerer<'m> {
         Some((ptr, exp.clone(), IrType::Ptr))
     }
 
-    /// lower การเรียกฟังก์ชันใน `std/*` (`text`, `io`, `collections`, `os`, `clock`, `net`)
+    /// lower การเรียกฟังก์ชันใน `std/*` (`text`, `io`, `collections`, `os`, `clock`, `net`, `fs`)
     fn lower_std_call(
         &mut self,
         module: &str,
@@ -3696,6 +3696,14 @@ impl<'m> FnLowerer<'m> {
                     err: Box::new(Type::Str),
                 },
                 Some((IrType::I32, IrType::Str)),
+            ),
+            ("fs", "exists") => (
+                StdOp::FsExists,
+                Type::Result {
+                    ok: Box::new(Type::Bool),
+                    err: Box::new(Type::Str),
+                },
+                Some((IrType::Bool, IrType::Str)),
             ),
             _ => return None,
         };

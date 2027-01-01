@@ -118,6 +118,9 @@ fn collect_metadata(ast: &Ast<Unchecked>) -> AstMetadata {
             "std/clock" => {
                 meta.required_caps.insert("clock".to_string());
             }
+            "std/fs" => {
+                meta.required_caps.insert("fs".to_string());
+            }
             _ => {}
         }
     }

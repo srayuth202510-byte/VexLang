@@ -389,6 +389,8 @@ pub enum StdOp {
     OsExit,
     ClockNowMs,
     NetTcpConnect,
+    /// `D-056`
+    FsExists,
 }
 
 impl StdOp {
@@ -413,7 +415,8 @@ impl StdOp {
             | Self::IoPrintln
             | Self::IoEprint
             | Self::OsGetenv
-            | Self::NetTcpConnect => &[IrType::Str],
+            | Self::NetTcpConnect
+            | Self::FsExists => &[IrType::Str],
         }
     }
 }

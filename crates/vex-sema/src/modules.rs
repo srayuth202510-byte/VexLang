@@ -20,6 +20,7 @@ pub const BUILTIN_STD_MODULES: &[&str] = &[
     "std/text",
     "std/net",
     "std/clock",
+    "std/fs",
 ];
 
 /// ตรวจว่า import path เป็น built-in `std/*` module ที่รองรับหรือไม่
@@ -213,12 +214,14 @@ impl<'a> Merger<'a> {
 
     /// ตรวจว่า `name` เป็นชื่อ alias ของโมดูล `std/*` ที่โมดูลนี้ `use` จริง
     fn is_imported_std_alias(unit: &ModuleUnit, name: &str) -> bool {
-        matches!(name, "text" | "io" | "collections" | "os" | "net" | "clock")
-            && unit
-                .ast
-                .imports()
-                .iter()
-                .any(|i| i.path == format!("std/{name}"))
+        matches!(
+            name,
+            "text" | "io" | "collections" | "os" | "net" | "clock" | "fs"
+        ) && unit
+            .ast
+            .imports()
+            .iter()
+            .any(|i| i.path == format!("std/{name}"))
     }
 
     /// บันทึกข้อผิดพลาดระหว่างการรวมโมดูล (`E0201`)

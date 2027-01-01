@@ -363,8 +363,8 @@ fn p3_m2_capabilities_enforced_including_transitive() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("E0242"));
 
-    // std/os, std/net, std/clock denied
-    for std_mod in ["std/os", "std/net", "std/clock"] {
+    // std/os, std/net, std/clock, std/fs denied
+    for std_mod in ["std/os", "std/net", "std/clock", "std/fs"] {
         write_file(
             &dir.join("s.vex"),
             &format!("package main\nuse {std_mod}\npub func main() i32 {{ return 0 }}\n"),

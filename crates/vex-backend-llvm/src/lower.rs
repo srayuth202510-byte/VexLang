@@ -345,6 +345,7 @@ declare zeroext i8 @__vex_os_getenv(ptr, i64, ptr, ptr)\n\
 declare void @__vex_os_exit(i32)\n\
 declare i64 @__vex_clock_now_ms()\n\
 declare i32 @__vex_net_tcp_connect(ptr, i64, ptr, ptr)\n\
+declare zeroext i8 @__vex_fs_exists(ptr, i64, ptr)\n\
 declare ptr @__vex_vec_new(i64, i64, i64)\n\
 declare zeroext i8 @__vex_vec_grow(ptr)\n\
 declare zeroext i8 @__vex_vec_get(ptr, i64, ptr)\n\
@@ -776,6 +777,36 @@ impl FnEmitter<'_, '_> {
                 format!("คาดว่า v{} เป็นค่า str/slice แต่พบ {other:?}", id.0),
             )),
         }
+    }
+
+    /// เรียกฟังก์ชัน `std/fs` ซึ่งรับ `str`/slice ทุกตัวเป็นคู่ pointer กับความยาว แล้วเขียน payload ของ `Result` เอง (`D-056`)
+    fn lower_fs_call(
+        &mut self,
+        func: &str,
+        args: &[ValueId],
+        result_id: Option<ResultId>,
+        span: &Span,
+    ) -> Result<LlvmVal, Box<Diagnostic>> {
+        let rid = result_id
+            .ok_or_else(|| backend_err(span, "missing ResultId for std/fs", "ขาด ResultId"))?;
+        let res = self.result_def(rid, span)?.clone();
+        let mut call_args = String::new();
+        for arg in args {
+            let (ptr, len) = self.pair(*arg, span)?;
+            let _ = write!(call_args, "ptr {ptr}, i64 {len}, ");
+        }
+        let base = self.alloc_raw(res.size, res.align);
+        let payload = self.gep_offset(&base, res.payload_offset);
+        let tag = self.fresh();
+        let _ = writeln!(
+            self.body,
+            "  {tag} = call zeroext i8 @{func}({call_args}ptr {payload})"
+        );
+        let _ = writeln!(self.body, "  store i8 {tag}, ptr {base}, align 1");
+        Ok(LlvmVal::Scalar {
+            ty: "ptr",
+            name: base,
+        })
     }
 
     fn gep_offset(&mut self, base: &str, offset: u32) -> String {
@@ -3726,6 +3757,7 @@ impl FnEmitter<'_, '_> {
                 let _ = writeln!(self.body, "  {r} = call i64 @__vex_clock_now_ms()");
                 Ok(LlvmVal::Scalar { ty: "i64", name: r })
             }
+            StdOp::FsExists => self.lower_fs_call("__vex_fs_exists", args, result_id, span),
             StdOp::NetTcpConnect => {
                 let rid = result_id.ok_or_else(|| {
                     backend_err(span, "missing ResultId for net.tcp_connect", "ขาด ResultId")
