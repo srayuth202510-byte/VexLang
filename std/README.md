@@ -1,6 +1,8 @@
 # VexLang Standard Library (`std/*`) — Phase 3 (`D-022`)
 
-โมดูลมาตรฐานทั้ง 7 ตัวถูกติดตั้งในตัวคอมไพเลอร์ (`vex-sema` → `vex-ir` → `vex-backend-cranelift`)
+โมดูลมาตรฐาน 7 ตัวถูกติดตั้งในตัวคอมไพเลอร์ (`vex-sema` → `vex-ir` → `vex-backend-cranelift`)
+ส่วน `std/slices` และ `std/strings` เขียนด้วย Vex ในโฟลเดอร์นี้และฝังซอร์สไปกับคอมไพเลอร์ (`D-052`)
+รันเทสต์ของสองโมดูลนี้ด้วย `vex test std` หลัง build คอมไพเลอร์ใหม่
 โดยยังคงหลักการ **Zero Hidden Allocation**, **Explicit Capabilities (`D-019`)**, และ **Fail-Closed (`P1`)**
 
 | โมดูล | Use | Capability | API หลัก |
@@ -8,6 +10,8 @@
 | Text & Thai UTF-8 | `use std/text` | — | `utf8_byte_len(str) usize`, `utf8_codepoint_count(str) usize`, `utf8_grapheme_count(str) usize`, `grapheme_next(str, usize) usize`, `nfc(str) str`, `is_valid_utf8(str) bool` |
 | I/O | `use std/io` | — | `print(str)`, `println(str)`, `eprint(str)`, `read_line() Result[str, str]` |
 | Collections | `use std/collections` | — | `Vec[T]` (`vec_new(cap)`, `push`, `get`, `len`), `Map[K, V]` (`map_new(cap)`, `insert`, `get`, `len`) |
+| Slices | `use std/slices` | — | `sort(inout []T)`, `binary_search([]T, T) Result[usize, str]`, `min([]T) Result[T, str]`, `max([]T) Result[T, str]`, `contains([]T, T) bool`, `reverse(inout []T)` |
+| Strings | `use std/strings` | — | `find(str, str) Result[usize, str]`, `contains(str, str) bool`, `starts_with(str, str) bool`, `ends_with(str, str) bool`, `trim(str) str`, `split(str, str, inout Vec[str]) Result[usize, str]`, `parse_i64(str) Result[i64, str]` |
 | Testing | `use std/testing` | — | `testing.T` (`Fail(str)`, `Assert(bool, str)`, `eq(a, b)`, `must(Result[T, E]) T`) |
 | OS | `use std/os` | `os` (`E0242`) | `args() []str`, `getenv(str) Result[str, str]`, `exit(i32)` |
 | Clock | `use std/clock` | `clock` (`E0242`) | `now_ms() u64` (deterministic `0, 1, 2, ...` ใน `vex test`) |

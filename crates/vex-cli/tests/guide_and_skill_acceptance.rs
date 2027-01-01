@@ -272,3 +272,57 @@ fn explain_e0106_matches_the_lexer() {
     }
     let _ = std::fs::remove_file(&file);
 }
+
+fn read(path: &Path) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) => panic!("failed to read {}: {err}", path.display()),
+    }
+}
+
+/// ฟังก์ชัน std ที่คู่มือไม่บอก AI จะเขียนเองซ้ำ (`D-052`)
+#[test]
+fn guide_and_skill_list_every_std_function() {
+    let skill = read(&repo_root().join("skills/vex/SKILL.md"));
+    let guide = |lang: &str| {
+        let out =
+            run_cmd(Command::new(vex_bin()).args(["guide", "std", &format!("--lang={lang}")]));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let (en, th) = (guide("en"), guide("th"));
+    for module in ["slices", "strings"] {
+        let src = read(&repo_root().join(format!("std/{module}.vex")));
+        let names: Vec<&str> = src
+            .lines()
+            .filter_map(|l| l.strip_prefix("pub func "))
+            .filter_map(|l| l.split(['(', '[']).next())
+            .collect();
+        assert!(names.len() > 5, "{module}: {names:?}");
+        for (place, text) in [("skill", &skill), ("guide en", &en), ("guide th", &th)] {
+            // ชื่ออย่าง `contains` มีทั้งสองโมดูล จึงหาเฉพาะในบรรทัดของโมดูลนั้น
+            let Some(line) = text
+                .lines()
+                .find(|l| l.contains(&format!("`std/{module}`:")))
+            else {
+                panic!("{place} has no line for `std/{module}`");
+            };
+            for name in &names {
+                assert!(
+                    line.contains(&format!("`{name}(")),
+                    "{place} does not list {module}.{name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn skill_does_not_call_working_features_missing() {
+    let skill = read(&repo_root().join("skills/vex/SKILL.md"));
+    let Some((_, missing)) = skill.split_once("## Not Implemented Yet") else {
+        panic!("the skill lost its list of missing features");
+    };
+    for works in ["LLVM", "find", "split"] {
+        assert!(!missing.contains(works), "`{works}` works now");
+    }
+}

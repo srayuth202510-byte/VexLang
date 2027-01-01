@@ -65,6 +65,48 @@ func main() Result[void, str] {
 }
 ```
 
+## Fast and Correct by Default
+
+Use the standard library before writing your own version. It is tested and already fast.
+
+- `std/slices`: `sort(inout a)`, `binary_search(a, x)`, `min(a)`, `max(a)`, `contains(a, x)`, `reverse(inout a)`. `sort` works in place, smallest first, and does not keep the order of equal values. `sort`, `binary_search`, `min` and `max` take numbers only.
+- `std/strings`: `find(s, part)`, `contains(s, part)`, `starts_with(s, part)`, `ends_with(s, part)`, `trim(s)`, `split(s, sep, inout out)`, `parse_i64(s)`. Offsets are bytes and nothing is copied. `split` appends to a `Vec[str]` and returns the number of pieces. `parse_i64` rejects spaces, so `trim` first.
+- `find`, `binary_search`, `min`, `max`, `split` and `parse_i64` return a `Result` with a fixed message. There is no `-1`.
+
+When speed matters (times measured with `--release`; your program will differ):
+
+- Measure and ship with `--release`. Loops over slices and `Vec` ran 2 to 11 times faster than in a dev build.
+- Call `slices.sort`. It sorted 2M random `i64` 3 times faster than a short hand-written quicksort.
+- When the length is known, use `arena_alloc(n)` and index it. Filling and reading 100,000 numbers was 1.3 times faster than `push` and `get` on a `Vec`. Keep `Vec` for stacks and unknown lengths.
+- When a function needs scratch memory many times, allocate it once in the caller and pass part of it: `work(inout buf[:n])`. This was 1.5 times faster than opening an `@arena` in every call. The memory is not cleared between calls.
+
+```vex
+package main
+
+use std/collections
+use std/io
+use std/slices
+use std/strings
+
+func median(line str) Result[i64, str] {
+    var parts Vec[str] = collections.vec_new(8)
+    n := strings.split(line, ",", inout parts)?
+    @arena(4KB) {
+        var nums []i64 = arena_alloc(n)
+        for var i usize = 0; i < n; i += 1 {
+            nums[i] = strings.parse_i64(strings.trim(parts.get(i)?))?
+        }
+        slices.sort(inout nums)
+        return Ok(nums[n / 2])
+    }
+}
+
+func main() Result[void, str] {
+    io.println("median = ", median("30, 4, 12")?)
+    return Ok()
+}
+```
+
 ## Core Language Rules
 
 - **Bindings & Syntax:** Every file starts with `package <name>`. Use `pub` to export, `x := expr` for immutable, `var x [T] = expr` for mutable (must initialize, `E0206`). Thai/UTF-8 identifiers (`UAX #31` + NFC) are first-class; NFC/NFD collisions fail `E0201`. Only `for` loops exist (`for {}`, `for cond {}`, `for init; cond; post {}`); one with no condition and no `break` of its own needs no `return` after it if it contains a `return` or `?`.
@@ -87,5 +129,6 @@ func main() Result[void, str] {
 - `interface`, `switch`, `case`, `default`, `range`: reserved words (`E0106`). Use `match` and `for`.
 - `import "path"`: replaced by `use path` (`E0151`).
 - `match` on numbers, `str` or `bool`, guards, nested patterns, or `match` as a value.
-- `str` concatenation with `+` (use `arena_str(a, b)`), growable string builders, find/replace/split, format strings, choosing the number of decimals, exponent literals such as `1e9` (`E0104`).
-- Global variables, network access (`net.tcp_connect` always returns `Err`), and the LLVM backend.
+- `str` concatenation with `+` (use `arena_str(a, b)`), growable string builders, replacing text, format strings, choosing the number of decimals, exponent literals such as `1e9` (`E0104`).
+- Sorting `str` or structs (`<` takes numbers only), passing a function as a value, and reading or writing files.
+- Global variables and network access (`net.tcp_connect` always returns `Err`).
