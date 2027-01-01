@@ -825,6 +825,7 @@
   3. `tools/vexctl` ใช้ `fs.read_file` แทน `read_file` เดิม และลบ `open`, `read`, `close` ออกจาก `extern "C"` ได้ (ยังต้องมี `ffi` และ `unsafe` สำหรับ `fork`, `execvp`, `mkdir`, `chdir`)
   4. `vex inspect` รายงาน `fs` และโปรเจกต์ที่ไม่มีสิทธิ์ได้ `E0242`
 - **ขอบเขตงาน:** sema, ownership, IR, สอง backend, runtime, รายการ capability ใน `vex-cli`, 03-usability §2 และ §4, `std/README.md`, `vex guide`, `skills/vex/SKILL.md` และ `tools/vexctl`
+- **ผลหลังทำจริง:** ทุกแถวของสองตารางตรงกันทั้ง `vex run`, `vex build` และ `--release`; ไฟล์ 8 MiB เขียนแล้วอ่านกลับได้ตรงทุกไบต์; `/proc/self/status` อ่านได้ และ `/dev/zero` ได้ `"file too large"`; สอง task ที่อ่านลง `buf` ก้อนเดียวกันถูกปฏิเสธด้วย `E0204` ทั้งเรียกตรงและผ่านฟังก์ชันห่อ; `vexctl` รับ `vex.toml` ขนาด 64 KB พอดีได้แล้ว
 - **ยังไม่ทำ:** เขียนต่อท้าย, อ่านทีละส่วนหรือทีละบรรทัด, ลบ, เปลี่ยนชื่อ, สร้างและไล่ดูโฟลเดอร์, ขนาดไฟล์, เขียนแบบ atomic
 - **ทางที่ไม่เลือก:**
   - คืนเนื้อหาเป็น `str` เหมือน `io.read_line`: เรียกง่ายกว่า แต่จองหน่วยความจำที่ผู้เรียกไม่เห็น และคงอยู่จนจบโปรแกรม (`KL-001`)

@@ -322,7 +322,7 @@ fn skill_does_not_call_working_features_missing() {
     let Some((_, missing)) = skill.split_once("## Not Implemented Yet") else {
         panic!("the skill lost its list of missing features");
     };
-    for works in ["LLVM", "find", "split"] {
+    for works in ["LLVM", "find", "split", "reading or writing files"] {
         assert!(!missing.contains(works), "`{works}` works now");
     }
 }
@@ -346,5 +346,47 @@ fn guide_and_skill_warn_that_nan_breaks_sorting() {
                 .any(|l| l.contains("`std/slices`:") && l.contains("NaN")),
             "{place} does not warn about NaN"
         );
+    }
+}
+
+/// ข้อจำกัดของ `std/fs` ที่ผู้เขียนโค้ดต้องรู้ก่อนใช้ (`D-056`)
+#[test]
+fn guide_and_skill_teach_std_fs() {
+    let guide = |topic: &str, lang: &str| {
+        let out =
+            run_cmd(Command::new(vex_bin()).args(["guide", topic, &format!("--lang={lang}")]));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let places = [
+        ("skill", read(&repo_root().join("skills/vex/SKILL.md"))),
+        ("guide en", guide("std", "en")),
+        ("guide th", guide("std", "th")),
+    ];
+    for (place, text) in &places {
+        let Some(line) = text.lines().find(|l| l.contains("`std/fs`:")) else {
+            panic!("{place} has no line for `std/fs`");
+        };
+        for need in [
+            "`read_file(",
+            "`write_file(",
+            "`exists(",
+            "file too large",
+            "atomic",
+            "`fs`",
+        ] {
+            assert!(line.contains(need), "{place} does not mention {need}");
+        }
+    }
+    let topics: Vec<&str> = known_guide_topics()
+        .iter()
+        .copied()
+        .filter(|t| guide(t, "en").contains("capabilities = [\"unsafe\""))
+        .collect();
+    assert!(!topics.is_empty(), "no topic lists the capabilities");
+    for lang in ["en", "th"] {
+        for topic in &topics {
+            let text = guide(topic, lang);
+            assert!(text.contains("\"fs\""), "guide {topic} {lang}: {text}");
+        }
     }
 }

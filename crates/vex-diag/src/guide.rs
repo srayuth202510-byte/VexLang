@@ -378,7 +378,7 @@ func main() Result[i32, str] {
             "`use calc` loads `calc.vex` next to the importing file; `use lib/math` loads `lib/math.vex`. One module per line, after `package`, without quotes or `.vex` (E0151).",
             "Only `pub` names are visible, through the last part of the path: `calc.add(1, 2)`. Import cycles are E0230.",
             "`vex.toml` needs `name` and `version`; optional: `edition`, `capabilities`, `dependencies`. Unknown keys are E0240.",
-            "In a project, `unsafe`, `extern \"C\"`, `std/os`, `std/net` and `std/clock` need `capabilities = [\"unsafe\", \"ffi\", \"os\", \"net\", \"clock\"]`; list only what you use (E0242). A single file without `vex.toml` is not restricted.",
+            "In a project, `unsafe`, `extern \"C\"`, `std/os`, `std/net`, `std/clock` and `std/fs` need `capabilities = [\"unsafe\", \"ffi\", \"os\", \"net\", \"clock\", \"fs\"]`; list only what you use (E0242). A single file without `vex.toml` is not restricted.",
             "`vex.lock` is written for you; `--locked` requires an exact match instead (E0241).",
             "`vex fmt` formats (`-w` writes, `--check` exits 1 on a difference); `vex inspect <file> --json` lists signatures, layouts and unsafe blocks; `vex graph <file> --json` lists imports and calls.",
         ],
@@ -386,7 +386,7 @@ func main() Result[i32, str] {
             "`use calc` โหลด `calc.vex` ที่อยู่ข้างไฟล์ที่เรียก และ `use lib/math` โหลด `lib/math.vex` เขียนบรรทัดละโมดูล หลัง `package` ไม่มีเครื่องหมายคำพูดหรือ `.vex` (`E0151`)",
             "เห็นเฉพาะชื่อที่เป็น `pub` และเรียกผ่านชื่อท้ายของ path เช่น `calc.add(1, 2)`; โมดูลที่ import วนกันคือ `E0230`",
             "`vex.toml` ต้องมี `name` และ `version` ส่วน `edition`, `capabilities`, `dependencies` ใส่หรือไม่ก็ได้ คีย์ที่ไม่รู้จักคือ `E0240`",
-            "ในโปรเจกต์ การใช้ `unsafe`, `extern \"C\"`, `std/os`, `std/net` และ `std/clock` ต้องมี `capabilities = [\"unsafe\", \"ffi\", \"os\", \"net\", \"clock\"]` โดยใส่เฉพาะที่ใช้ (`E0242`) ส่วนไฟล์เดี่ยวที่ไม่มี `vex.toml` ไม่ถูกจำกัด",
+            "ในโปรเจกต์ การใช้ `unsafe`, `extern \"C\"`, `std/os`, `std/net`, `std/clock` และ `std/fs` ต้องมี `capabilities = [\"unsafe\", \"ffi\", \"os\", \"net\", \"clock\", \"fs\"]` โดยใส่เฉพาะที่ใช้ (`E0242`) ส่วนไฟล์เดี่ยวที่ไม่มี `vex.toml` ไม่ถูกจำกัด",
             "`vex.lock` ถูกเขียนให้อัตโนมัติ; `--locked` บังคับให้ตรงกับไฟล์เดิมแทน (`E0241`)",
             "`vex fmt` จัดรูปแบบ (`-w` เขียนทับ, `--check` คืน 1 เมื่อไม่ตรง); `vex inspect <file> --json` แสดง signature, layout และ unsafe; `vex graph <file> --json` แสดงการ import และการเรียก",
         ],
@@ -404,8 +404,8 @@ func main() i32 {
     },
     GuideTopic {
         topic: "std",
-        title_en: "Standard Library: Printing, Text, Sorting, `Vec`/`Map`, OS & Clock",
-        title_th: "ไลบรารีมาตรฐาน: การพิมพ์, ข้อความ, การเรียง, `Vec`/`Map`, OS และนาฬิกา",
+        title_en: "Standard Library: Printing, Text, Sorting, `Vec`/`Map`, Files, OS & Clock",
+        title_th: "ไลบรารีมาตรฐาน: การพิมพ์, ข้อความ, การเรียง, `Vec`/`Map`, ไฟล์, OS และนาฬิกา",
         summary_en: "Every standard module needs its own `use std/...` line, except `testing.T` (`D-022`). Calls that can fail return `Result[T, str]`.",
         summary_th: "โมดูลมาตรฐานทุกตัวต้องมีบรรทัด `use std/...` ของตัวเอง ยกเว้น `testing.T` (`D-022`) และการเรียกที่ล้มเหลวได้จะคืน `Result[T, str]`",
         rules_en: &[
@@ -416,6 +416,7 @@ func main() i32 {
             "`std/strings`: `find(s, part)` (byte offset in a `Result`), `contains(s, part)`, `starts_with(s, part)`, `ends_with(s, part)`, `trim(s)`, `split(s, sep, inout out)` (appends the pieces to a `Vec[str]` and returns how many), `parse_i64(s)` (rejects spaces, so `trim` first). Nothing is copied. Use these before writing your own.",
             "`std/collections`: `var v Vec[T] = collections.vec_new(cap)` with `push`, `pop`, `get`, `len`; `var m Map[K, V] = collections.map_new(cap)` with `insert`, `get`, `len`. `get` and `pop` (last element) return `Result[T, str]`.",
             "`std/os`: `args()`, `getenv(name)`, `exit(code)`. `args()[0]` is the program; pass the rest with `vex run app.vex -- a b`. `std/clock`: `now_ms()`. `std/net`: `tcp_connect(addr)` always fails for now.",
+            "`std/fs`: `read_file(path, inout buf)` fills a `[]u8` with the whole file and returns how many bytes it read; `Err(\"file too large\")` when the file does not fit, so `buf` sets the limit. `write_file(path, data)` takes `str` or `[]u8` and replaces the file; it is not atomic, so a failed write can leave part of it. `exists(path)` returns `Result[bool, str]`. A project needs the capability `fs`, but no `unsafe`.",
             "`str` has `.len` (bytes), `s[i]` (`u8`) and `s[a:b]` (byte offsets, no copy; a range that is out of bounds or splits a character is E0910). There is no `+`: join or convert values with `arena_str(\"n = \", n)` inside `@arena`.",
         ],
         rules_th: &[
@@ -426,6 +427,7 @@ func main() i32 {
             "`std/strings`: `find(s, part)` (ตำแหน่งไบต์ใน `Result`), `contains(s, part)`, `starts_with(s, part)`, `ends_with(s, part)`, `trim(s)`, `split(s, sep, inout out)` (ต่อท้าย `Vec[str]` แล้วคืนจำนวนชิ้น), `parse_i64(s)` (ไม่รับช่องว่าง ให้ `trim` ก่อน) ไม่มีตัวใดคัดลอกข้อความ ใช้ก่อนเขียนเอง",
             "`std/collections`: `var v Vec[T] = collections.vec_new(cap)` มี `push`, `pop`, `get`, `len`; `var m Map[K, V] = collections.map_new(cap)` มี `insert`, `get`, `len` โดย `get` และ `pop` (ตัวท้าย) คืน `Result[T, str]`",
             "`std/os`: `args()`, `getenv(name)`, `exit(code)` โดย `args()[0]` คือตัวโปรแกรม และส่งตัวที่เหลือด้วย `vex run app.vex -- a b` · `std/clock`: `now_ms()` · `std/net`: `tcp_connect(addr)` ยังคืน `Err` เสมอ",
+            "`std/fs`: `read_file(path, inout buf)` อ่านทั้งไฟล์ลง `[]u8` แล้วคืนจำนวนไบต์ ถ้าไฟล์ใหญ่กว่า `buf` ได้ `Err(\"file too large\")` ขนาดของ `buf` จึงเป็นเพดาน; `write_file(path, data)` รับ `str` หรือ `[]u8` แล้วเขียนทับทั้งไฟล์ แต่ไม่ atomic ถ้าล้มกลางทางอาจเหลือไฟล์ไม่ครบ; `exists(path)` คืน `Result[bool, str]` ในโปรเจกต์ต้องมี capability `fs` แต่ไม่ต้องใช้ `unsafe`",
             "`str` มี `.len` (ไบต์), `s[i]` (`u8`) และ `s[a:b]` (นับเป็นไบต์ ไม่คัดลอก ช่วงที่เกินขอบเขตหรือตัดกลางตัวอักษรเป็น `E0910`) ไม่มี `+` ให้ต่อหรือแปลงค่าด้วย `arena_str(\"n = \", n)` ใน `@arena`",
         ],
         example: r#"package main

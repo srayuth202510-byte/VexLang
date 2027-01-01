@@ -98,7 +98,7 @@ dependency = "<name> <tree_sha256> <file_count>"
 ```
  tree digest = SHA-256 ของรายการ `relative_path\0file_sha256\n` ที่เรียง path แบบ bytewise.
 - `--locked`: ต้องมี lock และ digest ตรงทั้ง manifest และ dependency tree; มิฉะนั้น `E0241` โดยไม่เขียนไฟล์.
-- capabilities ที่อนุญาต: `unsafe`, `ffi`, `os`, `net`, `clock` (ค่าเริ่มต้นว่าง). การใช้ `extern "C"` ต้องมี `ffi`, `unsafe { ... }` ต้องมี `unsafe`, `std/os` ต้องมี `os`, `std/net` ต้องมี `net`, `std/clock` ต้องมี `clock`; มิฉะนั้น `E0242`.
+- capabilities ที่อนุญาต: `unsafe`, `ffi`, `os`, `net`, `clock`, `fs` (ค่าเริ่มต้นว่าง). การใช้ `extern "C"` ต้องมี `ffi`, `unsafe { ... }` ต้องมี `unsafe`, `std/os` ต้องมี `os`, `std/net` ต้องมี `net`, `std/clock` ต้องมี `clock`, `std/fs` ต้องมี `fs`; มิฉะนั้น `E0242`.
 - manifest-less single-file mode ทำงานแบบ original ได้ แต่ถ้าพบ `extern "C"`/`unsafe` ใน project mode ที่ประกาศ capabilities ต้องตรวจสิทธิ์.
 
 ## 3. CLI Tooling — `D-020`/`D-021`
@@ -109,7 +109,7 @@ dependency = "<name> <tree_sha256> <file_count>"
 - pretty printers: `scripts/pretty/vex_gdb.py`, `scripts/pretty/vex_lldb.py`.
 
 ## 4. Standard Library — `D-022`
-- Built-in module names: `std/io`, `std/collections`, `std/os`, `std/testing`, `std/text`, `std/net`, `std/clock`, `std/slices`, `std/strings`, `std/math`.
+- Built-in module names: `std/io`, `std/collections`, `std/os`, `std/testing`, `std/text`, `std/net`, `std/clock`, `std/fs`, `std/slices`, `std/strings`, `std/math`.
 - `std/text`: `utf8_byte_len(str) usize`, `utf8_codepoint_count(str) usize`, `utf8_grapheme_count(str) usize`, `grapheme_next(str, usize) usize`, `nfc(str) str`, `is_valid_utf8(str) bool`, `from_utf8([]u8, start usize, end usize) Result[str, str]` (คัดลอกช่วง `start..end` ลง `@arena` ที่ครอบอยู่; ช่วงผิดหรือไม่ใช่ UTF-8 เป็น `Err`, `D-029`).
 - `std/io`: `print(v, ...)`, `println(v, ...)`, `eprint(v, ...)` (libc-backed) รับ `str`, จำนวนเต็ม, `f32`/`f64` และ `bool` ตั้งแต่ 1 ค่า พิมพ์ต่อกันโดยไม่เติมช่องว่าง และคำนวณทุกค่าก่อนพิมพ์ (`D-029`); ทศนิยมใช้หลักน้อยที่สุดที่อ่านกลับได้ค่าเดิม เช่น `1.0`, `0.1`, `1e+16` (`D-031`); `arena_str(v, ...)` ใช้รูปแบบเดียวกันเพื่อสร้าง `str` ใน `@arena` (`D-032`); `read_line() Result[str, str]`.
 - `std/math` เขียนด้วย Vex โดย `sqrt`, `floor`, `ceil`, `trunc` เป็นคำสั่งของ CPU ไฟล์ `--release` บน x86-64 จึงต้องใช้ CPU ระดับ `x86-64-v2` ขึ้นไป ลายเซ็นและผลทุกตัวอยู่ในตารางของ `D-055`.
@@ -117,6 +117,7 @@ dependency = "<name> <tree_sha256> <file_count>"
 - `std/testing`: `testing.T` (`Fail(str)`, `Assert(bool,str)`, `eq[T](T,T)`, `must[T,E](Result[T,E]) T` ผ่าน compiler built-in methods `t.eq(a,b)` และ `t.must(r)`).
 - `std/collections`: `Vec[T]` (`push`, `pop`, `len`, `get`) และ `Map[K,V]` (`insert`, `get`, `len`) ผ่าน compiler intrinsics ที่ใช้ `@arena`/SlotMap.
 - `std/os`: `args() []str`, `getenv(str) Result[str,str]`, `exit(i32) void` — ต้องมี capability `os`; `args()[0]` คือตัวโปรแกรม (ไฟล์ `.vex` เมื่อใช้ `vex run`) และ `vex run app.vex -- a b` ส่ง `a`, `b` ให้โปรแกรม.
+- `std/fs`: `read_file(str, inout []u8) Result[usize,str]`, `write_file(str, data) Result[usize,str]` (`data` เป็น `str` หรือ `[]u8`), `exists(str) Result[bool,str]` — ต้องมี capability `fs` ผู้เรียกกำหนดขนาดสูงสุดด้วย `buf` และ `write_file` ไม่ atomic ข้อความ error ทุกตัวอยู่ในตารางของ `D-056`.
 - `std/net` / `std/clock`: `clock.now_ms() u64` deterministic 0.. เพิ่มทีละ 1 ใน test runner; `net` เปิดเฉพาะมี capability `net` และยังคง fail-closed.
 - Thai grapheme/NFC: จัดลำดับ CCC ไทย/ละติน, compose คู่ base+mark ที่รู้จัก, นับ grapheme โดยรวม base + combining marks (ไทยบน/ล่าง/วรรณยุกต์/ทัณฑฆาต) เป็น cluster เดียว และไม่แยก `ำ`.
 

@@ -72,6 +72,7 @@ Use the standard library before writing your own version. It is tested and alrea
 - `std/slices`: `sort(inout a)`, `binary_search(a, x)`, `min(a)`, `max(a)`, `contains(a, x)`, `reverse(inout a)`. `sort` works in place, smallest first, and does not keep the order of equal values. `sort`, `binary_search`, `min` and `max` take numbers only. One NaN can leave a whole float slice unsorted, without an error: remove NaN (`x != x`) first.
 - `std/math`: `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)`, `abs(x)` (one number type, `abs` signed only); `gcd(a, b)`, `isqrt(n)` on `u64`; `pow(base i64, exp u32)` returns a `Result`; `sqrt`, `floor`, `ceil`, `trunc`, `round` (halves away from zero), `is_nan`, `is_inf`, `pi()` on `f64`. `sin`, `cos` (radians), `exp`, `log` (natural) on `f64`, same digits on every machine. Do not call C `sqrt`: `vex` does not link libm.
 - `std/strings`: `find(s, part)`, `contains(s, part)`, `starts_with(s, part)`, `ends_with(s, part)`, `trim(s)`, `split(s, sep, inout out)`, `parse_i64(s)`. Offsets are bytes and nothing is copied. `split` appends to a `Vec[str]` and returns the number of pieces. `parse_i64` rejects spaces, so `trim` first.
+- `std/fs`: `read_file(path, inout buf)` fills a `[]u8` with the whole file and returns the byte count; `Err("file too large")` when it does not fit, so `buf` sets the limit. `write_file(path, data)` takes `str` or `[]u8` and replaces the file; it is not atomic, so a failed write can leave part of it. `exists(path)` returns `Result[bool, str]`: an `Err` means it could not check. A project needs the capability `fs`, not `ffi` or `unsafe`.
 - `find`, `binary_search`, `min`, `max`, `split` and `parse_i64` return a `Result` with a fixed message. There is no `-1`.
 
 When speed matters (times measured with `--release`; your program will differ):
@@ -108,6 +109,29 @@ func main() Result[void, str] {
 }
 ```
 
+Read a file as text. `read_file` does not check UTF-8; `text.from_utf8` does, and copies into the `@arena`:
+
+```vex
+package main
+
+use std/fs
+use std/io
+use std/text
+
+func main() Result[void, str] {
+    @arena(128KB) {
+        var buf []u8 = arena_alloc(60000)
+        _ = fs.write_file("/tmp/notes.txt", "first line\n")?
+        used := fs.read_file("/tmp/notes.txt", inout buf)?
+        match text.from_utf8(buf, 0, used) {
+            Ok(notes) { io.print(notes) }
+            Err(_) { return Err("notes.txt is not UTF-8") }
+        }
+    }
+    return Ok()
+}
+```
+
 ## Core Language Rules
 
 - **Bindings & Syntax:** Every file starts with `package <name>`. Use `pub` to export, `x := expr` for immutable, `var x [T] = expr` for mutable (must initialize, `E0206`). Thai/UTF-8 identifiers (`UAX #31` + NFC) are first-class; NFC/NFD collisions fail `E0201`. Only `for` loops exist (`for {}`, `for cond {}`, `for init; cond; post {}`); one with no condition and no `break` of its own needs no `return` after it if it contains a `return` or `?`.
@@ -116,7 +140,7 @@ func main() Result[void, str] {
 - **Ownership & Exclusivity:** Parameters default to immutable `let`. Write `inout` (mutable place required, `E0205`) or `move` at **both** declaration and call site (`E0204`). Overlapping paths with `inout`/`move` fail `E0204`; disjoint struct fields (`p.x`, `p.y`) are allowed, and so is a slice or `str` length (`f(inout a, a.len)`), except in `spawn`. Provably disjoint parts of one slice may share a call: `f(inout a[:n], inout a[n:])`, `swap(inout a[i], inout a[i + 1])`, not `swap(inout a[i], inout a[k])`. In `@scope`, tasks and parent code may not reach the same memory when one writes, even via an alias or a function that writes a slice without `inout` (`E0204`); allocate one slice per task, or give tasks provably disjoint ranges of one: `a[:n]`/`a[n:]` with `n :=`, or `a[i:i+k]` in a loop stepping `i += k` (`var` bounds are rejected). Plain values (numbers, `bool`, `str`, structs of them) are copied at `spawn`, so `spawn f(i)` in a loop is fine. After `ch.send(move a)` other names of that memory are unusable too; sending parameter memory needs `move x`. Use-after-move / `MaybeMoved` / move-in-loop fail `E0208`. Returning `&local` / `&inout` or storing `&inout` in a struct fails `E0209`. `Vec`/`Map`/`SlotMap` and values holding them move implicitly on `:=`, `=`, `return` and `?` (`E0208` on reuse) and cannot be stored in another container (`E0204`).
 - **Errors & `defer`:** `Ok(...)` / `Err(...)` use contextual `Result[T, E]`; postfix `?` requires exact error type `E`, and like `return` it fails `E0209` when the error may point into the current `@arena`, as in `parse(arena_str(..))?`: use `match` and return a literal, or open the `@arena` in the caller (`D-036`). `defer` runs LIFO before `SlotMapFree` and `@arena` exit; `return`/`?`/`break`/`continue` cannot escape `defer` (`E0213`). Read payloads with `match r { Ok(n) { ... } Err(msg) { ... } }` (also on `enum`; bare variant names, `_` skips a field, `else` takes the rest and comes last). Every case must be handled (`E0215`); bound names are immutable, containers inside them are read-only (`E0204`), and `match` is a statement, not a value (`D-028`). Error Return Trace is a zero-alloc 16-frame ring buffer storing only `(file, line, col)` (never payload).
 - **Contracts:** `requires <bool>` / `ensures <bool>` lines go between the return type and `{` and see only parameters. Violations panic with `E0214` in dev builds; `--release` skips them.
-- **Modules & Projects:** `use std/io`, `use calc` (loads `calc.vex` next to the file), `use lib/math`: one per line after `package`, no quotes, no `.vex` (`E0151`). Call through the last part, `calc.add(1, 2)`; only `pub` names are visible; cycles fail `E0230`. `vex.toml` needs `name` and `version`; in a project `unsafe`, `extern "C"`, `std/os`, `std/net`, `std/clock` need the capabilities `unsafe`, `ffi`, `os`, `net`, `clock` (`E0242`).
+- **Modules & Projects:** `use std/io`, `use calc` (loads `calc.vex` next to the file), `use lib/math`: one per line after `package`, no quotes, no `.vex` (`E0151`). Call through the last part, `calc.add(1, 2)`; only `pub` names are visible; cycles fail `E0230`. `vex.toml` needs `name` and `version`; in a project `unsafe`, `extern "C"`, `std/os`, `std/net`, `std/clock`, `std/fs` need the capabilities `unsafe`, `ffi`, `os`, `net`, `clock`, `fs` (`E0242`).
 - **Arenas & Secrets (`INH-002`):** Use `@arena(size)` or `@arena(size, zero_on_free)` with `arena_alloc(len)` (contextual `[]T`) and `arena_str(a, b, ...)`, which joins `str`, numbers and `bool` into one `str`: `arena_str("target/", name)`. Arena values cannot escape the block (`E0209`); Copy scalars like `.len` or `buf[0]` may escape. `dbg(...)` on any data derived from `@arena(..., zero_on_free)` is forbidden (`E0221`). Pass `--trace-arena` (JIT) or `VEX_TRACE_ARENA=1` (AOT) for metadata-only JSON events.
 - **`SlotMap[T]` & `Handle[T]`:** Create with `var m SlotMap[T] = slotmap_new(cap)` (or `slotmap_new(cap, zero_on_free)`). Methods: `m.Insert(val)`, `m.Remove(h)` (mutable receiver required, `E0205`), `m.Get(h)` (`Result[T, str]`), `m.Len()`. Handle fields: `h.index`, `h.generation` (`u32`). Stale handles report `E0911` with `created_at`/`removed_at` origin in dev (no payload) and `Err("stale handle")` in `--release`.
 - **Storing Parameters (`D-033`):** A function that stores a `str`, slice or pointer from one parameter in another must take the target as `inout`: `func put(inout b []str, s str) { b[0] = s }`, called as `put(inout words, s)` or `put(inout words[0:2], s)`; otherwise `E0209`. The same holds for `*mut T` parameters (`D-034`). Numbers, literals and moves inside `b` need no `inout`.
@@ -131,5 +155,6 @@ func main() Result[void, str] {
 - `import "path"`: replaced by `use path` (`E0151`).
 - `match` on numbers, `str` or `bool`, guards, nested patterns, or `match` as a value.
 - `str` concatenation with `+` (use `arena_str(a, b)`), growable string builders, replacing text, format strings, choosing the number of decimals, exponent literals such as `1e9` (`E0104`).
-- Sorting `str` or structs (`<` takes numbers only), passing a function as a value, and reading or writing files.
+- Sorting `str` or structs (`<` takes numbers only), and passing a function as a value.
+- Reading a file in pieces, appending to, deleting or renaming one, and making or listing directories.
 - Global variables and network access (`net.tcp_connect` always returns `Err`).

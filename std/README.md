@@ -1,6 +1,6 @@
 # VexLang Standard Library (`std/*`) — Phase 3 (`D-022`)
 
-โมดูลมาตรฐาน 7 ตัวถูกติดตั้งในตัวคอมไพเลอร์ (`vex-sema` → `vex-ir` → `vex-backend-cranelift`)
+โมดูลมาตรฐาน 8 ตัวถูกติดตั้งในตัวคอมไพเลอร์ (`vex-sema` → `vex-ir` → `vex-backend-cranelift`)
 ส่วน `std/slices`, `std/strings` และ `std/math` เขียนด้วย Vex ในโฟลเดอร์นี้และฝังซอร์สไปกับคอมไพเลอร์ (`D-052`, `D-055`)
 รันเทสต์ของโมดูลกลุ่มนี้ด้วย `vex test std` หลัง build คอมไพเลอร์ใหม่
 โดยยังคงหลักการ **Zero Hidden Allocation**, **Explicit Capabilities (`D-019`)**, และ **Fail-Closed (`P1`)**
@@ -16,6 +16,7 @@
 | Testing | `use std/testing` | — | `testing.T` (`Fail(str)`, `Assert(bool, str)`, `eq(a, b)`, `must(Result[T, E]) T`) |
 | OS | `use std/os` | `os` (`E0242`) | `args() []str`, `getenv(str) Result[str, str]`, `exit(i32)` |
 | Clock | `use std/clock` | `clock` (`E0242`) | `now_ms() u64` (deterministic `0, 1, 2, ...` ใน `vex test`) |
+| Files | `use std/fs` | `fs` (`E0242`) | `read_file(str, inout []u8) Result[usize, str]` (ไฟล์ต้องไม่ใหญ่กว่า buffer), `write_file(str, str หรือ []u8) Result[usize, str]` (เขียนทับทั้งไฟล์ ไม่ atomic), `exists(str) Result[bool, str]` (`D-056`) |
 | Net | `use std/net` | `net` (`E0242`) | `tcp_connect(str) Result[i32, str]` (fail-closed ใน Phase 3) |
 
 หมายเหตุ: `testing.T` ใช้งานได้ทั้งแบบระบุ `use std/testing` และใน `*_test.vex` เดิมของ Phase 2
