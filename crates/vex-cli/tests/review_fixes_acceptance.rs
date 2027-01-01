@@ -1026,3 +1026,47 @@ fn many_branches_with_many_variables_check_quickly() {
         assert!(took.as_secs() < 5, "{kind}: {took:?}");
     }
 }
+
+/// `BUG-068`: เรียกฟังก์ชัน C ที่ไม่มีอยู่ได้ error ปกติใน `run` และ `test` ไม่ใช่ compiler ล่ม
+#[test]
+fn missing_c_function_is_an_error_when_running() {
+    let dir = TempDir::new("missing_c");
+    let decl = "extern \"C\" {\n    func abs(x i32) i32\n    func vex_missing_one(x i64) i64\n    func vex_missing_two(x i64) i64\n}\n";
+    let both = "unsafe { _ = vex_missing_two(1)\n _ = vex_missing_one(1) }";
+    dir.write(
+        "main.vex",
+        &format!(
+            "package main\nuse std/io\n{decl}func main() {{\nio.println(\"start\")\n{both}\n}}\n"
+        ),
+    );
+    dir.write(
+        "c_test.vex",
+        &format!(
+            "package main\nuse std/testing\n{decl}func TestC(inout t testing.T) {{\n{both}\n}}\n"
+        ),
+    );
+    for args in [
+        ["run", "--lang=en", "main.vex"],
+        ["test", "--lang=en", "c_test.vex"],
+    ] {
+        let out = dir.vex(&args);
+        let all = text(&out.stdout) + &text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(!all.contains("panicked") && !all.contains("start"), "{all}");
+        assert!(all.contains("E0402") || args[0] == "test", "{all}");
+        assert!(
+            all.contains("`vex_missing_one`, `vex_missing_two`"),
+            "{all}"
+        );
+    }
+
+    // ประกาศไว้แต่ไม่ได้เรียกไม่ผิด และฟังก์ชันที่มีจริงยังเรียกได้
+    dir.write(
+        "main.vex",
+        &format!(
+            "package main\nuse std/io\n{decl}func main() {{\nunsafe {{ io.println(abs(-3)) }}\n}}\n"
+        ),
+    );
+    let out = dir.vex(&["run", "main.vex"]);
+    assert_eq!(text(&out.stdout), "3\n", "{out:?}");
+}

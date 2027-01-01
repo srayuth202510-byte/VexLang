@@ -16,6 +16,7 @@ cranelift-module.workspace = true
 cranelift-jit.workspace = true
 cranelift-object.workspace = true
 cranelift-native.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 vex-lexer.workspace = true

@@ -245,7 +245,7 @@ FieldInit   := IDENT ":" Expr
 | `E01xx` | `vex-lexer` / `vex-parser` | `E0100` lexer unimplemented, `E0101` invalid UTF-8, `E0102` unclosed block comment, `E0103` invalid/unclosed string literal, `E0104` integer/unit overflow, `E0105` unexpected char, `E0106` reserved keyword, `E0150` invalid token stream, `E0151` unexpected token / syntax error |
 | `E02xx` | `vex-sema` | `E0200` missing package name, `E0201` unknown identifier/type, `E0202` type mismatch, `E0203` invalid return, `E0204` exclusivity violation (Phase 2), `E0205` assign to immutable, `E0206` uninitialized variable, `E0207` break/continue outside loop, `E0210` unsafe required, `E0211` unsupported extern ABI, `E0220` `dbg` forbidden in release |
 | `E03xx` | `vex-ir` | `E0300` empty package, `E0301` IR verification failed |
-| `E04xx` | `vex-backend-cranelift` | `E0400` backend unimplemented, `E0401` lowering failed, `E0402` linker failed |
+| `E04xx` | `vex-backend-cranelift` | `E0400` backend unimplemented, `E0401` lowering failed, `E0402` linker failed หรือไม่พบฟังก์ชัน C ที่เรียก |
 | `E09xx` | Runtime / Skeleton | `E0900` command unimplemented, `E0910` runtime panic (overflow / div-by-zero) |
 
 ### 5.2 Output Formats (`--format=text|json`, `--lang=en|th`)

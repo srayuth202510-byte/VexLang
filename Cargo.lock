@@ -431,6 +431,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "cranelift-object",
+ "libc",
  "vex-diag",
  "vex-ir",
  "vex-lexer",

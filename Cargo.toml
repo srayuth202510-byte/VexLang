@@ -23,6 +23,7 @@ cranelift-module = "0.118"
 cranelift-jit = "0.118"
 cranelift-object = "0.118"
 cranelift-native = "0.118"
+libc = "0.2"
 
 [workspace.lints.rust]
 unexpected_cfgs = "warn"

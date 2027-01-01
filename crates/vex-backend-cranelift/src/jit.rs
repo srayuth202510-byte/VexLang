@@ -1,5 +1,9 @@
 //! โหมด `BackendMode::Jit` ด้วย `cranelift-jit` สำหรับ `vex run` (`docs/spec/01-mvp.md` §6.3)
 
+use std::collections::BTreeSet;
+use std::ffi::CString;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId as ClFuncId, Linkage};
@@ -162,7 +166,7 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
 }
 
 /// สร้าง `JITBuilder` ของ host ISA ตามระดับ optimization ของ `ir.profile()`
-fn new_jit_builder(ir: &IrModule<Verified>) -> Result<JITBuilder, Box<Diagnostic>> {
+fn new_jit_builder(ir: &IrModule<Verified>) -> Result<(JITBuilder, Missing), Box<Diagnostic>> {
     let mut flag_builder = settings::builder();
     let opt_level = match ir.profile() {
         BuildProfile::Dev => "none",
@@ -211,7 +215,67 @@ fn new_jit_builder(ir: &IrModule<Verified>) -> Result<JITBuilder, Box<Diagnostic
 
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     register_jit_symbols(&mut builder);
-    Ok(builder)
+    let missing = Missing::default();
+    let found_missing = Arc::clone(&missing);
+    builder.symbol_lookup_fn(Box::new(move |name| {
+        Some(find_c_symbol(name).unwrap_or_else(|| {
+            let mut names = found_missing.lock().unwrap_or_else(PoisonError::into_inner);
+            names.insert(name.to_string());
+            unresolved_symbol as *const u8
+        }))
+    }));
+    Ok((builder, missing))
+}
+
+/// ชื่อที่โค้ดเรียกแต่หาไม่เจอ เก็บระหว่าง link เพราะ `cranelift-jit` จะ panic ถ้าตอบว่าไม่มี (`BUG-068`)
+type Missing = Arc<Mutex<BTreeSet<String>>>;
+
+/// ที่อยู่แทนของชื่อที่หาไม่เจอ; [`finalize`] คืน error ก่อนที่จะมีใครเรียก
+extern "C" fn unresolved_symbol() {
+    std::process::abort();
+}
+
+/// หาฟังก์ชัน C ในไลบรารีที่โปรเซสนี้โหลดอยู่
+fn find_c_symbol(name: &str) -> Option<*const u8> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: `name` จบด้วย NUL และมีชีวิตตลอดการเรียก ส่วน `dlsym` แค่ค้นตาราง ไม่เรียกฟังก์ชันที่พบ
+    let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    (!found.is_null()).then_some(found.cast::<u8>().cast_const())
+}
+
+/// link โค้ดในหน่วยความจำ แล้วคืน `E0402` เหมือน `vex build` เมื่อเรียกฟังก์ชัน C ที่ไม่มีอยู่
+fn finalize(
+    module: &mut JITModule,
+    ir: &IrModule<Verified>,
+    missing: &Missing,
+) -> Result<(), Box<Diagnostic>> {
+    module.finalize_definitions().map_err(|e| Diagnostic {
+        code: "E0401",
+        kind: "jit_finalize_failed",
+        severity: Severity::Error,
+        span: Some(ir.span().clone()),
+        message_en: format!("failed to finalize JIT code: {e}"),
+        message_th: format!("finalize โค้ด JIT ไม่สำเร็จ: {e}"),
+        suggested_edits: Vec::new(),
+    })?;
+    let missing = missing.lock().unwrap_or_else(PoisonError::into_inner);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let declared = ir.externs().iter().find(|ext| missing.contains(&ext.name));
+    let names: Vec<String> = missing.iter().map(|name| format!("`{name}`")).collect();
+    let names = names.join(", ");
+    Err(Box::new(Diagnostic {
+        code: "E0402",
+        kind: "unresolved_extern",
+        severity: Severity::Error,
+        span: Some(declared.map_or_else(|| ir.span().clone(), |ext| ext.span.clone())),
+        message_en: format!(
+            "C function not found: {names} (only libraries already loaded by `vex`, such as libc, are available)"
+        ),
+        message_th: format!("ไม่พบฟังก์ชัน C: {names} (เรียกได้เฉพาะไลบรารีที่ `vex` โหลดไว้แล้ว เช่น libc)"),
+        suggested_edits: Vec::new(),
+    }))
 }
 
 /// คอมไพล์และรันฟังก์ชันเทสต์ `fn_name` (`func Test*(inout t testing.T)`) 1 ครั้งผ่าน `cranelift-jit`
@@ -240,7 +304,7 @@ pub(crate) fn run_jit_test_fn_with_trace(
     let test_ir_id = test_fn.id;
     let test_ret = test_fn.ret;
 
-    let builder = new_jit_builder(ir)?;
+    let (builder, missing) = new_jit_builder(ir)?;
     let mut module = JITModule::new(builder);
     let func_ids = lower_module(&mut module, ir, true, |_, _, _| {})?;
     let Some(&test_cl_id) = func_ids.get(&test_ir_id) else {
@@ -254,15 +318,7 @@ pub(crate) fn run_jit_test_fn_with_trace(
     let entry_cl_id =
         define_test_entry_wrapper(&mut module, "__vex_test_entry", test_cl_id, test_ret, ir)?;
 
-    module.finalize_definitions().map_err(|e| Diagnostic {
-        code: "E0401",
-        kind: "jit_finalize_failed",
-        severity: Severity::Error,
-        span: Some(ir.span().clone()),
-        message_en: format!("failed to finalize JIT code: {e}"),
-        message_th: format!("finalize โค้ด JIT ไม่สำเร็จ: {e}"),
-        suggested_edits: Vec::new(),
-    })?;
+    finalize(&mut module, ir, &missing)?;
 
     let code_ptr = module.get_finalized_function(entry_cl_id);
     runtime::begin_run(trace_arena, true);
@@ -325,7 +381,7 @@ fn build_jit_module(ir: &IrModule<Verified>) -> Result<(JITModule, ClFuncId), Bo
     let main_ret = main_fn.ret;
     let main_ir_id = main_fn.id;
 
-    let builder = new_jit_builder(ir)?;
+    let (builder, missing) = new_jit_builder(ir)?;
 
     let mut module = JITModule::new(builder);
     let func_ids = lower_module(&mut module, ir, true, |_, _, _| {})?;
@@ -346,15 +402,7 @@ fn build_jit_module(ir: &IrModule<Verified>) -> Result<(JITModule, ClFuncId), Bo
         ir,
     )?;
 
-    module.finalize_definitions().map_err(|e| Diagnostic {
-        code: "E0401",
-        kind: "jit_finalize_failed",
-        severity: Severity::Error,
-        span: Some(ir.span().clone()),
-        message_en: format!("failed to finalize JIT code: {e}"),
-        message_th: format!("finalize โค้ด JIT ไม่สำเร็จ: {e}"),
-        suggested_edits: Vec::new(),
-    })?;
+    finalize(&mut module, ir, &missing)?;
 
     Ok((module, entry_cl_id))
 }
