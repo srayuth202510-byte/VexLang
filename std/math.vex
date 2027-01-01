@@ -115,3 +115,298 @@ pub func round(x f64) f64 {
     if whole - x >= 0.5 { return whole - 1.0 }
     return whole
 }
+
+// `exp`, `log`, `sin` และ `cos` ใช้วิธีของ fdlibm ผิดไม่เกิน 1 หลักท้าย และได้ผลเดียวกันทุกเครื่อง (`D-055`)
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+// Developed at SunSoft, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
+
+// `x * 2^n` ที่ปัดเศษครั้งเดียว โดย `x` อยู่ระหว่าง 0.5 ถึง 2
+func scale(x f64, n i64) f64 {
+    var y = x
+    var left = n
+    for left >= 60 {
+        y *= 1152921504606846976.0
+        left -= 60
+    }
+    for left <= -60 {
+        y *= 0.0000000000000000008673617379884035
+        left += 60
+    }
+    if left < 0 { return y / f64(u64(1) << u64(-left)) }
+    return y * f64(u64(1) << u64(left))
+}
+
+pub func exp(x f64) f64 {
+    if x != x { return x }
+    if x > 709.782712893384 { return x * 89884656743115795386465259539451236680898848947115328636715040578866337902750481566354238661203768010560056939935696678829394884407208311246423715319737062188883946712432742638151109800623047059726541476042502884419075341171231440736956555270413618581675255342293149119973622969239858152417678164812112068608.0 }
+    if x < -745.1332191019412 { return 0.0 }
+    // สูตรข้างล่างได้หลักท้ายต่างจากค่า e ที่ทุกภาษาใช้
+    if x == 1.0 { return 2.718281828459045 }
+    // x = n * ln2 + r โดย |r| <= ln2 / 2
+    n := f64_floor(x * 1.4426950408889634 + 0.5)
+    high := x - n * 0.6931471803691238
+    low := n * 0.00000000019082149292705877
+    r := high - low
+    t := r * r
+    c := r - t * (0.16666666666666602 + t * (-0.0027777777777015593 + t * (0.00006613756321437934 + t * (-0.0000016533902205465252 + t * 0.000000041381367970572385))))
+    return scale(1.0 - ((low - (r * c) / (2.0 - c)) - high), i64(n))
+}
+
+pub func log(x f64) f64 {
+    if x != x { return x }
+    if x < 0.0 { return (x - x) / (x - x) }
+    if x == 0.0 { return -1.0 / (x * x) }
+    if x - x != 0.0 { return x }
+    // x = y * 2^n โดย y อยู่ระหว่าง sqrt(0.5) ถึง sqrt(2)
+    var y = x
+    var n f64 = 0.0
+    for y >= 4294967296.0 {
+        y *= 0.00000000023283064365386963
+        n += 32.0
+    }
+    for y < 0.00000000023283064365386963 {
+        y *= 4294967296.0
+        n -= 32.0
+    }
+    if y >= 2.0 {
+        if y >= 65536.0 {
+            y *= 0.0000152587890625
+            n += 16.0
+        }
+        if y >= 256.0 {
+            y *= 0.00390625
+            n += 8.0
+        }
+        if y >= 16.0 {
+            y *= 0.0625
+            n += 4.0
+        }
+        if y >= 4.0 {
+            y *= 0.25
+            n += 2.0
+        }
+        if y >= 2.0 {
+            y *= 0.5
+            n += 1.0
+        }
+    } else if y < 0.5 {
+        if y < 0.0000152587890625 {
+            y *= 65536.0
+            n -= 16.0
+        }
+        if y < 0.00390625 {
+            y *= 256.0
+            n -= 8.0
+        }
+        if y < 0.0625 {
+            y *= 16.0
+            n -= 4.0
+        }
+        if y < 0.25 {
+            y *= 4.0
+            n -= 2.0
+        }
+        if y < 0.5 {
+            y *= 2.0
+            n -= 1.0
+        }
+    }
+    if y > 1.4142135623730951 {
+        y *= 0.5
+        n += 1.0
+    } else if y < 0.7071067811865476 {
+        y *= 2.0
+        n -= 1.0
+    }
+    f := y - 1.0
+    s := f / (2.0 + f)
+    z := s * s
+    w := z * z
+    even := w * (0.3999999999940942 + w * (0.22222198432149784 + w * 0.15313837699209373))
+    odd := z * (0.6666666666666735 + w * (0.2857142874366239 + w * (0.1818357216161805 + w * 0.14798198605116586)))
+    half := 0.5 * f * f
+    return n * 0.6931471803691238 - ((half - (s * (half + odd + even) + n * 0.00000000019082149292705877)) - f)
+}
+
+// มุมที่ลดเหลือ |high| <= pi/4 กับจำนวนครั้งของ pi/2 ที่ตัดออก; `low` คือส่วนที่ `high` เก็บไม่พอ
+type Angle struct {
+    quarter u64
+    high f64
+    low f64
+}
+
+func reduce(x f64) Angle {
+    if x >= -0.7853981633974483 && x <= 0.7853981633974483 {
+        return Angle { quarter: 0, high: x, low: 0.0 }
+    }
+    if x <= -1647099.0 {
+        a := reduce_large(-x)
+        return Angle { quarter: (4 - a.quarter) & 3, high: -a.high, low: -a.low }
+    }
+    if x >= 1647099.0 { return reduce_large(x) }
+    // pi/2 แบ่งเป็นท่อนละ 33 บิต `n * ท่อน` จึงไม่ถูกปัดเศษ
+    n := f64_floor(x * 0.6366197723675814 + 0.5)
+    first := x - n * 1.5707963267341256
+    part2 := n * 0.00000000006077100506303966
+    second := first - part2
+    lost2 := (first - second) - part2
+    part3 := n * 0.0000000000000000000020222662487111665
+    third := second - part3
+    back := third - second
+    lost3 := (second - (third - back)) - (part3 + back)
+    rest := (lost2 + lost3) - n * 0.000000000000000000000000000000084784276603689
+    high := third + rest
+    return Angle { quarter: u64(i64(n) + 4398046511104) & 3, high: high, low: (third - high) + rest }
+}
+
+// 2/pi ท่อนละ 64 บิต ท่อนที่ 0 คือส่วนจำนวนเต็ม
+func two_over_pi(i u64) u64 {
+    if i == 0 { return 0 }
+    if i == 1 { return 11743562013128004905 }
+    if i == 2 { return 18169587780923219392 }
+    if i == 3 { return 15808362127397457985 }
+    if i == 4 { return 18325537948574664033 }
+    if i == 5 { return 13196794004601950944 }
+    if i == 6 { return 452944820249399836 }
+    if i == 7 { return 18311050168422213438 }
+    if i == 8 { return 16754012890938950788 }
+    if i == 9 { return 16833452818741296705 }
+    if i == 10 { return 4148332274289687028 }
+    if i == 11 { return 11278244420634880059 }
+    if i == 12 { return 2303758334597371919 }
+    if i == 13 { return 17235013589178936607 }
+    if i == 14 { return 7869616827067468215 }
+    if i == 15 { return 5712322887342352941 }
+    if i == 16 { return 8441921394348257659 }
+    if i == 17 { return 4397547296490951402 }
+    if i == 18 { return 7780917995555872008 }
+    return 6197850593633725355
+}
+
+// 64 บิตของ 2/pi ตั้งแต่บิตที่ `at`
+func two_over_pi_bits(at u64) u64 {
+    shift := at % 64
+    word := two_over_pi(at / 64)
+    if shift == 0 { return word }
+    return (word << shift) | (two_over_pi(at / 64 + 1) >> (64 - shift))
+}
+
+// วิธีของ Payne-Hanek: คูณด้วยเฉพาะบิตของ 2/pi ที่มีผลต่อมุม จึงแม่นแม้ `x` ใหญ่มาก
+func reduce_large(x f64) Angle {
+    // x = m * 2^power โดย m เป็นจำนวนเต็ม 53 บิต
+    var m = x
+    var power u64 = 64
+    for m >= 38685626227668133590597632.0 {
+        m *= 0.00000000023283064365386963
+        power += 32
+    }
+    for m >= 9007199254740992.0 {
+        m *= 0.5
+        power += 1
+    }
+    for m < 4503599627370496.0 {
+        m *= 2.0
+        power -= 1
+    }
+    // บิตก่อนหน้านี้คูณแล้วได้จำนวนเต็มเท่าของ 4 รอบ จึงข้ามได้
+    at := power - 2
+    var t2 = two_over_pi_bits(at)
+    var t1 = two_over_pi_bits(at + 64)
+    var t0 = two_over_pi_bits(at + 128)
+    mask := u64(4294967295)
+    whole := u64(m)
+    m0 := whole & mask
+    m1 := whole >> 32
+    // ผลคูณ 192 บิตล่าง ทีละ 32 บิต
+    var p2 u64 = 0
+    var p1 u64 = 0
+    var p0 u64 = 0
+    var carry u64 = 0
+    var before u64 = 0
+    for var i = 0; i < 6; i += 1 {
+        digit := t0 & mask
+        a := m0 * digit + carry
+        b := m1 * before + (a & mask)
+        carry = (a >> 32) + (b >> 32)
+        before = digit
+        t0 = (t0 >> 32) | ((t1 & mask) << 32)
+        t1 = (t1 >> 32) | ((t2 & mask) << 32)
+        t2 = t2 >> 32
+        p0 = (p0 >> 32) | ((p1 & mask) << 32)
+        p1 = (p1 >> 32) | ((p2 & mask) << 32)
+        p2 = (p2 >> 32) | ((b & mask) << 32)
+    }
+    var quarter = p2 >> 62
+    var f1 = (p2 << 2) | (p1 >> 62)
+    var f0 = (p1 << 2) | (p0 >> 62)
+    // เกินครึ่งให้นับเป็นอีก pi/2 แล้ววัดย้อนกลับ
+    negative := f1 >> 63 == 1
+    if negative {
+        quarter = (quarter + 1) & 3
+        f1 = f1 ^ 18446744073709551615
+        f0 = f0 ^ 18446744073709551615
+    }
+    var unit f64 = 0.00000000000000011102230246251565
+    for f1 >> 63 == 0 {
+        f1 = (f1 << 1) | (f0 >> 63)
+        f0 = f0 << 1
+        unit *= 0.5
+    }
+    if negative { unit = -unit }
+    high := f64(f1 >> 11) * unit
+    low := f64(((f1 & 2047) << 42) | (f0 >> 22)) * unit * 0.00000000000000011102230246251565
+    // คูณ pi/2 โดยแยกครึ่งบิตเพื่อเก็บส่วนที่ปัดทิ้ง
+    cut := high * 134217729.0
+    top := cut - (cut - high)
+    tail := high - top
+    product := high * 1.5707963267948966
+    lost := ((top * 1.5707963407039642 - product) + top * -0.000000013909067675399456 + tail * 1.5707963407039642) + tail * -0.000000013909067675399456
+    rest := lost + (high * 0.00000000000000006123233995736766 + low * 1.5707963267948966)
+    angle := product + rest
+    return Angle { quarter: quarter, high: angle, low: (product - angle) + rest }
+}
+
+func sin_part(x f64, low f64) f64 {
+    z := x * x
+    v := z * x
+    r := 0.00833333333332249 + z * (-0.0001984126982985795 + z * (0.0000027557313707070068 + z * (-0.000000025050760253406863 + z * 0.000000000158969099521155)))
+    return x - ((z * (0.5 * low - v * r) - low) - v * -0.16666666666666632)
+}
+
+func cos_part(x f64, low f64) f64 {
+    z := x * x
+    w := z * z
+    r := z * (0.0416666666666666 + z * (-0.001388888888887411 + z * 0.00002480158728947673)) + w * w * (-0.00000027557314351390663 + z * (0.000000002087572321298175 + z * -0.000000000011359647557788195))
+    half := 0.5 * z
+    near := 1.0 - half
+    return near + (((1.0 - near) - half) + (z * r - x * low))
+}
+
+// `x` เป็นเรเดียน
+pub func sin(x f64) f64 {
+    if x - x != 0.0 { return x - x }
+    // เล็กจน `sin(x)` ปัดได้ `x` เอง และรักษา `-0.0`
+    if x > 0.000000007450 || x < -0.000000007450 {
+        a := reduce(x)
+        if a.quarter == 0 { return sin_part(a.high, a.low) }
+        if a.quarter == 1 { return cos_part(a.high, a.low) }
+        if a.quarter == 2 { return -sin_part(a.high, a.low) }
+        return -cos_part(a.high, a.low)
+    }
+    return x
+}
+
+// `x` เป็นเรเดียน
+pub func cos(x f64) f64 {
+    if x - x != 0.0 { return x - x }
+    a := reduce(x)
+    if a.quarter == 0 { return cos_part(a.high, a.low) }
+    if a.quarter == 1 { return -sin_part(a.high, a.low) }
+    if a.quarter == 2 { return -cos_part(a.high, a.low) }
+    return sin_part(a.high, a.low)
+}

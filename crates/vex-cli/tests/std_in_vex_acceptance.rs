@@ -483,3 +483,151 @@ fn rounding_uses_the_cpu_instruction_in_release() {
         assert!(code.windows(3).any(is_round), "{name}");
     }
 }
+
+/// ชนิดที่ `std` รับไม่ได้ต้องรายงานที่บรรทัดของผู้ใช้ จุดเรียกละหนึ่งรายการ
+#[test]
+fn std_type_errors_point_at_the_user_call() {
+    let dir = TempDir::new("error_location");
+    dir.write(
+        "main.vex",
+        "package main
+use std/math
+use std/slices
+type P struct { k i64 }
+func size[T](x T) T { return math.abs(x) }
+func flip[T](x T) T { return -x }
+func main() {
+    _ = math.abs(u8(3))
+    _ = math.abs(u8(4))
+    _ = size(u16(5))
+    _ = flip(u8(6))
+    _ = math.abs(7)
+    @arena(1KB) {
+        var a []P = arena_alloc(3)
+        slices.sort(inout a)
+    }
+}
+",
+    );
+    let out = dir.vex(&["check", "--lang=en", "main.vex"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let shown = text(&out.stderr);
+    let mut places: Vec<&str> = shown
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("--> "))
+        .filter_map(|l| l.split(" (").next())
+        .collect();
+    places.sort_unstable();
+    assert_eq!(
+        places,
+        [
+            "main.vex:15:9",
+            "main.vex:5:30",
+            "main.vex:6:30",
+            "main.vex:8:9",
+            "main.vex:9:9"
+        ],
+        "{shown}"
+    );
+    assert!(
+        shown.contains(
+            "error[E0202]: `math.abs` cannot be used with `u8`: unary `-` requires signed integer or float, found `u8`"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("`slices.sort` cannot be used with `P`: "),
+        "{shown}"
+    );
+
+    // กฎ ownership ตรวจทีหลังชนิด จึงต้องย้ายตำแหน่งแยกกัน
+    dir.write(
+        "main.vex",
+        "package main
+use std/slices
+func main() {
+    @arena(1KB) {
+        var a []Vec[i64] = arena_alloc(2)
+        slices.reverse(inout a)
+    }
+}
+",
+    );
+    let out = dir.vex(&["check", "--lang=en", "main.vex"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let shown = text(&out.stderr);
+    assert_eq!(shown.matches("-->").count(), 1, "{shown}");
+    assert!(shown.contains("--> main.vex:6:9"), "{shown}");
+    assert!(
+        shown.contains("error[E0204]: `slices.reverse` cannot be used with `Vec[i64]`: "),
+        "{shown}"
+    );
+}
+
+/// `exp`, `log`, `sin`, `cos` ต่างจากค่าจริงไม่เกิน 1 หลักท้าย และ dev กับ `--release` ตรงกันทุก bit
+///
+/// ค่าของ Rust มาจาก libm ของเครื่องซึ่งคลาดได้เองเล็กน้อย จึงยอมให้ต่างกัน 1 หลักท้าย
+#[test]
+fn transcendental_math_is_close_to_rust_and_same_in_release() {
+    let dir = TempDir::new("math_waves");
+    let mut angles = vec![
+        std::f64::consts::FRAC_PI_4,
+        1_647_098.999_999_999_8,
+        1_647_099.0,
+        -1_647_099.0,
+        1e22,
+        f64::MAX,
+        // ค่า `f64` ที่ใกล้จำนวนเท่าของ pi/2 มากที่สุด
+        6_381_956_970_095_103.0 * 2f64.powi(797),
+    ];
+    let mut powers = vec![1.0, 709.78, -708.5, -740.0, -745.1, 0.346_573_59];
+    let mut sizes = vec![
+        5e-324,
+        1e-310,
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        0.999_999_999_999_999_9,
+    ];
+    let mut state: u64 = 11;
+    for i in 0..60_i32 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let unit = (state >> 11) as f64 / 2f64.powi(53);
+        angles.push((unit - 0.5) * 2f64.powi(i));
+        angles.push(f64::from(i) * std::f64::consts::FRAC_PI_2);
+        powers.push((unit - 0.5) * 1400.0);
+        sizes.push((unit + 0.5) * 2f64.powi(i * 30 - 900));
+        sizes.push(0.5 + unit * 1.5);
+    }
+    let mut calls = String::new();
+    let mut want = Vec::new();
+    let mut add = |name: &str, x: f64, y: f64| {
+        calls += &format!("io.println(math.{name}({x:.1100}))\n");
+        want.push((format!("{name}({x:?})"), y));
+    };
+    for x in angles {
+        add("sin", x, x.sin());
+        add("cos", x, x.cos());
+    }
+    for x in powers {
+        add("exp", x, x.exp());
+    }
+    for x in sizes {
+        add("log", x, x.ln());
+    }
+    dir.write(
+        "main.vex",
+        &format!("package main\nuse std/io\nuse std/math\nfunc main() {{\n{calls}}}\n"),
+    );
+    let dev = dir.vex(&["run", "--lang=en", "main.vex"]);
+    assert!(dev.status.success(), "{dev:?}");
+    let shown = text(&dev.stdout);
+    assert_eq!(shown.lines().count(), want.len());
+    for (line, (call, y)) in shown.lines().zip(&want) {
+        let got: f64 = must(line.parse(), "parse result");
+        let apart = got.to_bits().abs_diff(y.to_bits());
+        assert!(apart <= 1, "{call}: got {got:?}, want {y:?}");
+    }
+    dir.check_both(&shown);
+}

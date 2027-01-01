@@ -70,7 +70,7 @@ func main() Result[void, str] {
 Use the standard library before writing your own version. It is tested and already fast.
 
 - `std/slices`: `sort(inout a)`, `binary_search(a, x)`, `min(a)`, `max(a)`, `contains(a, x)`, `reverse(inout a)`. `sort` works in place, smallest first, and does not keep the order of equal values. `sort`, `binary_search`, `min` and `max` take numbers only. One NaN can leave a whole float slice unsorted, without an error: remove NaN (`x != x`) first.
-- `std/math`: `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)`, `abs(x)` (one number type, `abs` signed only); `gcd(a, b)`, `isqrt(n)` on `u64`; `pow(base i64, exp u32)` returns a `Result`; `sqrt`, `floor`, `ceil`, `trunc`, `round` (halves away from zero), `is_nan`, `is_inf`, `pi()` on `f64`. No `sin`, `exp` or `log` yet. Do not call C `sqrt`: `vex` does not link libm.
+- `std/math`: `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)`, `abs(x)` (one number type, `abs` signed only); `gcd(a, b)`, `isqrt(n)` on `u64`; `pow(base i64, exp u32)` returns a `Result`; `sqrt`, `floor`, `ceil`, `trunc`, `round` (halves away from zero), `is_nan`, `is_inf`, `pi()` on `f64`. `sin`, `cos` (radians), `exp`, `log` (natural) on `f64`, same digits on every machine. Do not call C `sqrt`: `vex` does not link libm.
 - `std/strings`: `find(s, part)`, `contains(s, part)`, `starts_with(s, part)`, `ends_with(s, part)`, `trim(s)`, `split(s, sep, inout out)`, `parse_i64(s)`. Offsets are bytes and nothing is copied. `split` appends to a `Vec[str]` and returns the number of pieces. `parse_i64` rejects spaces, so `trim` first.
 - `find`, `binary_search`, `min`, `max`, `split` and `parse_i64` return a `Result` with a fixed message. There is no `-1`.
 

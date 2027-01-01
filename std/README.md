@@ -11,7 +11,7 @@
 | I/O | `use std/io` | — | `print(str)`, `println(str)`, `eprint(str)`, `read_line() Result[str, str]` |
 | Collections | `use std/collections` | — | `Vec[T]` (`vec_new(cap)`, `push`, `get`, `len`), `Map[K, V]` (`map_new(cap)`, `insert`, `get`, `len`) |
 | Slices | `use std/slices` | — | `sort(inout []T)`, `binary_search([]T, T) Result[usize, str]`, `min([]T) Result[T, str]`, `max([]T) Result[T, str]`, `contains([]T, T) bool`, `reverse(inout []T)` |
-| Math | `use std/math` | — | `min(T, T) T`, `max(T, T) T`, `clamp(T, T, T) T`, `abs(T) T`, `gcd(u64, u64) u64`, `isqrt(u64) u64`, `pow(i64, u32) Result[i64, str]`, `sqrt`/`floor`/`ceil`/`trunc`/`round` `(f64) f64`, `is_nan(f64) bool`, `is_inf(f64) bool`, `pi() f64` |
+| Math | `use std/math` | — | `min(T, T) T`, `max(T, T) T`, `clamp(T, T, T) T`, `abs(T) T`, `gcd(u64, u64) u64`, `isqrt(u64) u64`, `pow(i64, u32) Result[i64, str]`, `sqrt`/`floor`/`ceil`/`trunc`/`round` `(f64) f64`, `sin`/`cos`/`exp`/`log` `(f64) f64`, `is_nan(f64) bool`, `is_inf(f64) bool`, `pi() f64` |
 | Strings | `use std/strings` | — | `find(str, str) Result[usize, str]`, `contains(str, str) bool`, `starts_with(str, str) bool`, `ends_with(str, str) bool`, `trim(str) str`, `split(str, str, inout Vec[str]) Result[usize, str]`, `parse_i64(str) Result[i64, str]` |
 | Testing | `use std/testing` | — | `testing.T` (`Fail(str)`, `Assert(bool, str)`, `eq(a, b)`, `must(Result[T, E]) T`) |
 | OS | `use std/os` | `os` (`E0242`) | `args() []str`, `getenv(str) Result[str, str]`, `exit(i32)` |

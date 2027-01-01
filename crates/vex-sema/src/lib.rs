@@ -6,6 +6,7 @@
 mod modules;
 mod ownership;
 mod provenance;
+mod std_errors;
 mod transform;
 mod types;
 
@@ -35,6 +36,7 @@ pub type OwnedAst = TypedAst;
 pub(crate) struct TypeCheckedAst {
     pub(crate) ast: Ast<Unchecked>,
     pub(crate) program: CheckedProgram,
+    pub(crate) std_errors: std_errors::StdErrors,
 }
 
 /// AST ที่ผ่านการตรวจจาก `vex-sema` แล้วเท่านั้น
@@ -177,6 +179,7 @@ fn typecheck(
         Ok(TypeCheckedAst {
             ast: concrete_ast,
             program,
+            std_errors: checker.std_errors,
         })
     } else {
         dedupe_diagnostics(&mut checker.diagnostics);
@@ -210,6 +213,7 @@ struct Checker {
     /// specialization ที่รอตรวจ body (deterministic queue)
     pending_funcs: BTreeMap<String, FuncDecl>,
     pending_order: VecDeque<String>,
+    std_errors: std_errors::StdErrors,
     /// กัน instantiation recursion ไม่สิ้นสุด
     instantiating_types: BTreeSet<String>,
     /// จำนวนชนิดหรือฟังก์ชันที่สร้างจาก generic แต่ละตัว
@@ -246,6 +250,7 @@ impl Checker {
             generic_type_args: BTreeMap::new(),
             pending_funcs: BTreeMap::new(),
             pending_order: VecDeque::new(),
+            std_errors: std_errors::StdErrors::default(),
             instantiating_types: BTreeSet::new(),
             generic_instances: BTreeMap::new(),
             rewrites: transform::Rewrites::new(),
@@ -1415,7 +1420,10 @@ impl Checker {
         while let Some(name) = self.pending_order.pop_front() {
             if let Some(func) = self.pending_funcs.remove(&name) {
                 self.rewrites.clear();
+                let reported = self.diagnostics.len();
+                self.std_errors.enter(&func);
                 self.check_func_body(&func);
+                self.std_errors.leave(&mut self.diagnostics, reported);
                 let rewritten = transform::apply_rewrites(func, &self.rewrites);
                 let final_func = if self.options.profile == BuildProfile::Dev {
                     transform::inject_contracts(&rewritten)
@@ -1425,6 +1433,7 @@ impl Checker {
                 out.push(TopDecl::Func(final_func));
             }
         }
+        self.std_errors.report(&mut self.diagnostics);
         out
     }
 
@@ -3913,6 +3922,7 @@ impl Checker {
             self.pending_order.push_back(mangled.clone());
             self.pending_funcs.insert(mangled.clone(), spec);
         }
+        self.std_errors.record_call(&template, &mangled, span);
         let sig = self.functions.get(&mangled)?.clone();
         self.rewrites.calls.push((span.clone(), mangled));
         Some(sig.ret)

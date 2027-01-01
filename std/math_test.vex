@@ -83,3 +83,30 @@ func TestSqrtAndConstants(inout t testing.T) {
     t.Assert(math.is_inf(-div(1.0, 0.0)) && !math.is_inf(1.0) && !math.is_inf(div(0.0, 0.0)), "is_inf")
     t.Assert(math.pi() == 3.141592653589793, "pi")
 }
+
+func close(got f64, want f64) bool {
+    return math.abs(got - want) <= math.abs(want) * 0.0000000000000003
+}
+
+func TestExpAndLog(inout t testing.T) {
+    inf := div(1.0, 0.0)
+    t.Assert(math.exp(0.0) == 1.0 && math.exp(1.0) == 2.718281828459045, "exp of 0 and 1")
+    t.Assert(close(math.exp(-20.0), 0.0000000020611536224385579), "exp(-20)")
+    t.Assert(math.exp(710.0) == inf && math.exp(inf) == inf && math.exp(-746.0) == 0.0 && math.exp(-inf) == 0.0, "exp limits")
+    t.Assert(math.exp(709.782712893384) < inf && math.exp(-745.0) > 0.0, "exp stays in range at the edge")
+    t.Assert(math.is_nan(math.exp(div(0.0, 0.0))), "exp of NaN")
+    t.Assert(math.log(1.0) == 0.0 && math.log(2.0) == 0.6931471805599453, "log of 1 and 2")
+    t.Assert(close(math.log(math.exp(-745.0)), -744.4400719213812), "log of the smallest number")
+    t.Assert(math.log(0.0) == -inf && math.log(-div(0.0, 1.0)) == -inf && math.log(inf) == inf, "log limits")
+    t.Assert(math.is_nan(math.log(-1.0)) && math.is_nan(math.log(-inf)), "log of negatives")
+}
+
+func TestSinAndCos(inout t testing.T) {
+    inf := div(1.0, 0.0)
+    t.Assert(math.sin(0.0) == 0.0 && is_minus_zero(math.sin(-div(0.0, 1.0))) && math.cos(0.0) == 1.0, "zero")
+    t.Assert(close(math.sin(1.0), 0.8414709848078965) && close(math.cos(1.0), 0.5403023058681398), "one")
+    t.Assert(close(math.sin(math.pi()), 0.00000000000000012246467991473532), "sin(pi) keeps every digit")
+    t.Assert(close(math.sin(10000000000000000000000.0), -0.8522008497671888), "very large angle")
+    t.Assert(close(math.cos(-5000000.0), -0.21532488687824783), "negative angle")
+    t.Assert(math.is_nan(math.sin(inf)) && math.is_nan(math.cos(-inf)) && math.is_nan(math.sin(inf - inf)), "not finite")
+}

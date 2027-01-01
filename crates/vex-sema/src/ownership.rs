@@ -226,7 +226,7 @@ struct LoopFrame {
 }
 
 /// ตัวตรวจ ownership และ exclusivity ระดับทั้งโมดูล (Stage 2 ของ `vex-sema`)
-pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<Diagnostic>> {
+pub(crate) fn verify_ownership(mut checked: TypeCheckedAst) -> Result<TypedAst, Vec<Diagnostic>> {
     let mut verifier = OwnershipVerifier {
         functions: checked.program.functions().clone(),
         structs: checked.program.structs().clone(),
@@ -265,7 +265,14 @@ pub(crate) fn verify_ownership(checked: TypeCheckedAst) -> Result<TypedAst, Vec<
             _ => None,
         })
         .collect();
-    let mut diagnostics = verifier.check_all(&funcs);
+    let mut diagnostics = Vec::new();
+    for (func, found) in funcs.iter().zip(verifier.check_all(&funcs)) {
+        let reported = diagnostics.len();
+        diagnostics.extend(found);
+        checked.std_errors.enter(func);
+        checked.std_errors.leave(&mut diagnostics, reported);
+    }
+    checked.std_errors.report(&mut diagnostics);
 
     if diagnostics.is_empty() {
         Ok(TypedAst {

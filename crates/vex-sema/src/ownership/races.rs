@@ -228,7 +228,7 @@ impl Races {
 
 impl OwnershipVerifier {
     /// ตรวจทุกฟังก์ชัน คืน diagnostics ตามลำดับในไฟล์
-    pub(super) fn check_all(&mut self, funcs: &[&FuncDecl]) -> Vec<Diagnostic> {
+    pub(super) fn check_all(&mut self, funcs: &[&FuncDecl]) -> Vec<Vec<Diagnostic>> {
         let mut found = Vec::with_capacity(funcs.len());
         let mut first_region = Vec::with_capacity(funcs.len());
         for func in funcs {
@@ -270,7 +270,7 @@ impl OwnershipVerifier {
                 }
             }
         }
-        found.into_iter().flatten().collect()
+        found
     }
 
     /// ลำดับที่ฟังก์ชันซึ่งถูกเรียกมาก่อนผู้เรียก (ยกเว้นกลุ่มที่เรียกกันเอง)
