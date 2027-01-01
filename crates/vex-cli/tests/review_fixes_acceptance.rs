@@ -837,3 +837,167 @@ fn function_with_many_blocks_checks_quickly() {
     assert!(out.status.success(), "{took:?} {out:?}");
     assert!(took.as_secs() < 8, "{took:?}");
 }
+
+/// `BUG-061`: generic ที่โตผ่าน pointer หรือแตกหลายกิ่งได้ error โดยไม่ค้าง
+#[test]
+fn endless_generic_through_pointers_or_branches_is_an_error() {
+    let types = |body: &str| {
+        format!("package main\n{body}\nfunc g(a *const A[i64]) {{ }}\nfunc main() {{ }}\n")
+    };
+    let funcs = |body: &str| {
+        format!(
+            "package main\ntype P[T] struct {{ v T }}\ntype Q[T] struct {{ v T }}\nfunc f[T](x T) i64 {{\n{body}\n}}\nfunc main() {{ _ = f(1) }}\n"
+        )
+    };
+    let deep = format!(
+        "package main\ntype A[T] struct {{ v T }}\nfunc g(a A[{}i64]) {{ }}\nfunc main() {{ }}\n",
+        "*const ".repeat(40)
+    );
+    let many: String = (0..300)
+        .map(|i| format!("type S{i} struct {{ v i64 }}\nfunc h{i}(a A[S{i}]) {{ }}\n"))
+        .collect();
+    check_cases(
+        "endless_pointer",
+        &[
+            ("function", funcs("return f(&x)"), "E0202"),
+            (
+                "const field",
+                types("type A[T] struct { p *const A[*const T] }"),
+                "E0202",
+            ),
+            (
+                "mut field",
+                types("type A[T] struct { p *mut A[*mut T] }"),
+                "E0202",
+            ),
+            (
+                "two fields",
+                types("type A[T] struct { p *const A[Vec[T]]\n q *const A[[]T] }"),
+                "E0202",
+            ),
+            (
+                "two calls",
+                funcs("_ = f(P[T] { v: x })\nreturn f(Q[T] { v: x })"),
+                "E0202",
+            ),
+            ("deep but finite", deep, ""),
+            (
+                "many but finite",
+                format!("package main\ntype A[T] struct {{ v T }}\n{many}func main() {{ }}\n"),
+                "",
+            ),
+        ],
+    );
+}
+
+/// `BUG-062`: enum ที่ฝังตัวเองเป็นค่ามีขนาดไม่สิ้นสุด เหมือน struct
+#[test]
+fn recursive_value_enum_is_an_error() {
+    let case = |types: &str| format!("package main\n{types}\nfunc main() {{ }}\n");
+    let boxed = "type B[T] struct { v T }\n";
+    let option = "type O[T] enum { None\n Some(T) }\n";
+    check_cases(
+        "recursive_enum",
+        &[
+            ("itself", case("type E enum { V(E) }"), "E0202"),
+            (
+                "with a base case",
+                case("type E enum { None\n V(i64, E) }"),
+                "E0202",
+            ),
+            (
+                "through a struct",
+                case("type S struct { e E }\ntype E enum { None\n V(S) }"),
+                "E0202",
+            ),
+            (
+                "through a result",
+                case("type E enum { None\n V(Result[E, str]) }"),
+                "E0202",
+            ),
+            (
+                "through a generic struct",
+                case(&format!("{boxed}type E enum {{ None\n V(B[E]) }}")),
+                "E0202",
+            ),
+            (
+                "struct through a generic enum",
+                case(&format!("{option}type S struct {{ next O[S] }}")),
+                "E0202",
+            ),
+            ("pointer", case("type E enum { None\n V(*const E) }"), ""),
+            ("slice", case("type E enum { None\n V([]E) }"), ""),
+            ("vec", case("type E enum { None\n V(Vec[E]) }"), ""),
+            (
+                "shared",
+                case("type L enum { X\n Y }\ntype E enum { V(L, L)\n W(L) }"),
+                "",
+            ),
+        ],
+    );
+}
+
+/// `BUG-063`: โมดูลที่หาแบบ relative ต้องอยู่ในโปรเจกต์ ไม่ว่ามี `vex.toml` หรือไม่
+#[cfg(unix)]
+#[test]
+fn relative_imports_must_stay_inside_the_project() {
+    let dir = TempDir::new("import_link");
+    must(
+        std::fs::create_dir_all(dir.0.join("proj/lib")),
+        "create dir",
+    );
+    must(
+        std::fs::create_dir_all(dir.0.join("proj/app")),
+        "create dir",
+    );
+    dir.write(
+        "outside.vex",
+        "package outside\npub func one() i64 { return 1 }\n",
+    );
+    dir.write(
+        "proj/lib/shared.vex",
+        "package shared\npub func one() i64 { return 1 }\n",
+    );
+    let link = |to: &str, at: &str| must(std::os::unix::fs::symlink(to, dir.0.join(at)), "link");
+    link("../outside.vex", "proj/away.vex");
+    link("../lib/shared.vex", "proj/app/near.vex");
+    let program = |module: &str| {
+        format!("package main\nuse {module}\nfunc main() {{ _ = {module}.one() }}\n")
+    };
+    dir.write("proj/away_main.vex", &program("away"));
+    dir.write("proj/app/main.vex", &program("near"));
+    let refused = |cmd: &str| {
+        let out = dir.vex(&[cmd, "--lang=en", "proj/away_main.vex"]);
+        let all = text(&out.stderr) + &text(&out.stdout);
+        assert!(!out.status.success(), "{cmd}: {out:?}");
+        assert!(all.contains("outside the project"), "{cmd}: {out:?}");
+    };
+
+    refused("check");
+    refused("graph");
+    dir.write("proj/vex.toml", "name = \"a\"\nversion = \"0.1.0\"\n");
+    refused("check");
+    // symlink ไปยังไฟล์อื่นในโปรเจกต์เดียวกันยังใช้ได้
+    let out = dir.vex(&["check", "--lang=en", "proj/app/main.vex"]);
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// `BUG-064`: ชื่อ package ที่มีอักขระพิเศษไม่เพิ่มบรรทัดใหม่ใน `vex.lock`
+#[test]
+fn lock_file_escapes_the_package_name() {
+    let dir = TempDir::new("lock_name");
+    dir.write(
+        "vex.toml",
+        "name = \"a\\\"\\n\\t\\r\\\\b\"\nversion = \"0.1.0\"\n",
+    );
+    dir.write("main.vex", "package main\nfunc main() { }\n");
+    let out = dir.vex(&["run", "main.vex"]);
+    assert!(out.status.success(), "{out:?}");
+    let lock = must(std::fs::read_to_string(dir.0.join("vex.lock")), "read lock");
+    assert!(
+        lock.contains("\npackage = \"a\\\"\\n\\t\\r\\\\b\"\nmanifest_sha256"),
+        "{lock}"
+    );
+    let out = dir.vex(&["run", "--locked", "main.vex"]);
+    assert!(out.status.success(), "{out:?}");
+}

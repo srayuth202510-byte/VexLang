@@ -404,6 +404,19 @@ mod tests {
         TempDirGuard { path }
     }
 
+    /// `BUG-065`: การ panic ใน task คืนหน่วยความจำและปลุก thread อื่น จึงห้ามสัญญากับ LLVM ว่าไม่ทำ
+    #[test]
+    fn panic_is_not_declared_free_of_frees_or_syncs() {
+        let src = "package main\nfunc main() i32 {\nvar a i64 = 3\nreturn i32(a / (a - 3))\n}\n";
+        let ir = compile_release_ir("panic.vex", src);
+        let text = emit_llvm_ir(&ir).unwrap();
+        assert!(text.contains("attributes #0 = { cold noreturn }"), "{text}");
+        assert!(
+            !text.contains("nofree") && !text.contains("nosync"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn emits_ir_and_executes_core_features_via_clang() {
         let src = r#"package main

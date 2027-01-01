@@ -285,8 +285,8 @@ pub(crate) fn emit_module_ir_with_options(
     out.push('\n');
     out.push_str(&emitter.funcs_ir);
     out.push_str(&entry_ir);
-    // `nofree nosync` ทำให้ฟังก์ชันที่อาจ panic ยังย้ายการโหลดออกจากลูปได้
-    out.push_str("\nattributes #0 = { cold noreturn nofree nosync }\n");
+    // ห้ามใส่ `nofree`/`nosync`: panic ใน task คืนหน่วยความจำและปลุก thread อื่นก่อนจบ (`BUG-065`)
+    out.push_str("\nattributes #0 = { cold noreturn }\n");
     out.push_str(ALIAS_METADATA);
     if let Some(dwarf) = emitter.dwarf {
         out.push('\n');

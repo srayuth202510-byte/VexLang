@@ -158,7 +158,7 @@ fn typecheck(
     let mut checker = Checker::new(options);
     checker.check_imports(&imports);
     checker.pass1_collect_decls(ast.decls());
-    checker.check_recursive_structs();
+    checker.check_recursive_types();
     let concrete_decls = checker.pass2_check_bodies(ast.decls());
 
     if checker.diagnostics.is_empty() {
@@ -209,6 +209,8 @@ struct Checker {
     pending_order: VecDeque<String>,
     /// กัน instantiation recursion ไม่สิ้นสุด
     instantiating_types: BTreeSet<String>,
+    /// จำนวนชนิดหรือฟังก์ชันที่สร้างจาก generic แต่ละตัว
+    generic_instances: BTreeMap<String, usize>,
     /// rewrite ของ specialization ที่กำลังตรวจอยู่
     rewrites: transform::Rewrites,
     scopes: Vec<BTreeMap<String, VarBinding>>,
@@ -242,6 +244,7 @@ impl Checker {
             pending_funcs: BTreeMap::new(),
             pending_order: VecDeque::new(),
             instantiating_types: BTreeSet::new(),
+            generic_instances: BTreeMap::new(),
             rewrites: transform::Rewrites::new(),
             scopes: Vec::new(),
             loop_depth: 0,
@@ -1145,15 +1148,24 @@ impl Checker {
         format!("{name}${joined}")
     }
 
-    /// รายงานเมื่อชนิดซ้อนกันเกินกว่าที่คนเขียน ซึ่งแปลว่า generic สร้างชนิดใหม่จากตัวเองไม่รู้จบ (`BUG-052`)
+    /// รายงานเมื่อ generic สร้างชนิดใหม่จากตัวเองไม่รู้จบ (`BUG-052`, `BUG-061`)
     ///
-    /// นับจากชื่อภายใน เพราะชื่อยาวขึ้นทุกครั้งที่ซ้อน และโตทวีคูณเมื่อใช้ `T` หลายที่
+    /// ความลึกนับจากชื่อภายใน เพราะชื่อยาวขึ้นทุกครั้งที่ซ้อน ส่วนจำนวนจับกรณีที่แตกหลายกิ่ง
+    /// ซึ่งจำนวนชนิดโตทวีคูณก่อนจะลึกถึงเพดาน
     fn is_endless_generic(&mut self, name: &str, mangled: &str, span: &Span) -> bool {
         const MAX_PARTS: usize = 100;
-        let parts = mangled.chars().filter(|c| matches!(c, '$' | '[')).count();
-        if parts <= MAX_PARTS {
+        const MAX_INSTANCES: usize = 2000;
+        let parts = mangled.chars().filter(|c| matches!(c, '$' | '[' | '*'));
+        let count = self.generic_instances.entry(name.to_string()).or_default();
+        if *count > MAX_INSTANCES {
+            // รายงานไปแล้ว หยุดกิ่งที่เหลือโดยไม่รายงานซ้ำ
+            return true;
+        }
+        *count += 1;
+        if parts.count() <= MAX_PARTS && *count <= MAX_INSTANCES {
             return false;
         }
+        *count = MAX_INSTANCES + 1;
         self.emit(
             "E0202",
             "recursive_generic_instantiation",
@@ -1302,59 +1314,74 @@ impl Checker {
         result
     }
 
-    /// ตรวจจับวงจร value recursion ของ struct (เช่น `type A struct { a A }`) โดยไม่รวม pointer
-    fn check_recursive_structs(&mut self) {
-        let names: Vec<String> = self.structs.keys().cloned().collect();
+    /// ตรวจจับวงจร value recursion ของ struct และ enum (เช่น `type A struct { a A }`) โดยไม่รวม pointer
+    fn check_recursive_types(&mut self) {
+        let names: Vec<String> = self
+            .structs
+            .keys()
+            .chain(self.enums.keys())
+            .cloned()
+            .collect();
         let mut color: BTreeMap<String, u8> = BTreeMap::new(); // 0=ยังไม่เยี่ยม, 1=กำลังเยี่ยม, 2=เสร็จ
         for name in names {
             if color.get(&name).copied().unwrap_or(0) == 0 {
-                self.dfs_struct_cycle(&name, &mut color);
+                self.dfs_value_cycle(&name, &mut color);
             }
         }
     }
 
-    /// เดินกราฟ DFS เพื่อตรวจจับ struct ที่อ้างถึงตัวเองแบบ value (ขนาดไม่สิ้นสุด)
-    fn dfs_struct_cycle(&mut self, name: &str, color: &mut BTreeMap<String, u8>) {
+    /// เดินกราฟ DFS เพื่อตรวจจับ struct หรือ enum ที่อ้างถึงตัวเองแบบ value (ขนาดไม่สิ้นสุด)
+    fn dfs_value_cycle(&mut self, name: &str, color: &mut BTreeMap<String, u8>) {
         color.insert(name.to_string(), 1);
-        let deps: Vec<(String, Span)> = self
-            .structs
-            .get(name)
-            .map(|info| {
-                let mut out = Vec::new();
-                for field in &info.fields {
-                    Self::collect_value_struct_deps(&field.ty, &field.span, &mut out);
+        let mut deps = Vec::new();
+        if let Some(info) = self.structs.get(name) {
+            for field in &info.fields {
+                Self::collect_value_deps(&field.ty, &field.span, &mut deps);
+            }
+        }
+        let is_enum = self.enums.contains_key(name);
+        if let Some(info) = self.enums.get(name) {
+            for variant in &info.variants {
+                for ty in &variant.fields {
+                    Self::collect_value_deps(ty, &variant.span, &mut deps);
                 }
-                out
-            })
-            .unwrap_or_default();
+            }
+        }
+        let (kind, word) = if is_enum {
+            ("recursive_enum", "enum")
+        } else {
+            ("recursive_struct", "struct")
+        };
 
         for (target, span) in deps {
             match color.get(&target).copied().unwrap_or(0) {
                 1 => {
                     self.emit(
                         "E0202",
-                        "recursive_struct",
+                        kind,
                         span,
                         format!(
-                            "recursive struct `{name}` has infinite size (use pointer indirection)"
+                            "recursive {word} `{name}` has infinite size (use pointer indirection)"
                         ),
-                        format!("struct `{name}` อ้างถึงตัวเองโดยตรงทำให้ขนาดไม่สิ้นสุด (ใช้ pointer แทน)"),
+                        format!("{word} `{name}` อ้างถึงตัวเองโดยตรงทำให้ขนาดไม่สิ้นสุด (ใช้ pointer แทน)"),
                     );
                 }
-                0 => self.dfs_struct_cycle(&target, color),
+                0 => self.dfs_value_cycle(&target, color),
                 _ => {}
             }
         }
         color.insert(name.to_string(), 2);
     }
 
-    /// เก็บชื่อ `struct` ที่ถูกฝังเป็นค่าโดยตรงภายในชนิด `ty` (ไม่รวม pointer)
-    fn collect_value_struct_deps(ty: &Type, span: &Span, out: &mut Vec<(String, Span)>) {
+    /// เก็บชื่อ `struct`/`enum` ที่ถูกฝังเป็นค่าโดยตรงภายในชนิด `ty` (ไม่รวม pointer)
+    fn collect_value_deps(ty: &Type, span: &Span, out: &mut Vec<(String, Span)>) {
         match ty {
-            Type::Struct(target) => out.push((target.clone(), span.clone())),
+            Type::Struct(target) | Type::Enum(target) => {
+                out.push((target.clone(), span.clone()));
+            }
             Type::Result { ok, err } => {
-                Self::collect_value_struct_deps(ok, span, out);
-                Self::collect_value_struct_deps(err, span, out);
+                Self::collect_value_deps(ok, span, out);
+                Self::collect_value_deps(err, span, out);
             }
             _ => {}
         }

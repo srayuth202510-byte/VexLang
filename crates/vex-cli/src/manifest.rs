@@ -112,6 +112,22 @@ fn strip_comment(line: &str) -> &str {
 }
 
 /// อ่านค่าสตริงแบบ double-quoted พร้อมถอด escape sequence ที่รองรับ (`\"`, `\\`, `\n`, `\r`, `\t`)
+/// กลับด้านของ [`parse_quoted_string`]: ชื่อที่มี `"` หรือขึ้นบรรทัดใหม่ต้องไม่เพิ่มคีย์ใน `vex.lock` (`BUG-064`)
+fn escape_quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn parse_quoted_string(raw: &str, file: &str, span: &Span) -> Result<String, Box<Diagnostic>> {
     let s = raw.trim();
     if s.len() < 2 || !s.starts_with('"') || !s.ends_with('"') {
@@ -684,7 +700,7 @@ pub fn compute_lock_content(manifest: &Manifest) -> Result<String, Box<Diagnosti
     let manifest_sha = sha256_hex(&manifest.raw_bytes);
     let mut lines = vec![
         "version = 1".to_string(),
-        format!("package = \"{}\"", manifest.name),
+        format!("package = \"{}\"", escape_quoted(&manifest.name)),
         format!("manifest_sha256 = \"{manifest_sha}\""),
     ];
 

@@ -159,4 +159,6 @@ if [ "$result" = NEEDS_HUMAN ]; then
     # ข้อความมาจาก commit และชื่อเทสต์ จึงย่อหน้าเป็นโค้ดไม่ให้ตีความเป็น Markdown
     { echo "### รอคนอนุมัติการเปลี่ยนสเปก"; echo; sed 's/^/    /' "$TMP/result.log"; } >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
 fi
+# `make verify` ข้ามส่วนนี้เมื่อไม่มี vac-check จึงต้องบังคับที่นี่ ไม่งั้น CI ไม่เคยตรวจ --lang vex (D-054)
+(cd "$ROOT" && VAC_REQUIRED=1 VAC_CHECK="$TMP/vac-check" make vex-vac-check) || die "vac-check --lang vex ไม่ผ่าน"
 echo "result=$result" >>"${GITHUB_OUTPUT:-/dev/null}"

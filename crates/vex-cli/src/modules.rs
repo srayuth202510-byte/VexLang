@@ -87,17 +87,33 @@ fn find_containing_dep_root(file: &Path, manifest: Option<&Manifest>) -> Option<
     None
 }
 
+/// โฟลเดอร์ที่โมดูลแบบ relative ต้องอยู่ภายใน: โฟลเดอร์ของ `vex.toml` หรือของไฟล์หลักเมื่อไม่มี manifest
+fn project_root(entry: &Path, manifest: Option<&Manifest>) -> PathBuf {
+    let declared = manifest.and_then(|m| std::fs::canonicalize(&m.root_dir).ok());
+    match declared {
+        // ไฟล์หลักที่เป็น symlink อาจอยู่นอกโฟลเดอร์ของ manifest โมดูลของมันอยู่ข้างไฟล์จริง
+        Some(root) if entry.starts_with(&root) => root,
+        _ => entry.parent().unwrap_or(entry).to_path_buf(),
+    }
+}
+
 /// ตรวจ path จริงของโมดูลที่ import · dependency แบบไฟล์เดียวหรือ symlink ต้องไม่พาไฟล์ชนิดอื่นมาคอมไพล์ (`BUG-022`)
 fn verify_module_path(
     target_canon: &Path,
     dep_root: Option<&Path>,
+    project_root: &Path,
 ) -> Result<(), (&'static str, &'static str)> {
     if target_canon.extension() != Some(std::ffi::OsStr::new("vex")) {
         return Err(("module is not a `.vex` file", "โมดูลไม่ใช่ไฟล์ `.vex`"));
     }
     match dep_root {
         Some(root) => verify_dep_containment(target_canon, root),
-        None => Ok(()),
+        None if target_canon.starts_with(project_root) => Ok(()),
+        // มีแต่ symlink ที่พามาถึงตรงนี้ได้ และไฟล์นั้นไม่อยู่ใน `vex.lock` (`BUG-063`)
+        None => Err((
+            "module is outside the project (only `[dependencies]` may point elsewhere)",
+            "โมดูลอยู่นอกโปรเจกต์ (มีแต่ `[dependencies]` ที่ชี้ออกไปได้)",
+        )),
     }
 }
 
@@ -242,6 +258,7 @@ fn parse_module(
 /// ตัวโหลดโมดูลแบบ DFS ที่จำ `visiting` เพื่อดัก cycle และ `loaded_ids` เพื่อไม่โหลดซ้ำ
 struct Loader<'a> {
     manifest: Option<&'a Manifest>,
+    root: PathBuf,
     visiting: Vec<PathBuf>,
     loaded_ids: BTreeMap<PathBuf, usize>,
     units: Vec<ModuleUnit>,
@@ -361,7 +378,9 @@ impl<'a> Loader<'a> {
                     )],
                 )
             })?;
-            if let Err((msg_en, msg_th)) = verify_module_path(&target_canon, dep_root.as_deref()) {
+            if let Err((msg_en, msg_th)) =
+                verify_module_path(&target_canon, dep_root.as_deref(), &self.root)
+            {
                 return Err((
                     EXIT_COMPILE_ERROR,
                     vec![mod_err(
@@ -428,6 +447,7 @@ pub fn load_program_ast(
 
     let mut loader = Loader {
         manifest,
+        root: project_root(&canon, manifest),
         visiting: Vec::new(),
         loaded_ids: BTreeMap::new(),
         units: Vec::new(),
@@ -493,6 +513,7 @@ fn node_label(path: &Path, base_dir: &Path) -> String {
 /// ตัวรวบรวมโหนด ขอบ และวงจรของ module dependency graph สำหรับ `vex graph`
 struct GraphCollector<'a> {
     manifest: Option<&'a Manifest>,
+    root: PathBuf,
     base_dir: &'a Path,
     visiting: Vec<PathBuf>,
     visited: BTreeSet<PathBuf>,
@@ -613,7 +634,9 @@ impl<'a> GraphCollector<'a> {
                     continue;
                 }
             };
-            if let Err((msg_en, msg_th)) = verify_module_path(&target_canon, dep_root.as_deref()) {
+            if let Err((msg_en, msg_th)) =
+                verify_module_path(&target_canon, dep_root.as_deref(), &self.root)
+            {
                 self.data.diagnostics.push(mod_err(
                     "E0201",
                     "invalid_import",
@@ -664,6 +687,7 @@ pub fn collect_module_graph(
 ) -> ModuleGraphData {
     let mut collector = GraphCollector {
         manifest,
+        root: PathBuf::new(),
         base_dir,
         visiting: Vec::new(),
         visited: BTreeSet::new(),
@@ -680,7 +704,10 @@ pub fn collect_module_graph(
     for entry in entry_files {
         let display = entry.to_string_lossy().to_string();
         match std::fs::canonicalize(entry) {
-            Ok(canon) => collector.visit(canon, &display),
+            Ok(canon) => {
+                collector.root = project_root(&canon, manifest);
+                collector.visit(canon, &display);
+            }
             Err(err) => collector.data.diagnostics.push(mod_err(
                 "E0003",
                 "file_io_error",

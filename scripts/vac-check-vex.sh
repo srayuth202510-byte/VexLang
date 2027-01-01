@@ -3,6 +3,7 @@
 #
 # โหมด:
 #   (ไม่มี)       ตรวจ repo จริง; exit 1 เมื่อขาด Positive Evidence
+#                 VAC_REQUIRED=1 (ใช้ใน CI) ทำให้การไม่มี vac-check ที่รองรับ Vex เป็นไม่ผ่าน แทนการข้าม
 #   --self-test   ฉีด vex/vac-check ปลอมที่ให้ผลเสียแล้วยืนยันว่าจับได้ (P5 / INH-001)
 set -uo pipefail
 
@@ -10,6 +11,7 @@ ROOT="${VEX_READY_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 VEX="${VEX_BIN:-$ROOT/target/debug/vex}"
 VAC="${VAC_CHECK:-/home/akhlys/เอกสาร/TesWayAiHa/target/debug/vac-check}"
 PODMAN="${PODMAN:-podman}"
+REQUIRED="${VAC_REQUIRED:-0}"
 SANDBOX_IMAGE="vac-sandbox-rust:local"
 TMP="$(mktemp -d)" || exit 1
 trap 'rm -rf "$TMP"' EXIT
@@ -128,6 +130,12 @@ check_sandbox() {
     echo "OK   [sandbox] vac-check --lang vex --sandbox"
 }
 
+# ข้ามได้เฉพาะเครื่องที่ไม่มีเครื่องมือ; CI ต้องตรวจจริงเสมอ (D-054)
+skip_golden() {
+    [ "$REQUIRED" != 1 ] || die "$1"
+    echo "SKIP [golden] $1"
+}
+
 ready() {
     [ -x "$VEX" ] || die "ไม่พบ vex ที่ $VEX"
     local list="$TMP/files" file out ran total=0 files=0
@@ -146,9 +154,9 @@ ready() {
     [ "$files" -gt 0 ] || die "ไม่พบไฟล์ *_test.vex"
 
     if [ ! -x "$VAC" ]; then
-        echo "SKIP [golden] ไม่พบ vac-check ที่ $VAC"
+        skip_golden "ไม่พบ vac-check ที่ $VAC"
     elif ! "$VAC" --help 2>&1 | grep -Eq -- '--lang <[^>]*\bvex\b'; then
-        echo "SKIP [golden] vac-check ที่ติดตั้งยังไม่รองรับ --lang vex"
+        skip_golden "vac-check ที่ติดตั้งยังไม่รองรับ --lang vex"
     else
         golden_repo "$TMP/golden" || die "สร้าง golden repo ไม่สำเร็จ"
         "$VAC" --lang vex --vex "$VEX" --repo "$TMP/golden" --base HEAD~1 --head HEAD || die "golden fixture ไม่ผ่าน vac-check --lang vex"
@@ -172,7 +180,12 @@ self_test() {
     echo 'package a_test' >"$repo/a_test.vex"; echo 'package a_test' >"$TMP/nongit/a_test.vex"
 
     fake vex "echo '$good'"; fake vac "echo '--lang <auto|rust>'"
+    REQUIRED=0
     attempt "$repo" || { echo "self-test ผิด: ปฏิเสธ repo ที่ดี" >&2; bad=1; }
+    REQUIRED=1 reject "vac-check ที่ไม่รองรับ vex เมื่อบังคับ" "$repo"
+    rm "$TMP/vac"
+    attempt "$repo" || { echo "self-test ผิด: ไม่ข้ามเมื่อไม่มี vac-check" >&2; bad=1; }
+    REQUIRED=1 reject "การไม่มี vac-check เมื่อบังคับ" "$repo"
     reject "repo ที่ไม่มีเทสต์" "$TMP/empty"
     reject "โฟลเดอร์ที่ไม่ใช่ git" "$TMP/nongit"
     fake vac "case \"\$1\" in --help) echo '--lang <auto|vex>';; *) exit 2;; esac"

@@ -144,22 +144,23 @@ func build(opts Options, name str) i32 {
 func run_command(cmd str, opts Options) Result[i32, str] {
     @arena(65536) {
         var buf []u8 = arena_alloc(65536)
-        _ = read_file("vex.toml", inout buf)?
-        name_range := manifest.find_string(buf, "name")
-        version_range := manifest.find_string(buf, "version")
+        used := read_file("vex.toml", inout buf)?
+        src := buf[:used]
+        name_range := manifest.find_string(src, "name")
+        version_range := manifest.find_string(src, "version")
         if name_range.is_err || version_range.is_err {
             return Err("vex.toml needs double-quoted `name` and `version` before any section")
         }
         name := name_range?
         version := version_range?
-        if !manifest.is_safe_name(buf, name) {
+        if !manifest.is_safe_name(src, name) {
             return Err("package name must use only A-Z, a-z, 0-9, `_` and `-`")
         }
         if cmd == "info" {
             // `buf` ใช้ arena ชั้นนอกเต็มแล้ว ข้อความที่คัดลอกจึงต้องมี arena ของตัวเอง
             @arena(65536) {
-                name_text := text.from_utf8(buf, name.start, name.end)?
-                version_text := text.from_utf8(buf, version.start, version.end)?
+                name_text := text.from_utf8(src, name.start, name.end)?
+                version_text := text.from_utf8(src, version.start, version.end)?
                 io.println(name_text, " ", version_text)
             }
             return Ok(0)
@@ -175,7 +176,7 @@ func run_command(cmd str, opts Options) Result[i32, str] {
         if code == 0 && (all || cmd == "build") {
             // `buf` ใช้ arena ชั้นนอกเต็มแล้ว
             @arena(65536) {
-                code = build(opts, text.from_utf8(buf, name.start, name.end)?)
+                code = build(opts, text.from_utf8(src, name.start, name.end)?)
             }
         }
         return Ok(code)
