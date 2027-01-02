@@ -164,6 +164,59 @@ fn later_argument_cannot_take_a_held_container() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// การชนหนึ่งครั้งรายงานครั้งเดียว ไม่ซ้ำเป็น `E0204` ของการเรียกหรือ `E0208` ของตัวแปรเดียวกัน
+#[test]
+fn one_conflict_is_reported_once() {
+    let dir = TempDir::new("once");
+    let cases = [
+        ("inout_move", "_ = ff(inout v, eat(move v))", 1),
+        ("move_move", "_ = own(move v, eat(move v))", 1),
+        ("inout_replace", "_ = ff(inout v, rep(inout v))", 1),
+        ("move_replace", "_ = own(move v, rep(inout v))", 1),
+        ("let_move", "_ = two(v, eat(move v))", 1),
+        ("wrapped", "_ = lenr(Ok(v), eat(move v))", 1),
+        ("struct_literal", "_ = S { v: v, n: eat(move v) }", 1),
+        ("enum_variant", "_ = E.A(v, eat(move v))", 1),
+        ("field", "_ = ff(inout s.v, eats(move s))", 1),
+        (
+            "spawned",
+            "@scope {\n        spawn own(move v, eat(move v))\n    }",
+            1,
+        ),
+        // ตัวแปรที่ย้ายไปแล้วผิดที่การใช้แต่ละครั้ง ไม่ใช่ที่ลำดับอาร์กิวเมนต์
+        (
+            "already_moved",
+            "_ = eat(move v)\n    _ = two(v, eat(move v))",
+            2,
+        ),
+        // คนละเรื่องกันยังต้องรายงานครบ
+        ("two_pairs", "_ = four(v, w, eat(move v), eat(move w))", 2),
+        ("used_later", "_ = two(v, eat(move v))\n    _ = v.len()", 2),
+        (
+            "other_overlap",
+            "_ = four(v, w, eat(move v), ff(inout w, eat(move w)))",
+            3,
+        ),
+    ];
+    let helpers = "func ff(inout v Vec[u8], n usize) usize { return n }
+func four(v Vec[u8], w Vec[u8], a usize, b usize) usize { return a + b }
+func lenr(r Result[Vec[u8], str], n usize) usize { return n }
+func run()";
+    let mut wrong = Vec::new();
+    for (name, body, want) in cases {
+        let file = format!("{name}.vex");
+        let source = program(body).replace("func run()", helpers);
+        must(std::fs::write(dir.0.join(&file), source), "write");
+        let out = dir.vex(&["check", &file]);
+        let shown = text(&out.stdout) + &text(&out.stderr);
+        let found = shown.matches("error[E").count();
+        if out.status.success() || found != want {
+            wrong.push(format!("{name}: want {want}, found {found}: {shown}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn safe_argument_orders_still_work() {
     let dir = TempDir::new("accept");

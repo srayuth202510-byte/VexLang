@@ -183,6 +183,13 @@ struct ArgAccess<'e> {
     is_popped: bool,
 }
 
+/// `inner` อยู่ในช่วงของ `outer` ทั้งหมด
+fn is_within(inner: &Span, outer: &Span) -> bool {
+    inner.file == outer.file
+        && inner.byte_start >= outer.byte_start
+        && inner.byte_end <= outer.byte_end
+}
+
 /// ตัวแปรต้นทางที่ `match` กำลังแกะ container ออกมาอ่านอยู่ (ห้ามแก้หรือย้ายจนกว่าจะจบ `match`)
 #[derive(Debug, Clone)]
 struct MatchSource {
@@ -248,6 +255,7 @@ pub(crate) fn verify_ownership(mut checked: TypeCheckedAst) -> Result<TypedAst, 
         block_values: BTreeMap::new(),
         match_sources: Vec::new(),
         held_places: Vec::new(),
+        held_conflicts: Vec::new(),
         assigned_owners: Vec::new(),
         params: BTreeMap::new(),
         is_dev: checked.program.profile() == BuildProfile::Dev,
@@ -317,7 +325,9 @@ pub(crate) struct OwnershipVerifier {
     block_values: BTreeMap<(usize, usize), (Sources, bool)>,
     match_sources: Vec<MatchSource>,
     /// container ที่ส่วนหน้าของนิพจน์ (receiver, อาร์กิวเมนต์, ฟิลด์ของ literal) ถือไว้ระหว่างคำนวณส่วนหลัง (`BUG-071`)
-    held_places: Vec<MatchSource>,
+    held_places: Vec<(MatchSource, Span)>,
+    /// คู่ `(ที่ถือ, ที่ย้ายหรือแทนที่)` ซึ่งรายงานแล้ว การชนเดียวกันจึงไม่ถูกรายงานซ้ำจากการตรวจอื่น
+    held_conflicts: Vec<(Span, Span)>,
     /// ตัวแปรหรือ struct ที่ `=` จะเขียนฟิลด์ของมันหลังคำนวณค่าเสร็จ จึงห้ามย้ายระหว่างนั้น (`BUG-072`)
     assigned_owners: Vec<MatchSource>,
     params: BTreeMap<String, ParamInfo>,
@@ -1647,15 +1657,20 @@ impl OwnershipVerifier {
                 let Some(path) = Self::extract_place_path(expr) else {
                     return;
                 };
-                let Some(scope_depth) = self.lookup_var(&path.root).map(|v| v.declared_scope_depth)
-                else {
+                let Some(var) = self.lookup_var(&path.root) else {
                     return;
                 };
+                // ย้ายไปก่อนแล้ว `E0208` ของการใช้นี้บอกปัญหาครบ
+                if var.state != MoveState::Live {
+                    return;
+                }
+                let scope_depth = var.declared_scope_depth;
                 if self
                     .infer_expr_type(expr)
                     .is_some_and(|t| self.type_is_owned_or_task(&t))
                 {
-                    self.held_places.push(MatchSource { path, scope_depth });
+                    let held = MatchSource { path, scope_depth };
+                    self.held_places.push((held, expr.span.clone()));
                 }
             }
         }
@@ -1693,7 +1708,9 @@ impl OwnershipVerifier {
             return;
         }
         // แก้ตัวเลขหรือข้อความข้าง container ไม่ทำให้ container ถูกคืน
-        if self.held_places.iter().any(is_same)
+        let held = self.held_places.iter().filter(|(s, _)| is_same(s));
+        let conflicts: Vec<_> = held.map(|(_, at)| (at.clone(), span.clone())).collect();
+        if !conflicts.is_empty()
             && self
                 .infer_expr_type(place)
                 .is_none_or(|t| t.reaches_container(&self.structs, &self.enums))
@@ -1712,6 +1729,7 @@ impl OwnershipVerifier {
                     description: format!("คำนวณส่วนที่ย้ายหรือแก้ `{name}` เก็บในตัวแปรก่อนนิพจน์นี้"),
                 },
             );
+            self.held_conflicts.extend(conflicts);
             return;
         }
         if !self.match_sources.iter().any(is_same) {
@@ -2246,6 +2264,9 @@ impl OwnershipVerifier {
                 MoveState::MaybeMoved(_) => "maybe moved",
                 MoveState::Live => return,
             };
+            if self.conflict_reported(use_span, &move_span) {
+                return;
+            }
             self.emit_with_edit(
                 "E0208",
                 "use_after_move",
@@ -3226,7 +3247,10 @@ impl OwnershipVerifier {
                     continue;
                 }
                 if a.path.overlaps(&b.path) {
-                    if self.reported_inside(a.expr) || self.reported_inside(b.expr) {
+                    if self.reported_inside(a.expr)
+                        || self.reported_inside(b.expr)
+                        || self.conflict_reported(&a.expr.span, &b.expr.span)
+                    {
                         continue;
                     }
                     // สองช่วงของ slice เดียวกันที่พิสูจน์ได้ว่าไม่ทับกัน (`D-051`)
@@ -3267,12 +3291,15 @@ impl OwnershipVerifier {
     fn reported_inside(&self, expr: &Expr) -> bool {
         self.diagnostics.iter().any(|d| {
             d.kind == "exclusivity_violation"
-                && d.span.as_ref().is_some_and(|s| {
-                    s.file == expr.span.file
-                        && s.byte_start >= expr.span.byte_start
-                        && s.byte_end <= expr.span.byte_end
-                })
+                && d.span.as_ref().is_some_and(|s| is_within(s, &expr.span))
         })
+    }
+
+    /// รายงานไปแล้วว่า `changed` ย้ายหรือแทนที่ container ที่ `held` ถืออยู่
+    fn conflict_reported(&self, held: &Span, changed: &Span) -> bool {
+        self.held_conflicts
+            .iter()
+            .any(|(h, c)| is_within(held, h) && is_within(changed, c))
     }
 
     /// คืนชื่อโมดูล std เมื่อ `base` เป็น alias ของโมดูล ไม่ใช่ตัวแปรที่ชื่อซ้ำกัน
