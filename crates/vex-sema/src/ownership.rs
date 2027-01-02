@@ -190,13 +190,6 @@ struct MatchSource {
     scope_depth: usize,
 }
 
-/// container ที่ส่วนหน้าของนิพจน์ถือไว้ พร้อมนิพจน์เดิมสำหรับเทียบช่วงของ slice
-#[derive(Debug, Clone)]
-struct HeldPlace {
-    source: MatchSource,
-    expr: Expr,
-}
-
 impl OwnVar {
     /// รวมที่มาของผลลัพธ์ `join` จากอีกเส้นทางหนึ่ง; เส้นทางที่ไม่รู้ที่มาทำให้ผลรวมไม่รู้ด้วย
     fn absorb_task_meta(&mut self, other: &Self) -> bool {
@@ -324,7 +317,7 @@ pub(crate) struct OwnershipVerifier {
     block_values: BTreeMap<(usize, usize), (Sources, bool)>,
     match_sources: Vec<MatchSource>,
     /// container ที่ส่วนหน้าของนิพจน์ (receiver, อาร์กิวเมนต์, ฟิลด์ของ literal) ถือไว้ระหว่างคำนวณส่วนหลัง (`BUG-071`)
-    held_places: Vec<HeldPlace>,
+    held_places: Vec<MatchSource>,
     /// ตัวแปรหรือ struct ที่ `=` จะเขียนฟิลด์ของมันหลังคำนวณค่าเสร็จ จึงห้ามย้ายระหว่างนั้น (`BUG-072`)
     assigned_owners: Vec<MatchSource>,
     params: BTreeMap<String, ParamInfo>,
@@ -1662,10 +1655,7 @@ impl OwnershipVerifier {
                     .infer_expr_type(expr)
                     .is_some_and(|t| self.type_is_owned_or_task(&t))
                 {
-                    self.held_places.push(HeldPlace {
-                        source: MatchSource { path, scope_depth },
-                        expr: expr.clone(),
-                    });
+                    self.held_places.push(MatchSource { path, scope_depth });
                 }
             }
         }
@@ -1702,22 +1692,11 @@ impl OwnershipVerifier {
             );
             return;
         }
-        let held: Vec<Expr> = self
-            .held_places
-            .iter()
-            .filter(|h| is_same(&h.source))
-            .map(|h| h.expr.clone())
-            .collect();
         // แก้ตัวเลขหรือข้อความข้าง container ไม่ทำให้ container ถูกคืน
-        let reaches = !held.is_empty()
+        if self.held_places.iter().any(is_same)
             && self
                 .infer_expr_type(place)
-                .is_none_or(|t| t.reaches_container(&self.structs, &self.enums));
-        if reaches
-            && held.iter().any(|h| {
-                let region = (h.span.byte_start, span.byte_end);
-                moves || self.compare_places(h, place, region).is_err()
-            })
+                .is_none_or(|t| t.reaches_container(&self.structs, &self.enums))
         {
             self.emit_with_edit(
                 "E0204",

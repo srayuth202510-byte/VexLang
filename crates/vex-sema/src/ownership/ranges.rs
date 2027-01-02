@@ -749,23 +749,6 @@ impl OwnershipVerifier {
         b: &ArgAccess<'_>,
         args: &[CallArg],
     ) -> Result<(), Option<(String, String)>> {
-        let moves = a.mode == ParamMode::Move || b.mode == ParamMode::Move;
-        let (Some(first), Some(last)) = (args.first(), args.last()) else {
-            return Err(None);
-        };
-        if moves {
-            return Err(None);
-        }
-        self.compare_places(a.expr, b.expr, (first.span.byte_start, last.span.byte_end))
-    }
-
-    /// สองตำแหน่งที่คำนวณภายในช่วงโค้ด `call` ไม่ทับกัน
-    pub(super) fn compare_places(
-        &mut self,
-        a: &Expr,
-        b: &Expr,
-        call: (usize, usize),
-    ) -> Result<(), Option<(String, String)>> {
         // ชื่อเปล่าส่งตัว slice เองไปด้วย ไม่ใช่แค่สมาชิกในช่วง
         fn is_part(expr: &Expr) -> bool {
             match &expr.kind {
@@ -774,19 +757,24 @@ impl OwnershipVerifier {
                 _ => false,
             }
         }
-        if !is_part(a) || !is_part(b) {
+        let moves = a.mode == ParamMode::Move || b.mode == ParamMode::Move;
+        if moves || !is_part(a.expr) || !is_part(b.expr) {
             return Err(None);
         }
         if !self.races.tracks_ranges() {
             self.races.wants_ranges = true;
             return Err(None);
         }
-        let known = (self.place_range(a), self.place_range(b));
+        let known = (self.place_range(a.expr), self.place_range(b.expr));
         if self.ranges_apart(known.0.as_ref(), known.1.as_ref()) {
             return Ok(());
         }
+        let (Some(first), Some(last)) = (args.first(), args.last()) else {
+            return Err(None);
+        };
+        let call = (first.span.byte_start, last.span.byte_end);
         self.ranges.call = Some(call);
-        let (x, y) = (self.place_range(a), self.place_range(b));
+        let (x, y) = (self.place_range(a.expr), self.place_range(b.expr));
         self.ranges.call = None;
         let (Some(x), Some(y)) = (x, y) else {
             return Err(None);
