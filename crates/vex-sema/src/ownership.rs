@@ -2982,8 +2982,6 @@ impl OwnershipVerifier {
 
         self.touch_call(name, &sig, args, is_spawned);
 
-        let args_sources = self.args_sources(args);
-
         // 2.5) Local O(n) Type-Directed (`D-016`): ป้องกัน region escape / ref escape และส่งต่อ taint ผ่านพารามิเตอร์ `inout` หรือ `Channel[T]`
         for (idx, arg) in args.iter().enumerate() {
             let param_ty = sig.params.get(idx);
@@ -2995,6 +2993,15 @@ impl OwnershipVerifier {
             let Some(root) = Self::extract_place_path(&arg.expr).map(|p| p.root) else {
                 continue;
             };
+            // เก็บได้เฉพาะสิ่งที่ชนิดของปลายทางรับได้ เช่น `Vec[u8]` เก็บ `str` ไม่ได้ (`KL-008`)
+            let mut types = BTreeSet::new();
+            let known = param_ty.is_some_and(|t| self.collect_ref_types(t, &mut types));
+            let into = (known && !sig.is_extern).then_some(&types);
+            let storable = args
+                .iter()
+                .map(|a| &a.expr)
+                .filter(|e| self.shared_types(e, into).1);
+            let values = self.union_sources(storable);
             if is_inout && param_ty.is_some_and(|t| t.can_hold_region_ref(&self.structs)) {
                 // ฟังก์ชันอาจเขียนทับตัวแปรเองหรือเขียนผ่านมันไปยังหน่วยความจำที่มันชี้
                 let target_reach = if self.shares_ref_memory(param_ty) {
@@ -3004,11 +3011,10 @@ impl OwnershipVerifier {
                 } else {
                     self.write_reach(&arg.expr)
                 };
-                let escaped =
-                    self.check_ref_store(&root, args_sources.escaping(target_reach), &arg.span);
+                let escaped = self.check_ref_store(&root, values.escaping(target_reach), &arg.span);
                 self.diagnostics.extend(escaped);
                 if matches!(arg.expr.kind, ExprKind::Field { .. })
-                    && self.refers_to_inout_param(&args_sources)
+                    && self.refers_to_inout_param(&values)
                 {
                     self.emit_with_edit(
                         "E0209",
@@ -3028,7 +3034,7 @@ impl OwnershipVerifier {
                         },
                     );
                 }
-                if let Some(region) = self.escaping_region(&args_sources, target_reach) {
+                if let Some(region) = self.escaping_region(&values, target_reach) {
                     self.emit_with_edit(
                             "E0209",
                             "arena_escape",
@@ -3053,10 +3059,9 @@ impl OwnershipVerifier {
                     || self.write_reach(&arg.expr),
                     |r| r.min(self.write_reach(&arg.expr)),
                 );
-                let escaped =
-                    self.check_ref_store(&root, args_sources.escaping(target_reach), &arg.span);
+                let escaped = self.check_ref_store(&root, values.escaping(target_reach), &arg.span);
                 self.diagnostics.extend(escaped);
-                if let Some(region) = self.escaping_region(&args_sources, target_reach) {
+                if let Some(region) = self.escaping_region(&values, target_reach) {
                     self.emit_with_edit(
                         "E0209",
                         "arena_escape",
@@ -3087,7 +3092,7 @@ impl OwnershipVerifier {
                 let plain = self.is_plain_memory(param_ty);
                 let memory = self.expr_sources(&arg.expr).memory(!plain);
                 if is_inout {
-                    self.check_param_store(&memory, &args_sources, &arg.span);
+                    self.check_param_store(&memory, &values, &arg.span);
                 }
                 // หยิบสิ่งที่อยู่ลึกในอาร์กิวเมนต์อื่นขึ้นมาเก็บก็ได้
                 let inside = param_ty.and_then(|t| self.stored_types(t));
@@ -4303,20 +4308,32 @@ impl OwnershipVerifier {
         out
     }
 
-    /// สิ่งที่ฟังก์ชันอาจหยิบจากอาร์กิวเมนต์ไปไว้ในที่ซึ่งรับได้เฉพาะชนิด `into` (`None` = ไม่รู้)
+    /// ที่ซึ่งรับได้เฉพาะชนิด `into` (`None` = ไม่รู้) เก็บของจาก `arg` ได้หรือไม่
     ///
     /// Vex แปลง `[]u8` เป็น `str` โดยไม่คัดลอกไม่ได้ จึงตัดสิ่งที่ชนิดไม่ตรงออกได้
-    /// ยกเว้นเมื่อมี raw pointer ซึ่งแปลงเป็นชนิดใดก็ได้ (`P1`)
+    /// ยกเว้นเมื่อมี raw pointer ซึ่งแปลงเป็นชนิดใดก็ได้ (`P1`): ค่าแรกที่คืนจึงเป็น `None`
+    fn shared_types<'t>(
+        &self,
+        arg: &Expr,
+        into: Option<&'t BTreeSet<Type>>,
+    ) -> (Option<&'t BTreeSet<Type>>, bool) {
+        let mut from = BTreeSet::new();
+        let known = self
+            .infer_expr_type(arg)
+            .is_some_and(|t| self.collect_ref_types(&t, &mut from));
+        let into =
+            into.filter(|into| known && !from.iter().chain(into.iter()).any(Type::is_pointer));
+        (into, into.is_none_or(|into| !from.is_disjoint(into)))
+    }
+
+    /// สิ่งที่ฟังก์ชันอาจหยิบจากอาร์กิวเมนต์ไปไว้ในที่ซึ่งรับได้เฉพาะชนิด `into` (`None` = ไม่รู้)
     fn picked_sources(&self, args: &[CallArg], into: Option<&BTreeSet<Type>>) -> Sources {
         let mut out = Sources::default();
         for arg in args {
             let ty = self.infer_expr_type(&arg.expr);
             let plain = self.is_plain_memory(ty.as_ref());
-            let mut from = BTreeSet::new();
-            let arg_known = ty.is_some_and(|t| self.collect_ref_types(&t, &mut from));
-            let into = into
-                .filter(|into| arg_known && !from.iter().chain(into.iter()).any(Type::is_pointer));
-            if into.is_some_and(|into| from.is_disjoint(into)) {
+            let (into, storable) = self.shared_types(&arg.expr, into);
+            if !storable {
                 continue;
             }
             // ฟังก์ชันอาจ `join` แล้วคืนผลลัพธ์ ซึ่งมีอายุตามสิ่งที่งานยืมไป ไม่ใช่ตามตัว `Task`

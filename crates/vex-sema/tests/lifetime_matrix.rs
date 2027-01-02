@@ -430,6 +430,121 @@ fn results_point_only_into_arguments_that_share_a_type() {
     assert_none(&failures);
 }
 
+/// ฟังก์ชันเก็บอาร์กิวเมนต์ลงใน `inout` หรือ `Channel` ได้เมื่อมีชนิดที่ถือหน่วยความจำร่วมกันเท่านั้น
+#[test]
+fn calls_store_only_what_the_target_type_can_hold() {
+    let mut failures = Vec::new();
+    for (target_ty, target, arg_ty, arg, escapes) in [
+        // เก็บได้ จึงต้องปฏิเสธ
+        ("inout []u8", "inout ob", "[]u8", "bytes", true),
+        ("inout Vec[str]", "inout ovs", "str", "s", true),
+        ("inout Vec[str]", "inout ovs", "[]str", "words", true),
+        ("inout Vec[[]u8]", "inout ovb", "[]u8", "bytes", true),
+        ("inout W", "inout w", "str", "s", true),
+        ("inout E", "inout e", "str", "s", true),
+        ("inout []str", "inout os", "S", "S { m: s }", true),
+        ("inout []str", "inout os", "E", "E.M(s)", true),
+        ("inout []u8", "inout ob", "*mut u8", "&bytes[0]", true),
+        ("inout Vec[u8]", "inout ov", "*mut u8", "&bytes[0]", true),
+        ("inout *mut u8", "inout op", "str", "s", true),
+        ("Channel[str]", "oc", "str", "s", true),
+        ("Channel[str]", "oc", "S", "S { m: s }", true),
+        // เก็บไม่ได้ จึงต้องผ่าน
+        ("inout Vec[u8]", "inout ov", "str", "s", false),
+        ("inout Vec[u8]", "inout ov", "[]u8", "bytes", false),
+        ("inout Vec[u8]", "inout ov", "[]str", "words", false),
+        ("inout Vec[u8]", "inout ov", "S", "S { m: s }", false),
+        ("inout Vec[u8]", "inout ov", "E", "E.M(s)", false),
+        ("inout Vec[u8]", "inout n.v", "str", "s", false),
+        ("inout N", "inout n", "str", "s", false),
+        ("inout Map[i64, i64]", "inout om", "str", "s", false),
+        ("inout []u8", "inout ob", "str", "s", false),
+        ("inout []i64", "inout oi", "[]u8", "bytes", false),
+        ("inout str", "inout ot", "[]u8", "bytes", false),
+        ("Channel[str]", "oc", "[]u8", "bytes", false),
+    ] {
+        let (mode, ty) = target_ty
+            .strip_prefix("inout ")
+            .map_or(("", target_ty), |t| ("inout ", t));
+        // ฟังก์ชัน generic รับ container ตรงๆ ไม่ได้ (`E0212`)
+        let container = ty.starts_with("Vec") || ty.starts_with("Map");
+        for (generics, param) in [("", arg_ty), ("[A]", "A")] {
+            if container && !generics.is_empty() {
+                continue;
+            }
+            let src = format!(
+                r#"package main
+use std/collections
+
+type S struct {{
+    m str
+}}
+
+type E enum {{
+    None
+    M(str)
+}}
+
+type N struct {{
+    v Vec[u8]
+}}
+
+type W struct {{
+    v Vec[u8]
+    m str
+}}
+
+func put{generics}({mode}t {ty}, a {param}) {{ }}
+
+func main() i32 {{
+    @arena(4096) {{
+        var ob []u8 = arena_alloc(4)
+        var os []str = arena_alloc(1)
+        var oi []i64 = arena_alloc(1)
+        var ot str = "lit"
+        var op = &ob[0]
+        var ov Vec[u8] = collections.vec_new(1)
+        var ovs Vec[str] = collections.vec_new(1)
+        var ovb Vec[[]u8] = collections.vec_new(1)
+        var om Map[i64, i64] = collections.map_new(1)
+        var n = N {{ v: collections.vec_new(1) }}
+        var w = W {{ v: collections.vec_new(1), m: "lit" }}
+        var e = E.None
+        var oc Channel[str] = chan_new(1)
+        @arena(1024) {{
+            s := arena_str("in")
+            var words []str = arena_alloc(1)
+            words[0] = s
+            var bytes []u8 = arena_alloc(1)
+            put({target}, {arg})
+        }}
+    }}
+    return 0
+}}
+"#
+            );
+            let got = codes(&src);
+            if escapes != is_escape(&got) || !escapes && !got.is_empty() {
+                failures.push(format!("{arg_ty} into {target_ty}{generics}: {got:?}"));
+            }
+        }
+    }
+    assert_none(&failures);
+}
+
+/// ใน `f` เองก็เช่นกัน: ส่งพารามิเตอร์คู่กันได้เมื่อปลายทางเก็บมันไม่ได้ (`D-033`)
+#[test]
+fn parameters_pass_beside_targets_that_cannot_hold_them() {
+    for (value, escapes) in [("[]u8", false), ("str", true)] {
+        let src = format!(
+            "package main\nfunc put(inout b []str, s {value}) {{ }}\nfunc f(b []str, s {value}) {{\n    var q = b\n    put(inout q, s)\n}}\nfunc main() i32 {{ return 0 }}\n"
+        );
+        let got = codes(&src);
+        assert_eq!(is_escape(&got), escapes, "[]str beside {value}: {got:?}");
+        assert!(escapes || got.is_empty(), "{got:?}");
+    }
+}
+
 /// ที่เก็บชั้นในคืนของชั้นนอกออกไปได้ แต่ถ้ามีของชั้นในปนอยู่แม้ชิ้นเดียวต้องปฏิเสธ
 #[test]
 fn reading_inner_storage_follows_what_was_stored() {
