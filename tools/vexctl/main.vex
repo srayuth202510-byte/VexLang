@@ -8,7 +8,6 @@ use std/text
 
 extern "C" {
     func chdir(path *const u8) i32
-    func mkdir(path *const u8, mode u32) i32
     func fork() i32
     func execvp(file *const u8, argv *const *const u8) i32
     func waitpid(pid i32, status *mut i32, options i32) i32
@@ -108,9 +107,12 @@ func run_vex(opts Options, sub str, target str, output str) i32 {
 // สร้างโฟลเดอร์ `target` (ถ้ายังไม่มี) แล้วเรียก `vex build` ไปยัง `target/<name>`
 func build(opts Options, name str) i32 {
     @arena(65536) {
-        unsafe {
-            // มีโฟลเดอร์อยู่แล้วไม่ใช่ปัญหา; ถ้าสร้างไม่ได้จริง `vex build` จะรายงานเอง
-            _ = mkdir("target", 0o755)
+        match fs.create_dir("target") {
+            Ok(_) {}
+            Err(why) {
+                fail(arena_str("cannot create target: ", why))
+                return 1
+            }
         }
         return run_vex(opts, "build", "main.vex", arena_str("target/", name))
     }

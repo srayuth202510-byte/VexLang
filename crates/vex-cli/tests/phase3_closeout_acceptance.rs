@@ -142,6 +142,24 @@ fn vexctl_drives_a_real_project() {
     let built = output(&mut Command::new(project.0.join("target/demo")));
     assert_eq!(built.status.code(), Some(7));
 
+    // มี `target/` อยู่แล้วต้อง build ซ้ำได้ แต่ถ้า `target` เป็นไฟล์ต้องบอกสาเหตุ
+    let again = run(&["build", p]);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr));
+    let blocked = TempDir::new("vexctl_blocked");
+    for file in ["vex.toml", "main.vex"] {
+        must(
+            std::fs::copy(project.0.join(file), blocked.0.join(file)),
+            "copy project",
+        );
+    }
+    blocked.write("target", "not a directory");
+    let failed = run(&["build", path_str(&blocked.0)]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(
+        text(&failed.stderr),
+        "vexctl: cannot create target: already exists\n"
+    );
+
     // เทสต์ตก: `ci` ต้องส่ง exit code ต่อและไม่ build ต่อ
     must(
         std::fs::remove_file(project.0.join("target/demo")),
