@@ -4430,6 +4430,20 @@ impl<'m> FnLowerer<'m> {
         if let Type::Vec(elem_sema) = map_sema {
             let elem_ir = self.module.sema_to_ir(&elem_sema, span)?;
             return match method {
+                "append_str" => {
+                    let mut parts = Vec::with_capacity(args.len());
+                    for a in args {
+                        parts.push(self.lower_text_value(&a.expr)?);
+                    }
+                    self.emit_void(
+                        IrInstKind::VecAppendText {
+                            vec: map_val,
+                            parts,
+                        },
+                        span.clone(),
+                    );
+                    None
+                }
                 "push" => {
                     let (val, _, _) = self.lower_expr(&args.first()?.expr, Some(&elem_sema))?;
                     self.emit_void(

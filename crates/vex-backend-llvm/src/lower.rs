@@ -350,6 +350,7 @@ declare zeroext i8 @__vex_fs_read_file(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_write_file(ptr, i64, ptr, i64, ptr)\n\
 declare ptr @__vex_vec_new(i64, i64, i64)\n\
 declare zeroext i8 @__vex_vec_grow(ptr)\n\
+declare zeroext i8 @__vex_vec_append_text(ptr, ptr, i64)\n\
 declare zeroext i8 @__vex_vec_get(ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_vec_pop(ptr, ptr)\n\
 declare i64 @__vex_vec_len(ptr)\n\
@@ -2337,6 +2338,19 @@ impl FnEmitter<'_, '_> {
                 self.emit_vec_push(&vp, &lv, *elem_ty, &inst.span)?;
                 LlvmVal::Void
             }
+            IrInstKind::VecAppendText { vec, parts } => {
+                let (_, vp) = self.scalar(*vec, &inst.span)?;
+                let (arr, count) = self.lower_text_parts(parts, &inst.span)?;
+                let failed = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {failed} = call zeroext i8 @__vex_vec_append_text(ptr {vp}, ptr {arr}, i64 {count})"
+                );
+                let is_failed = self.fresh();
+                let _ = writeln!(self.body, "  {is_failed} = icmp ne i8 {failed}, 0");
+                self.emit_check_i1(&is_failed, "out of memory", "หน่วยความจำไม่พอ", &inst.span);
+                LlvmVal::Void
+            }
             IrInstKind::VecGet {
                 vec,
                 index,
@@ -2784,21 +2798,20 @@ impl FnEmitter<'_, '_> {
         res
     }
 
-    fn lower_arena_concat(
+    /// วางค่าที่จะต่อเป็นข้อความเรียงบน stack; คืนที่อยู่กับจำนวน
+    fn lower_text_parts(
         &mut self,
-        handle: ValueId,
         parts: &[(TextKind, ValueId)],
         span: &Span,
-    ) -> Result<LlvmVal, Box<Diagnostic>> {
-        let (_, h) = self.scalar(handle, span)?;
+    ) -> Result<(String, u32), Box<Diagnostic>> {
         let count = u32::try_from(parts.len())
             .ok()
             .filter(|n| *n <= u32::MAX / 24)
             .ok_or_else(|| {
                 backend_err(
                     span,
-                    "too many values in `arena_str(...)`",
-                    "`arena_str(...)` มีค่ามากเกินไป",
+                    "too many values to join into text",
+                    "ต่อข้อความจากค่ามากเกินไป",
                 )
             })?;
         // ช่องละ 24 ไบต์ ตรงกับ `TextPart` ใน `rt/vexrt.zig`
@@ -2825,6 +2838,17 @@ impl FnEmitter<'_, '_> {
                 text_kind_code(*kind)
             );
         }
+        Ok((arr, count))
+    }
+
+    fn lower_arena_concat(
+        &mut self,
+        handle: ValueId,
+        parts: &[(TextKind, ValueId)],
+        span: &Span,
+    ) -> Result<LlvmVal, Box<Diagnostic>> {
+        let (_, h) = self.scalar(handle, span)?;
+        let (arr, count) = self.lower_text_parts(parts, span)?;
         let len_slot = self.alloc_scalar("i64", 8);
         let fs = self.mod_emit.intern_rodata(span.file.as_bytes());
         let p = self.fresh();

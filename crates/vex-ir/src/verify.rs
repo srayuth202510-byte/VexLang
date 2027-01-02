@@ -1439,6 +1439,17 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, IrType::Void, span, "VecPush.result");
             }
+            IrInstKind::VecAppendText { vec, parts } => {
+                if let Some(vt) = self.check_value_use(ctx, *vec, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Ptr, span, "VecAppendText.vec");
+                }
+                for (kind, val) in parts {
+                    if let Some(vt) = self.check_value_use(ctx, *val, b_idx, use_pos, span) {
+                        self.verify_type_eq(vt, kind.ir_type(), span, "VecAppendText.part");
+                    }
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Void, span, "VecAppendText.result");
+            }
             IrInstKind::VecGet {
                 vec,
                 index,

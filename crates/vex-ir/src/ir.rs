@@ -833,6 +833,11 @@ pub enum IrInstKind {
         val: ValueId,
         elem_ty: IrType,
     },
+    /// ต่อหลายค่าเป็นข้อความท้าย `Vec[u8]` โดยขยายที่เก็บไม่เกินหนึ่งครั้ง (`D-057`)
+    VecAppendText {
+        vec: ValueId,
+        parts: Vec<(TextKind, ValueId)>,
+    },
     /// อ่านสมาชิก `Vec[T]` คืน `Result[T, str]`
     VecGet {
         vec: ValueId,
@@ -1244,6 +1249,10 @@ impl IrInstKind {
             } => {
                 f(vec);
                 f(val);
+            }
+            Self::VecAppendText { vec, parts } => {
+                f(vec);
+                parts.iter_mut().for_each(|(_, v)| f(v));
             }
             Self::VecGet {
                 vec,

@@ -4687,7 +4687,16 @@ impl Checker {
     ) -> Option<Type> {
         let is_mut_method = matches!(
             method,
-            "Insert" | "Remove" | "Fail" | "Assert" | "eq" | "must" | "push" | "insert" | "pop"
+            "Insert"
+                | "Remove"
+                | "Fail"
+                | "Assert"
+                | "eq"
+                | "must"
+                | "push"
+                | "insert"
+                | "pop"
+                | "append_str"
         );
         let base_ty = if is_mut_method {
             self.check_assign_target(base)?
@@ -4972,6 +4981,31 @@ impl Checker {
                             "ห้ามเก็บ `Task[T]` ไว้ใน `Vec`",
                         );
                     }
+                    Some(Type::Void)
+                }
+                "append_str" => {
+                    if *elem != Type::U8 {
+                        let found = elem.display_name();
+                        self.emit(
+                            "E0202",
+                            "type_mismatch",
+                            base.span.clone(),
+                            format!("`append_str` appends text to `Vec[u8]`, found `Vec[{found}]`"),
+                            format!("`append_str` ต่อข้อความได้เฉพาะ `Vec[u8]` แต่พบ `Vec[{found}]`"),
+                        );
+                        return None;
+                    }
+                    if args.is_empty() {
+                        self.emit(
+                            "E0202",
+                            "wrong_arity",
+                            span.clone(),
+                            "`Vec.append_str` expects at least 1 argument, found 0",
+                            "`Vec.append_str` ต้องการอย่างน้อย 1 อาร์กิวเมนต์ แต่พบ 0",
+                        );
+                        return None;
+                    }
+                    self.check_text_args(args, "`Vec.append_str` appends", "`Vec.append_str` ต่อ");
                     Some(Type::Void)
                 }
                 "len" => {

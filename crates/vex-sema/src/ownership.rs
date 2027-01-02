@@ -2442,7 +2442,7 @@ impl OwnershipVerifier {
             }
             let written = matches!(
                 name.as_str(),
-                "Insert" | "Remove" | "push" | "pop" | "insert"
+                "Insert" | "Remove" | "push" | "pop" | "insert" | "append_str"
             )
             .then(|| Self::extract_place_path(base))
             .flatten();
@@ -2702,6 +2702,13 @@ impl OwnershipVerifier {
                 {
                     self.emit_owned_element_forbidden(&last.expr);
                 }
+            }
+            // คัดลอกแต่ไบต์ ไม่เก็บ `str` จึงไม่มีอะไรหลุดจาก `@arena` แต่ข้อมูลลับยังเป็นความลับ (`D-057`)
+            if name == "append_str"
+                && any_arg_zero_tainted
+                && let Some(path) = Self::extract_place_path(base)
+            {
+                self.taint_stored_memory(&path.root);
             }
             // Local O(n) Type-Directed (`D-016`): SlotMap.Insert / Vec.push / Map.insert ห้ามเก็บค่าจาก @arena ชั้นในลง container ชั้นนอก
             if matches!(name.as_str(), "Insert" | "push" | "insert")
@@ -3740,7 +3747,7 @@ impl OwnershipVerifier {
                         _ => None,
                     },
                     Type::Vec(elem) => match name.as_str() {
-                        "push" => Some(Type::Void),
+                        "push" | "append_str" => Some(Type::Void),
                         "len" => Some(Type::Usize),
                         "get" | "pop" => Some(Type::Result {
                             ok: elem,

@@ -1119,6 +1119,26 @@ export fn __vex_vec_push(vec: ?*Vec, val: ?[*]const u8) u8 {
     @memcpy(v.at(v.len - 1), src);
     return 0;
 }
+/// ต่อหลายค่าเป็นข้อความท้าย `Vec[u8]` โดยขยายไม่เกินหนึ่งครั้ง; คืน 1 เมื่อหน่วยความจำไม่พอ โดย `v` ไม่เปลี่ยน
+export fn __vex_vec_append_text(vec: ?*Vec, parts_ptr: ?[*]const TextPart, count: u64) u8 {
+    const v = vec orelse return 0;
+    const parts = (parts_ptr orelse return 0)[0..@intCast(count)];
+    std.debug.assert(v.size == 1);
+    var scratch: Scalar = undefined;
+    var end = v.len;
+    for (parts) |*part| end = std.math.add(usize, end, part.bytes(&scratch).len) catch return 1;
+    if (end > v.cap) {
+        const cap = @max(std.math.mul(usize, v.cap, 2) catch end, end);
+        v.data = @ptrCast(grow(v.data, cap, 1) orelse return 1);
+        v.cap = cap;
+    }
+    for (parts) |*part| {
+        const bytes = part.bytes(&scratch);
+        @memcpy(v.data[v.len..][0..bytes.len], bytes);
+        v.len += bytes.len;
+    }
+    return 0;
+}
 export fn __vex_vec_get(vec: ?*const Vec, idx: u64, out: ?[*]u8) u8 {
     const dst = out orelse return 1;
     if (vec) |v| if (idx < v.len) {
@@ -2635,6 +2655,33 @@ test "map keeps every entry while it grows" {
             try expectEntries(m, kind, count);
         }
     }
+}
+
+test "append_text grows a logarithmic number of times" {
+    const v = __vex_vec_new(1, 1, 1) orelse return error.OutOfMemory;
+    defer __vex_vec_free(v);
+    const part: TextPart = .{ .a = @intFromPtr("x"), .b = 1, .kind = 5 };
+    var grown: usize = 0;
+    for (0..1_000_000) |_| {
+        const before = v.cap;
+        try std.testing.expectEqual(0, __vex_vec_append_text(v, @ptrCast(&part), 1));
+        grown += @intFromBool(v.cap != before);
+    }
+    try std.testing.expectEqual(1_000_000, v.len);
+    try std.testing.expect(grown <= 20);
+    for (v.data[0..v.len]) |b| try std.testing.expectEqual('x', b);
+}
+
+test "append_text leaves the vec alone when the length overflows" {
+    const v = __vex_vec_new(4, 1, 1) orelse return error.OutOfMemory;
+    defer __vex_vec_free(v);
+    const parts = [_]TextPart{
+        .{ .a = @intFromPtr("x"), .b = 1, .kind = 5 },
+        .{ .a = @intFromPtr("x"), .b = std.math.maxInt(u64), .kind = 5 },
+    };
+    try std.testing.expectEqual(1, __vex_vec_append_text(v, &parts, parts.len));
+    try std.testing.expectEqual(0, v.len);
+    try std.testing.expectEqual(4, v.cap);
 }
 
 test "map secrets are random" {

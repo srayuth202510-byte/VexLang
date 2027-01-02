@@ -343,6 +343,7 @@ struct RuntimeIds {
     fs_write_file: ClFuncId,
     vec_new: ClFuncId,
     vec_push: ClFuncId,
+    vec_append_text: ClFuncId,
     vec_get: ClFuncId,
     vec_pop: ClFuncId,
     vec_len: ClFuncId,
@@ -904,6 +905,12 @@ fn declare_runtime_helpers<M: Module>(
     vec_push_sig.params.push(AbiParam::new(ptr_ty));
     vec_push_sig.returns.push(AbiParam::new(types::I8));
 
+    let mut vec_append_text_sig = module.make_signature();
+    vec_append_text_sig.params.push(AbiParam::new(ptr_ty)); // vec
+    vec_append_text_sig.params.push(AbiParam::new(ptr_ty)); // parts
+    vec_append_text_sig.params.push(AbiParam::new(types::I64)); // count
+    vec_append_text_sig.returns.push(AbiParam::new(types::I8));
+
     let mut vec_get_sig = module.make_signature();
     vec_get_sig.params.push(AbiParam::new(ptr_ty));
     vec_get_sig.params.push(AbiParam::new(types::I64));
@@ -1073,6 +1080,7 @@ fn declare_runtime_helpers<M: Module>(
         fs_write_file: decl(module, "__vex_fs_write_file", &fs_data_sig)?,
         vec_new: decl(module, "__vex_vec_new", &vec_new_sig)?,
         vec_push: decl(module, "__vex_vec_push", &vec_push_sig)?,
+        vec_append_text: decl(module, "__vex_vec_append_text", &vec_append_text_sig)?,
         vec_get: decl(module, "__vex_vec_get", &vec_get_sig)?,
         vec_pop: decl(module, "__vex_vec_pop", &vec_pop_sig)?,
         vec_len: decl(module, "__vex_vec_len", &ptr_to_u64_sig)?,
@@ -1843,6 +1851,51 @@ impl<M: Module> FnLowerer<'_, '_, M> {
         }
     }
 
+    /// วางค่าที่จะต่อเป็นข้อความเรียงบน stack; คืนที่อยู่กับจำนวน
+    fn lower_text_parts(
+        &mut self,
+        parts: &[(TextKind, ValueId)],
+        span: &Span,
+    ) -> Result<(ClValue, ClValue), Box<Diagnostic>> {
+        let count = u32::try_from(parts.len())
+            .ok()
+            .filter(|n| *n <= u32::MAX / 24)
+            .ok_or_else(|| {
+                backend_err(
+                    span,
+                    "too many values to join into text",
+                    "ต่อข้อความจากค่ามากเกินไป",
+                )
+            })?;
+        // ช่องละ 24 ไบต์ ตรงกับ `TextPart` ใน `rt/vexrt.zig`
+        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            count * 24,
+            3,
+        ));
+        let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+        let mut off = 0i32;
+        for (kind, val) in parts {
+            let (a, b) = if *kind == TextKind::Str {
+                let (p, l) = self.str_pair(*val, span)?;
+                (self.widen_to_i64(p), self.widen_to_i64(l))
+            } else {
+                let v = self.scalar(*val, span)?;
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                (self.text_scalar_bits(*kind, v), zero)
+            };
+            let kind = self.builder.ins().iconst(types::I64, text_kind_code(*kind));
+            for (field, v) in [(0, a), (8, b), (16, kind)] {
+                self.builder
+                    .ins()
+                    .store(MemFlags::new(), v, base, off + field);
+            }
+            off += 24;
+        }
+        let count = self.builder.ins().iconst(types::I64, i64::from(count));
+        Ok((base, count))
+    }
+
     /// บิต 64 ตัวของค่าที่ไม่ใช่ `str`; ทศนิยมส่งเป็นบิตของ `f64` เสมอ
     fn text_scalar_bits(&mut self, kind: TextKind, v: ClValue) -> ClValue {
         match kind {
@@ -2555,48 +2608,13 @@ impl<M: Module> FnLowerer<'_, '_, M> {
             }
             IrInstKind::ArenaConcat { handle, parts } => {
                 let h = self.scalar(*handle, &inst.span)?;
-                let count = u32::try_from(parts.len())
-                    .ok()
-                    .filter(|n| *n <= u32::MAX / 24)
-                    .ok_or_else(|| {
-                        backend_err(
-                            &inst.span,
-                            "too many values in `arena_str(...)`",
-                            "`arena_str(...)` มีค่ามากเกินไป",
-                        )
-                    })?;
-                // ช่องละ 24 ไบต์ ตรงกับ `TextPart` ใน `rt/vexrt.zig`
-                let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    count * 24,
-                    3,
-                ));
-                let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
-                let mut off = 0i32;
-                for (kind, val) in parts {
-                    let (a, b) = if *kind == TextKind::Str {
-                        let (p, l) = self.str_pair(*val, &inst.span)?;
-                        (self.widen_to_i64(p), self.widen_to_i64(l))
-                    } else {
-                        let v = self.scalar(*val, &inst.span)?;
-                        let zero = self.builder.ins().iconst(types::I64, 0);
-                        (self.text_scalar_bits(*kind, v), zero)
-                    };
-                    let kind = self.builder.ins().iconst(types::I64, text_kind_code(*kind));
-                    for (field, v) in [(0, a), (8, b), (16, kind)] {
-                        self.builder
-                            .ins()
-                            .store(MemFlags::new(), v, base, off + field);
-                    }
-                    off += 24;
-                }
+                let (base, count) = self.lower_text_parts(parts, &inst.span)?;
                 let len_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
                     3,
                 ));
                 let len_ptr = self.builder.ins().stack_addr(self.ptr_ty, len_slot, 0);
-                let count = self.builder.ins().iconst(types::I64, i64::from(count));
                 let (file_p, file_l) =
                     self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
                 let line = self
@@ -3788,6 +3806,17 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     .module
                     .declare_func_in_func(self.rt.vec_push, self.builder.func);
                 let call = self.builder.ins().call(f, &[vptr, tmp_ptr]);
+                let failed = self.builder.inst_results(call)[0];
+                self.emit_check_or_continue(failed, "out of memory", "หน่วยความจำไม่พอ", &inst.span)?;
+                LoweredVal::Void
+            }
+            IrInstKind::VecAppendText { vec, parts } => {
+                let vptr = self.scalar(*vec, &inst.span)?;
+                let (base, count) = self.lower_text_parts(parts, &inst.span)?;
+                let f = self
+                    .module
+                    .declare_func_in_func(self.rt.vec_append_text, self.builder.func);
+                let call = self.builder.ins().call(f, &[vptr, base, count]);
                 let failed = self.builder.inst_results(call)[0];
                 self.emit_check_or_continue(failed, "out of memory", "หน่วยความจำไม่พอ", &inst.span)?;
                 LoweredVal::Void

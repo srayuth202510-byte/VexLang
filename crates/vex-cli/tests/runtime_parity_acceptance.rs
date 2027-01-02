@@ -349,6 +349,19 @@ const PRINT: &[Case] = &[
         }"#,
     ),
     case(
+        "vec_append_text",
+        &["vec_append_text"],
+        r#"
+        var v Vec[u8] = collections.vec_new(1)
+        v.append_str("a", 1, -2, true, 0.5, f32(0.1), "", "ก")
+        for var i usize = 0; i < v.len(); i += 1 {
+            match v.get(i) {
+                Ok(b) { io.println(b) }
+                Err(e) { io.println(e) }
+            }
+        }"#,
+    ),
+    case(
         "print_joined",
         &["arena_concat"],
         r#"
