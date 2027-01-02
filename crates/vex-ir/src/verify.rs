@@ -1397,7 +1397,9 @@ impl<'a> Verifier<'a> {
                     | crate::StdOp::IoPrintInt { .. }
                     | crate::StdOp::IoPrintBool { .. }
                     | crate::StdOp::IoPrintFloat { .. }
-                    | crate::StdOp::OsExit => IrType::Void,
+                    | crate::StdOp::OsExit
+                    | crate::StdOp::FmtAppend { .. } => IrType::Void,
+                    crate::StdOp::FmtArena { .. } => IrType::Str,
                     crate::StdOp::OsArgs => IrType::Slice,
                     crate::StdOp::ClockNowMs => IrType::U64,
                     crate::StdOp::TextFromUtf8

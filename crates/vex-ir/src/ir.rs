@@ -356,6 +356,22 @@ impl TraceEventKind {
     }
 }
 
+/// รูปแบบตัวเลขของ `std/fmt` (`D-062`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FmtKind {
+    Fixed = 0,
+    Int = 1,
+    Uint = 2,
+    Hex = 3,
+}
+
+impl FmtKind {
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+}
+
 /// รายการ built-in stdlib calls ระดับ IR (`D-022`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StdOp {
@@ -411,6 +427,14 @@ pub enum StdOp {
     ProcessRunIn,
     ProcessCapture,
     ProcessCaptureIn,
+    /// `D-062`
+    FmtAppend {
+        kind: FmtKind,
+    },
+    /// จองผลลัพธ์ใน `@arena` ตัวแรก
+    FmtArena {
+        kind: FmtKind,
+    },
 }
 
 impl StdOp {
@@ -441,6 +465,11 @@ impl StdOp {
                 IrType::Ptr,
                 IrType::Usize,
             ],
+            Self::FmtAppend { kind } | Self::FmtArena { kind } => match kind {
+                FmtKind::Fixed => &[IrType::Ptr, IrType::F64, IrType::Usize],
+                FmtKind::Int => &[IrType::Ptr, IrType::I64, IrType::Usize],
+                FmtKind::Uint | FmtKind::Hex => &[IrType::Ptr, IrType::U64, IrType::Usize],
+            },
             Self::IoReadLine | Self::OsArgs | Self::ClockNowMs => &[],
             Self::TextUtf8ByteLen
             | Self::TextUtf8CodepointCount

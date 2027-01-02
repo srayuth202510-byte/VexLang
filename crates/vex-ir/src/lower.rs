@@ -3304,7 +3304,15 @@ impl<'m> FnLowerer<'m> {
                 && self.lookup_var(alias).is_none()
                 && matches!(
                     alias.as_str(),
-                    "text" | "io" | "collections" | "os" | "net" | "clock" | "fs" | "process"
+                    "text"
+                        | "io"
+                        | "collections"
+                        | "os"
+                        | "net"
+                        | "clock"
+                        | "fs"
+                        | "process"
+                        | "fmt"
                 )
             {
                 return self.lower_std_call(alias, name, args, expected, span);
@@ -3822,11 +3830,32 @@ impl<'m> FnLowerer<'m> {
                 },
                 Some((IrType::I32, IrType::Str)),
             ),
+            ("fmt", "fixed" | "int" | "uint" | "hex") => {
+                let kind = match func {
+                    "fixed" => crate::FmtKind::Fixed,
+                    "int" => crate::FmtKind::Int,
+                    "uint" => crate::FmtKind::Uint,
+                    _ => crate::FmtKind::Hex,
+                };
+                (StdOp::FmtAppend { kind }, Type::Void, None)
+            }
+            ("fmt", "fixed_str" | "int_str" | "uint_str" | "hex_str") => {
+                let kind = match func {
+                    "fixed_str" => crate::FmtKind::Fixed,
+                    "int_str" => crate::FmtKind::Int,
+                    "uint_str" => crate::FmtKind::Uint,
+                    _ => crate::FmtKind::Hex,
+                };
+                (StdOp::FmtArena { kind }, Type::Str, None)
+            }
             _ => return None,
         };
         let mut arg_vals = Vec::with_capacity(args.len() + 1);
         let mut vecs = Vec::new();
-        if matches!(op, StdOp::TextFromUtf8 | StdOp::FsReadDir) {
+        if matches!(
+            op,
+            StdOp::TextFromUtf8 | StdOp::FsReadDir | StdOp::FmtArena { .. }
+        ) {
             arg_vals.push(*self.arena_handles.last()?);
         }
         for a in args {
@@ -3838,6 +3867,9 @@ impl<'m> FnLowerer<'m> {
                     IrType::Str => Some(Type::Str),
                     IrType::Usize => Some(Type::Usize),
                     IrType::I32 => Some(Type::I32),
+                    IrType::I64 => Some(Type::I64),
+                    IrType::U64 => Some(Type::U64),
+                    IrType::F64 => Some(Type::F64),
                     _ => None,
                 });
             let (v, sema_ty, ty) = self.lower_moving(&a.expr, want.as_ref())?;

@@ -929,3 +929,33 @@ fn read_dir_stores_arena_text() {
     }
     assert_none(&failures);
 }
+
+/// `fmt.*_str` จองข้อความใน `@arena` ชั้นในสุด จึงหนีออกนอกขอบเขตไม่ได้ (`D-062`)
+#[test]
+fn fmt_arena_text_cannot_escape() {
+    let mut failures = Vec::new();
+    for call in [
+        "fmt.fixed_str(3.14, 2)",
+        "fmt.int_str(7, 3)",
+        "fmt.uint_str(7, 3)",
+        "fmt.hex_str(255, 4)",
+    ] {
+        let src = SPECIAL
+            .replace("use std/text", "use std/fmt\nuse std/text")
+            .replace("%BODY", &format!("ov = {call}"))
+            .replace("%X", "\"lit\"");
+        let got = codes(&src);
+        if !is_escape(&got) {
+            failures.push(format!("{call}: expected E0209, got {got:?}"));
+        }
+        let safe = SPECIAL
+            .replace("use std/text", "use std/fmt\nuse std/text")
+            .replace("%BODY", &format!("tmp := {call}\n _ = tmp.len"))
+            .replace("%X", "\"lit\"");
+        let got_safe = codes(&safe);
+        if !got_safe.is_empty() {
+            failures.push(format!("{call} (safe): expected ok, got {got_safe:?}"));
+        }
+    }
+    assert_none(&failures);
+}

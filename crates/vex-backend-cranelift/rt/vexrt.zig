@@ -960,6 +960,371 @@ fn formatFloat(out: *Scalar, val: f64, single: bool) void {
     out.put(".0");
 }
 
+// --- std/fmt (`D-062`) ---
+
+const FormattedNumber = struct {
+    prefix: []const u8 = "",
+    lead_zeros: u64 = 0,
+    digits: []const u8 = "",
+    trail_zeros: u64 = 0,
+
+    fn totalLen(self: FormattedNumber) ?u64 {
+        var total: u64 = self.prefix.len;
+        total = std.math.add(u64, total, self.lead_zeros) catch return null;
+        total = std.math.add(u64, total, self.digits.len) catch return null;
+        total = std.math.add(u64, total, self.trail_zeros) catch return null;
+        return total;
+    }
+
+    fn writeTo(self: FormattedNumber, dst: [*]u8) void {
+        var at: usize = 0;
+        if (self.prefix.len > 0) {
+            @memcpy(dst[at .. at + self.prefix.len], self.prefix);
+            at += self.prefix.len;
+        }
+        if (self.lead_zeros > 0) {
+            const n: usize = @intCast(self.lead_zeros);
+            @memset(dst[at .. at + n], '0');
+            at += n;
+        }
+        if (self.digits.len > 0) {
+            @memcpy(dst[at .. at + self.digits.len], self.digits);
+            at += self.digits.len;
+        }
+        if (self.trail_zeros > 0) {
+            const n: usize = @intCast(self.trail_zeros);
+            @memset(dst[at .. at + n], '0');
+        }
+    }
+};
+
+fn formatUintInto(buf: *[64]u8, value: u64, base: u64) []const u8 {
+    const alphabet = "0123456789abcdef";
+    var i: usize = buf.len;
+    var n = value;
+    while (true) {
+        i -= 1;
+        buf[i] = alphabet[@intCast(n % base)];
+        n /= base;
+        if (n == 0) break;
+    }
+    return buf[i..];
+}
+
+const DEC_BASE: u64 = 1_000_000_000;
+const POW5_13: u64 = 1_220_703_125;
+const POW2_29: u64 = 1 << 29;
+
+fn pow5(n: usize) u64 {
+    var r: u64 = 1;
+    var i: usize = 0;
+    while (i < n) : (i += 1) r *= 5;
+    return r;
+}
+
+fn decMul(dec: *[160]u32, len: *usize, mult: u64) void {
+    var carry: u64 = 0;
+    var i: usize = 0;
+    while (i < len.*) : (i += 1) {
+        const cur = @as(u64, dec[i]) * mult + carry;
+        dec[i] = @intCast(cur % DEC_BASE);
+        carry = cur / DEC_BASE;
+    }
+    while (carry > 0) {
+        dec[len.*] = @intCast(carry % DEC_BASE);
+        len.* += 1;
+        carry /= DEC_BASE;
+    }
+}
+
+fn binMul(bin: *[84]u32, len: *usize, mult: u64) void {
+    var carry: u64 = 0;
+    var i: usize = 0;
+    while (i < len.*) : (i += 1) {
+        const cur = @as(u64, bin[i]) * mult + carry;
+        bin[i] = @truncate(cur);
+        carry = cur >> 32;
+    }
+    while (carry > 0) {
+        bin[len.*] = @truncate(carry);
+        len.* += 1;
+        carry >>= 32;
+    }
+}
+
+fn binGetBit(bin: *const [84]u32, len: usize, bit_idx: usize) u1 {
+    const word = bit_idx / 32;
+    if (word >= len) return 0;
+    const shift: u5 = @intCast(bit_idx % 32);
+    return @truncate(bin[word] >> shift);
+}
+
+fn binHasAnyBitBelow(bin: *const [84]u32, len: usize, bit_idx: usize) bool {
+    const word = bit_idx / 32;
+    const rem: u5 = @intCast(bit_idx % 32);
+    const full = @min(word, len);
+    var i: usize = 0;
+    while (i < full) : (i += 1) {
+        if (bin[i] != 0) return true;
+    }
+    if (word < len and rem > 0) {
+        const mask: u32 = (@as(u32, 1) << rem) - 1;
+        if ((bin[word] & mask) != 0) return true;
+    }
+    return false;
+}
+
+fn binShiftRight(bin: *[84]u32, len: *usize, shift: usize) void {
+    const word_shift = shift / 32;
+    if (word_shift >= len.*) {
+        len.* = 0;
+        return;
+    }
+    const bit_shift: u5 = @intCast(shift % 32);
+    const new_len = len.* - word_shift;
+    if (bit_shift == 0) {
+        var i: usize = 0;
+        while (i < new_len) : (i += 1) bin[i] = bin[i + word_shift];
+    } else {
+        const r_comp: u5 = @intCast(32 - @as(usize, bit_shift));
+        var i: usize = 0;
+        while (i < new_len) : (i += 1) {
+            var v = bin[i + word_shift] >> bit_shift;
+            if (i + word_shift + 1 < len.*) v |= bin[i + word_shift + 1] << r_comp;
+            bin[i] = v;
+        }
+    }
+    len.* = new_len;
+    while (len.* > 0 and bin[len.* - 1] == 0) len.* -= 1;
+}
+
+fn binAddOne(bin: *[84]u32, len: *usize) void {
+    var carry: u64 = 1;
+    var i: usize = 0;
+    while (i < len.* and carry > 0) : (i += 1) {
+        const cur = @as(u64, bin[i]) + carry;
+        bin[i] = @truncate(cur);
+        carry = cur >> 32;
+    }
+    if (carry > 0) {
+        bin[len.*] = @truncate(carry);
+        len.* += 1;
+    }
+}
+
+/// แปลง `mag >= 0` (ค่าจำกัด) เป็นทศนิยม `eff_prec` หลักด้วย **exact binary64 round half to even** (`D-062`)
+fn formatFixedExact(fbuf: *[1536]u8, mag: f64, eff_prec: usize) []const u8 {
+    if (mag == 0.0) {
+        fbuf[0] = '0';
+        if (eff_prec == 0) return fbuf[0..1];
+        fbuf[1] = '.';
+        @memset(fbuf[2 .. 2 + eff_prec], '0');
+        return fbuf[0 .. 2 + eff_prec];
+    }
+
+    const raw: u64 = @bitCast(mag);
+    const exp_bits = (raw >> 52) & 0x7ff;
+    const frac_bits = raw & ((@as(u64, 1) << 52) - 1);
+    const mant: u64 = if (exp_bits == 0) frac_bits else (@as(u64, 1) << 52) | frac_bits;
+    const exp2: i32 = if (exp_bits == 0) -1074 else @as(i32, @intCast(exp_bits)) - 1075;
+    const shift2: i32 = exp2 + @as(i32, @intCast(eff_prec));
+
+    var dec: [160]u32 = undefined;
+    var dec_len: usize = 0;
+
+    if (shift2 >= 0) {
+        var m = mant;
+        while (m > 0) {
+            dec[dec_len] = @intCast(m % DEC_BASE);
+            dec_len += 1;
+            m /= DEC_BASE;
+        }
+        var p5 = eff_prec;
+        while (p5 >= 13) : (p5 -= 13) decMul(&dec, &dec_len, POW5_13);
+        if (p5 > 0) decMul(&dec, &dec_len, pow5(p5));
+
+        var p2: usize = @intCast(shift2);
+        while (p2 >= 29) : (p2 -= 29) decMul(&dec, &dec_len, POW2_29);
+        if (p2 > 0) decMul(&dec, &dec_len, @as(u64, 1) << @as(u6, @intCast(p2)));
+    } else {
+        var bin: [84]u32 = undefined;
+        var bin_len: usize = 0;
+        if (mant != 0) {
+            bin[0] = @truncate(mant);
+            bin_len = 1;
+            const hi: u32 = @truncate(mant >> 32);
+            if (hi != 0) {
+                bin[1] = hi;
+                bin_len = 2;
+            }
+        }
+        var p5 = eff_prec;
+        while (p5 >= 13) : (p5 -= 13) binMul(&bin, &bin_len, POW5_13);
+        if (p5 > 0) binMul(&bin, &bin_len, pow5(p5));
+
+        const k: usize = @intCast(-shift2);
+        const half = binGetBit(&bin, bin_len, k - 1);
+        const sticky = binHasAnyBitBelow(&bin, bin_len, k - 1);
+        const lsb = binGetBit(&bin, bin_len, k);
+        const round_up = (half == 1) and (sticky or lsb == 1);
+
+        binShiftRight(&bin, &bin_len, k);
+        if (round_up) binAddOne(&bin, &bin_len);
+
+        while (bin_len > 0) {
+            var rem: u64 = 0;
+            var i = bin_len;
+            while (i > 0) {
+                i -= 1;
+                const cur = (rem << 32) | @as(u64, bin[i]);
+                bin[i] = @intCast(cur / DEC_BASE);
+                rem = cur % DEC_BASE;
+            }
+            while (bin_len > 0 and bin[bin_len - 1] == 0) bin_len -= 1;
+            dec[dec_len] = @intCast(rem);
+            dec_len += 1;
+        }
+    }
+
+    var dbuf: [1440]u8 = undefined;
+    var dlen: usize = 0;
+    if (dec_len == 0) {
+        dbuf[0] = '0';
+        dlen = 1;
+    } else {
+        var top_buf: [16]u8 = undefined;
+        var ti: usize = top_buf.len;
+        var top = dec[dec_len - 1];
+        while (true) {
+            ti -= 1;
+            top_buf[ti] = '0' + @as(u8, @intCast(top % 10));
+            top /= 10;
+            if (top == 0) break;
+        }
+        const top_slice = top_buf[ti..];
+        @memcpy(dbuf[0..top_slice.len], top_slice);
+        dlen = top_slice.len;
+        var li = dec_len - 1;
+        while (li > 0) {
+            li -= 1;
+            var v = dec[li];
+            var di: usize = 9;
+            while (di > 0) {
+                di -= 1;
+                dbuf[dlen + di] = '0' + @as(u8, @intCast(v % 10));
+                v /= 10;
+            }
+            dlen += 9;
+        }
+    }
+
+    const digits = dbuf[0..dlen];
+    if (eff_prec == 0) {
+        @memcpy(fbuf[0..digits.len], digits);
+        return fbuf[0..digits.len];
+    }
+    if (digits.len <= eff_prec) {
+        fbuf[0] = '0';
+        fbuf[1] = '.';
+        const zeros = eff_prec - digits.len;
+        @memset(fbuf[2 .. 2 + zeros], '0');
+        @memcpy(fbuf[2 + zeros .. 2 + zeros + digits.len], digits);
+        return fbuf[0 .. 2 + eff_prec];
+    }
+    const split = digits.len - eff_prec;
+    @memcpy(fbuf[0..split], digits[0..split]);
+    fbuf[split] = '.';
+    @memcpy(fbuf[split + 1 .. split + 1 + eff_prec], digits[split..]);
+    return fbuf[0 .. digits.len + 1];
+}
+
+/// จัดรูปแบบตัวเลขตาม `D-062`: 0 = fixed (`round half to even`), 1 = int, 2 = uint, 3 = hex
+fn formatNumber(fbuf: *[1536]u8, ibuf: *[64]u8, kind: u8, bits: u64, param: u64) ?FormattedNumber {
+    switch (kind) {
+        0 => {
+            const val: f64 = @bitCast(bits);
+            if (std.math.isNan(val)) return .{ .digits = "NaN" };
+            const prefix: []const u8 = if (std.math.signbit(val)) "-" else "";
+            const mag = @abs(val);
+            if (std.math.isInf(mag)) return .{ .prefix = prefix, .digits = "inf" };
+            const eff_prec: usize = @intCast(@min(param, 1074));
+            const trail_zeros = param - @as(u64, eff_prec);
+            const digits = formatFixedExact(fbuf, mag, eff_prec);
+            return .{
+                .prefix = prefix,
+                .digits = digits,
+                .trail_zeros = trail_zeros,
+            };
+        },
+        1 => {
+            const n: i64 = @bitCast(bits);
+            const prefix: []const u8 = if (n < 0) "-" else "";
+            const digits = formatUintInto(ibuf, @abs(n), 10);
+            const used = @as(u64, prefix.len + digits.len);
+            return .{
+                .prefix = prefix,
+                .lead_zeros = if (param > used) param - used else 0,
+                .digits = digits,
+            };
+        },
+        2, 3 => {
+            const base: u64 = if (kind == 3) 16 else 10;
+            const digits = formatUintInto(ibuf, bits, base);
+            const used: u64 = digits.len;
+            return .{
+                .lead_zeros = if (param > used) param - used else 0,
+                .digits = digits,
+            };
+        },
+        else => return null,
+    }
+}
+
+/// ต่อท้ายตัวเลขที่จัดรูปแบบแล้วลง `Vec[u8]`; คืน 0 เมื่อสำเร็จ, 1 เมื่อ OOM หรือความยาวล้น (`D-062`)
+export fn __vex_fmt_append(out_vec: ?*Vec, kind: u8, bits: u64, param: u64) u8 {
+    const v = out_vec orelse return 1;
+    std.debug.assert(v.size == 1);
+    var fbuf: [1536]u8 = undefined;
+    var ibuf: [64]u8 = undefined;
+    const fmt = formatNumber(&fbuf, &ibuf, kind, bits, param) orelse return 1;
+    const add_u64 = fmt.totalLen() orelse return 1;
+    const add = std.math.cast(usize, add_u64) orelse return 1;
+    const end = std.math.add(usize, v.len, add) catch return 1;
+    if (end > v.cap) {
+        const cap = @max(std.math.mul(usize, v.cap, 2) catch end, end);
+        v.data = @ptrCast(grow(v.data, cap, 1) orelse return 1);
+        v.cap = cap;
+    }
+    fmt.writeTo(v.data + v.len);
+    v.len = end;
+    return 0;
+}
+
+/// จองผลลัพธ์พร้อม NUL ท้ายใน `@arena`; คืน `null` เมื่อ arena เต็มหรือความยาวล้น (`D-062`)
+export fn __vex_fmt_arena(
+    arena: ?*Bump,
+    kind: u8,
+    bits: u64,
+    param: u64,
+    out_len: ?*u64,
+    file: ?[*]const u8,
+    file_len: u64,
+    line: u32,
+    col: u32,
+) ?[*]const u8 {
+    const len_dst = out_len orelse return null;
+    var fbuf: [1536]u8 = undefined;
+    var ibuf: [64]u8 = undefined;
+    const fmt = formatNumber(&fbuf, &ibuf, kind, bits, param) orelse return null;
+    const total = fmt.totalLen() orelse return null;
+    const needed = std.math.add(u64, total, 1) catch return null;
+    const dst = __vex_arena_alloc(arena, needed, 1, 1, file, file_len, line, col) orelse return null;
+    fmt.writeTo(dst);
+    dst[@intCast(total)] = 0;
+    len_dst.* = total;
+    return dst;
+}
+
 /// สิ่งที่ `puts`/`printf` ของ C ค้างไว้ต้องออกก่อน
 fn syncStdout() void {
     _ = fflush(c_stdout.*);
@@ -3689,4 +4054,50 @@ test "fs_read_to_vec appends, enforces max_bytes, and rolls back" {
     try std.testing.expectEqual(@as(u8, 0), __vex_fs_read_to_vec(data_path.ptr, data_path.len, v, 5, &res));
     try std.testing.expectEqual(@as(u64, 5), res.count);
     try std.testing.expectEqualStrings("!hello", v.data[0..v.len]);
+}
+
+fn checkFmt(kind: u8, bits: u64, param: u64, expected: []const u8) !void {
+    const v = __vex_vec_new(4, 1, 1) orelse return error.OutOfMemory;
+    defer __vex_vec_free(v);
+    try std.testing.expectEqual(@as(u8, 0), __vex_fmt_append(v, kind, bits, param));
+    try std.testing.expectEqualStrings(expected, v.data[0..v.len]);
+}
+
+test "fmt formats fixed half-to-even, ints, uints, and hex" {
+    try checkFmt(0, @bitCast(@as(f64, 3.14159)), 2, "3.14");
+    try checkFmt(0, @bitCast(@as(f64, 0.5)), 0, "0");
+    try checkFmt(0, @bitCast(@as(f64, 1.5)), 0, "2");
+    try checkFmt(0, @bitCast(@as(f64, 2.5)), 0, "2");
+    try checkFmt(0, @bitCast(@as(f64, 3.5)), 0, "4");
+    try checkFmt(0, @bitCast(@as(f64, 4.5)), 0, "4");
+    try checkFmt(0, @bitCast(@as(f64, -2.5)), 0, "-2");
+    try checkFmt(0, @bitCast(@as(f64, -3.5)), 0, "-4");
+    try checkFmt(0, @bitCast(@as(f64, 1.005)), 2, "1.00");
+    try checkFmt(0, @bitCast(@as(f64, 2.675)), 2, "2.67");
+    try checkFmt(0, @bitCast(@as(f64, 0.004)), 2, "0.00");
+    try checkFmt(0, @bitCast(@as(f64, 0.999)), 2, "1.00");
+    try checkFmt(0, @bitCast(@as(f64, -0.0)), 2, "-0.00");
+    try checkFmt(0, @bitCast(@as(f64, 5e-324)), 0, "0");
+    try checkFmt(0, @bitCast(std.math.nan(f64)), 2, "NaN");
+    try checkFmt(0, @bitCast(std.math.inf(f64)), 2, "inf");
+    try checkFmt(0, @bitCast(-std.math.inf(f64)), 2, "-inf");
+    try checkFmt(1, @bitCast(@as(i64, 7)), 3, "007");
+    try checkFmt(1, @bitCast(@as(i64, -7)), 4, "-007");
+    try checkFmt(1, @bitCast(@as(i64, std.math.minInt(i64))), 22, "-009223372036854775808");
+    try checkFmt(2, std.math.maxInt(u64), 22, "0018446744073709551615");
+    try checkFmt(3, 255, 4, "00ff");
+    try checkFmt(3, std.math.maxInt(u64), 18, "00ffffffffffffffff");
+
+    const huge = __vex_vec_new(400, 1, 1) orelse return error.OutOfMemory;
+    defer __vex_vec_free(huge);
+    try std.testing.expectEqual(@as(u8, 0), __vex_fmt_append(huge, 0, @bitCast(@as(f64, 1e308)), 2));
+    try std.testing.expectEqual(@as(usize, 312), huge.len);
+
+    const tiny = __vex_vec_new(4, 1, 1) orelse return error.OutOfMemory;
+    defer __vex_vec_free(tiny);
+    try std.testing.expectEqual(@as(u8, 0), __vex_fmt_append(tiny, 0, @bitCast(@as(f64, 5e-324)), 1200));
+    try std.testing.expectEqual(@as(usize, 1202), tiny.len);
+    try std.testing.expectEqualStrings("0.", tiny.data[0..2]);
+    try std.testing.expectEqual(@as(u8, '5'), tiny.data[1075]);
+    for (tiny.data[1076..1202]) |b| try std.testing.expectEqual(@as(u8, '0'), b);
 }

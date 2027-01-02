@@ -358,6 +358,8 @@ declare zeroext i8 @__vex_fs_append_file(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_read_dir(ptr, ptr, i64, ptr, ptr, i64, i32, i32, ptr)\n\
 declare zeroext i8 @__vex_process_run(i8 zeroext, ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_process_capture(i8 zeroext, ptr, i64, ptr, i64, ptr, ptr, i64, ptr)\n\
+declare zeroext i8 @__vex_fmt_append(ptr, i8 zeroext, i64, i64)\n\
+declare ptr @__vex_fmt_arena(ptr, i8 zeroext, i64, i64, ptr, ptr, i64, i32, i32)\n\
 declare ptr @__vex_vec_new(i64, i64, i64)\n\
 declare zeroext i8 @__vex_vec_grow(ptr)\n\
 declare zeroext i8 @__vex_vec_append_text(ptr, ptr, i64)\n\
@@ -3958,6 +3960,62 @@ impl FnEmitter<'_, '_> {
                     ty: "ptr",
                     name: base,
                 })
+            }
+            StdOp::FmtAppend { kind } => {
+                let (_, out_vec) = self.scalar(args[0], span)?;
+                let (_, raw_num) = self.scalar(args[1], span)?;
+                let bits = if kind == vex_ir::FmtKind::Fixed {
+                    let b = self.fresh();
+                    let _ = writeln!(self.body, "  {b} = bitcast double {raw_num} to i64");
+                    b
+                } else {
+                    raw_num
+                };
+                let (_, param) = self.scalar(args[2], span)?;
+                let failed = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {failed} = call zeroext i8 @__vex_fmt_append(ptr {out_vec}, i8 zeroext {}, i64 {bits}, i64 {param})",
+                    kind.code()
+                );
+                let is_oom = self.fresh();
+                let _ = writeln!(self.body, "  {is_oom} = icmp ne i8 {failed}, 0");
+                self.emit_check_i1(&is_oom, "out of memory", "หน่วยความจำไม่พอ", span);
+                Ok(LlvmVal::Void)
+            }
+            StdOp::FmtArena { kind } => {
+                let (_, h) = self.scalar(args[0], span)?;
+                let (_, raw_num) = self.scalar(args[1], span)?;
+                let bits = if kind == vex_ir::FmtKind::Fixed {
+                    let b = self.fresh();
+                    let _ = writeln!(self.body, "  {b} = bitcast double {raw_num} to i64");
+                    b
+                } else {
+                    raw_num
+                };
+                let (_, param) = self.scalar(args[2], span)?;
+                let len_slot = self.alloc_raw(8, 8);
+                let fs = self.mod_emit.intern_rodata(span.file.as_bytes());
+                let p = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {p} = call ptr @__vex_fmt_arena(ptr {h}, i8 zeroext {}, i64 {bits}, i64 {param}, ptr {len_slot}, ptr {fs}, i64 {}, i32 {}, i32 {})",
+                    kind.code(),
+                    span.file.len(),
+                    span.line,
+                    span.col
+                );
+                let is_null = self.fresh();
+                let _ = writeln!(self.body, "  {is_null} = icmp eq ptr {p}, null");
+                self.emit_check_i1(
+                    &is_null,
+                    "arena capacity exceeded",
+                    "ขนาดหน่วยความจำใน @arena ไม่เพียงพอ",
+                    span,
+                );
+                let len = self.fresh();
+                let _ = writeln!(self.body, "  {len} = load i64, ptr {len_slot}, align 8");
+                Ok(LlvmVal::Pair { ptr: p, len })
             }
             StdOp::NetTcpConnect => {
                 let rid = result_id.ok_or_else(|| {

@@ -422,6 +422,18 @@ unsafe extern "C" {
         max_bytes: u64,
         out: *mut u8,
     ) -> u8;
+    pub(crate) fn __vex_fmt_append(out_vec: *mut u8, kind: u8, bits: u64, param: u64) -> u8;
+    pub(crate) fn __vex_fmt_arena(
+        arena: *mut u8,
+        kind: u8,
+        bits: u64,
+        param: u64,
+        out_len: *mut u64,
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+    ) -> *const u8;
     pub(crate) fn __vex_vec_new(cap: u64, size: u64, align: u64) -> *mut u8;
     pub(crate) fn __vex_vec_push(vec: *mut u8, val: *const u8) -> u8;
     pub(crate) fn __vex_vec_append_text(vec: *mut u8, parts: *const [u64; 3], count: u64) -> u8;

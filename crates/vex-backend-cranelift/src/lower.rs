@@ -351,6 +351,8 @@ struct RuntimeIds {
     fs_append_file: ClFuncId,
     process_run: ClFuncId,
     process_capture: ClFuncId,
+    fmt_append: ClFuncId,
+    fmt_arena: ClFuncId,
     vec_new: ClFuncId,
     vec_push: ClFuncId,
     vec_append_text: ClFuncId,
@@ -931,6 +933,25 @@ fn declare_runtime_helpers<M: Module>(
     process_capture_sig.params.push(AbiParam::new(ptr_ty));
     process_capture_sig.returns.push(AbiParam::new(types::I8));
 
+    let mut fmt_append_sig = module.make_signature();
+    fmt_append_sig.params.push(AbiParam::new(ptr_ty));
+    fmt_append_sig.params.push(byte_param());
+    fmt_append_sig.params.push(AbiParam::new(types::I64));
+    fmt_append_sig.params.push(AbiParam::new(types::I64));
+    fmt_append_sig.returns.push(AbiParam::new(types::I8));
+
+    let mut fmt_arena_sig = module.make_signature();
+    fmt_arena_sig.params.push(AbiParam::new(ptr_ty));
+    fmt_arena_sig.params.push(byte_param());
+    fmt_arena_sig.params.push(AbiParam::new(types::I64));
+    fmt_arena_sig.params.push(AbiParam::new(types::I64));
+    fmt_arena_sig.params.push(AbiParam::new(ptr_ty));
+    fmt_arena_sig.params.push(AbiParam::new(ptr_ty));
+    fmt_arena_sig.params.push(AbiParam::new(types::I64));
+    fmt_arena_sig.params.push(AbiParam::new(types::I32));
+    fmt_arena_sig.params.push(AbiParam::new(types::I32));
+    fmt_arena_sig.returns.push(AbiParam::new(ptr_ty));
+
     let mut str_out_pair_i32_sig = module.make_signature();
     str_out_pair_i32_sig.params.push(AbiParam::new(ptr_ty));
     str_out_pair_i32_sig.params.push(AbiParam::new(types::I64));
@@ -1138,6 +1159,8 @@ fn declare_runtime_helpers<M: Module>(
         fs_append_file: decl(module, "__vex_fs_append_file", &fs_data_sig)?,
         process_run: decl(module, "__vex_process_run", &process_run_sig)?,
         process_capture: decl(module, "__vex_process_capture", &process_capture_sig)?,
+        fmt_append: decl(module, "__vex_fmt_append", &fmt_append_sig)?,
+        fmt_arena: decl(module, "__vex_fmt_arena", &fmt_arena_sig)?,
         vec_new: decl(module, "__vex_vec_new", &vec_new_sig)?,
         vec_push: decl(module, "__vex_vec_push", &vec_push_sig)?,
         vec_append_text: decl(module, "__vex_vec_append_text", &vec_append_text_sig)?,
@@ -3982,6 +4005,88 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                         )?;
                         self.builder.ins().store(MemFlags::new(), tag, base, 0);
                         LoweredVal::Scalar(base)
+                    }
+                    StdOp::FmtAppend { kind } => {
+                        let out_vec = self.scalar(args[0], &inst.span)?;
+                        let kind_v = self.builder.ins().iconst(types::I8, i64::from(kind.code()));
+                        let raw_num = self.scalar(args[1], &inst.span)?;
+                        let bits = if *kind == vex_ir::FmtKind::Fixed {
+                            self.builder
+                                .ins()
+                                .bitcast(types::I64, MemFlags::new(), raw_num)
+                        } else {
+                            raw_num
+                        };
+                        let param_raw = self.scalar(args[2], &inst.span)?;
+                        let param = to_u64(&mut self.builder, param_raw, self.ptr_ty);
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.fmt_append, self.builder.func);
+                        let call = self.builder.ins().call(f, &[out_vec, kind_v, bits, param]);
+                        let failed = self.builder.inst_results(call)[0];
+                        self.emit_check_or_continue(
+                            failed,
+                            "out of memory",
+                            "หน่วยความจำไม่พอ",
+                            &inst.span,
+                        )?;
+                        LoweredVal::Void
+                    }
+                    StdOp::FmtArena { kind } => {
+                        let h = self.scalar(args[0], &inst.span)?;
+                        let kind_v = self.builder.ins().iconst(types::I8, i64::from(kind.code()));
+                        let raw_num = self.scalar(args[1], &inst.span)?;
+                        let bits = if *kind == vex_ir::FmtKind::Fixed {
+                            self.builder
+                                .ins()
+                                .bitcast(types::I64, MemFlags::new(), raw_num)
+                        } else {
+                            raw_num
+                        };
+                        let param_raw = self.scalar(args[2], &inst.span)?;
+                        let param = to_u64(&mut self.builder, param_raw, self.ptr_ty);
+                        let len_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            8,
+                            3,
+                        ));
+                        let len_ptr = self.builder.ins().stack_addr(self.ptr_ty, len_slot, 0);
+                        let (file_p, file_l) =
+                            self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                        let line = self
+                            .builder
+                            .ins()
+                            .iconst(types::I32, i64::from(inst.span.line));
+                        let col = self
+                            .builder
+                            .ins()
+                            .iconst(types::I32, i64::from(inst.span.col));
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.fmt_arena, self.builder.func);
+                        let call = self.builder.ins().call(
+                            f,
+                            &[h, kind_v, bits, param, len_ptr, file_p, file_l, line, col],
+                        );
+                        let ptr = self.builder.inst_results(call)[0];
+                        let zero_ptr = self.builder.ins().iconst(self.ptr_ty, 0);
+                        let is_null = self.builder.ins().icmp(IntCC::Equal, ptr, zero_ptr);
+                        self.emit_check_or_continue(
+                            is_null,
+                            "arena capacity exceeded",
+                            "ขนาดหน่วยความจำใน @arena ไม่เพียงพอ",
+                            &inst.span,
+                        )?;
+                        let len = self
+                            .builder
+                            .ins()
+                            .load(types::I64, MemFlags::new(), len_ptr, 0);
+                        let len = if self.ptr_ty == types::I64 {
+                            len
+                        } else {
+                            self.builder.ins().ireduce(self.ptr_ty, len)
+                        };
+                        LoweredVal::Str(ptr, len)
                     }
                     StdOp::NetTcpConnect => {
                         let rid = (*result_id).ok_or_else(|| {

@@ -2535,6 +2535,18 @@ impl OwnershipVerifier {
                         }
                     }
                 }
+                // `fmt.fixed/int/uint/hex` ต่อข้อมูลลง `out`: ถ้าตัวเลขหรือความกว้างติด taint ให้ `out` ติดด้วย (`D-062`)
+                if self.std_module_alias(base) == Some("fmt")
+                    && matches!(name.as_str(), "fixed" | "int" | "uint" | "hex")
+                    && args
+                        .iter()
+                        .skip(1)
+                        .any(|a| self.expr_zero_on_free_tainted(&a.expr))
+                    && let Some(out) = args.first().map(|a| &a.expr)
+                    && let Some(root) = Self::extract_place_path(out).map(|p| p.root)
+                {
+                    self.taint_stored_memory(&root);
+                }
                 return;
             }
             let written = matches!(
@@ -3302,7 +3314,15 @@ impl OwnershipVerifier {
                 if self.lookup_var(alias).is_none()
                     && matches!(
                         alias.as_str(),
-                        "text" | "io" | "collections" | "os" | "net" | "clock" | "fs" | "process"
+                        "text"
+                            | "io"
+                            | "collections"
+                            | "os"
+                            | "net"
+                            | "clock"
+                            | "fs"
+                            | "process"
+                            | "fmt"
                     ) =>
             {
                 Some(alias)
@@ -3335,6 +3355,8 @@ impl OwnershipVerifier {
                 Some(str_result(Type::Usize))
             }
             ("process", "run" | "run_in" | "capture" | "capture_in") => Some(str_result(Type::I32)),
+            ("fmt", "fixed" | "int" | "uint" | "hex") => Some(Type::Void),
+            ("fmt", "fixed_str" | "int_str" | "uint_str" | "hex_str") => Some(Type::Str),
             _ => None,
         }
     }
@@ -4349,6 +4371,9 @@ impl OwnershipVerifier {
             ExprKind::Field { base, name } => match (self.std_module_alias(base), name.as_str()) {
                 (Some("os"), "args") => Sources::root(OS_ARGS, self.infer_expr_type(call), true, 0),
                 (Some("text"), "from_utf8") => self.allocation(call, Some(Type::Str)),
+                (Some("fmt"), "fixed_str" | "int_str" | "uint_str" | "hex_str") => {
+                    self.allocation(call, Some(Type::Str))
+                }
                 // อาจคืนข้อความเดิมโดยไม่คัดลอก
                 (Some("text"), "nfc") => self.args_sources(args),
                 (Some("collections"), "vec_new" | "map_new") => self.allocation(call, None),
@@ -4757,8 +4782,12 @@ impl OwnershipVerifier {
                     if self.std_module_alias(base) == Some("fs") {
                         return false;
                     }
-                    if self.std_module_alias(base) == Some("text")
-                        && name == "from_utf8"
+                    if ((self.std_module_alias(base) == Some("text") && name == "from_utf8")
+                        || (self.std_module_alias(base) == Some("fmt")
+                            && matches!(
+                                name.as_str(),
+                                "fixed_str" | "int_str" | "uint_str" | "hex_str"
+                            )))
                         && self.region_stack.last().is_some_and(|r| r.zero_on_free)
                     {
                         return true;

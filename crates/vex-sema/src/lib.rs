@@ -3593,7 +3593,7 @@ impl Checker {
             && self.lookup_var(alias).is_none()
             && matches!(
                 alias.as_str(),
-                "text" | "io" | "collections" | "os" | "net" | "clock" | "fs" | "process"
+                "text" | "io" | "collections" | "os" | "net" | "clock" | "fs" | "process" | "fmt"
             )
         {
             return self.check_std_call(alias, name, args, expected, span);
@@ -4855,6 +4855,40 @@ impl Checker {
             }
             ("collections", "vec_new") => self.check_vec_new(args, expected, span),
             ("collections", "map_new") => self.check_map_new(args, expected, span),
+            ("fmt", "fixed" | "int" | "uint" | "hex") => {
+                if !check_arity(self, 3) {
+                    return None;
+                }
+                let want_buf = Type::Vec(Box::new(Type::U8));
+                let buf = &args[0];
+                if buf.mode == ParamMode::Inout
+                    && let Some(found) = self.check_inout_arg(&buf.expr)
+                    && found != want_buf
+                {
+                    self.emit_type_mismatch(&buf.expr, &want_buf, &found);
+                }
+                let num_ty = match func {
+                    "fixed" => Type::F64,
+                    "int" => Type::I64,
+                    _ => Type::U64,
+                };
+                let _ = self.check_expr(&args[1].expr, Some(&num_ty));
+                let _ = self.check_expr(&args[2].expr, Some(&Type::Usize));
+                Some(Type::Void)
+            }
+            ("fmt", "fixed_str" | "int_str" | "uint_str" | "hex_str") => {
+                if !self.require_arena(&format!("fmt.{func}"), span) || !check_arity(self, 2) {
+                    return None;
+                }
+                let num_ty = match func {
+                    "fixed_str" => Type::F64,
+                    "int_str" => Type::I64,
+                    _ => Type::U64,
+                };
+                let _ = self.check_expr(&args[0].expr, Some(&num_ty));
+                let _ = self.check_expr(&args[1].expr, Some(&Type::Usize));
+                Some(Type::Str)
+            }
             _ => {
                 self.emit(
                     "E0201",

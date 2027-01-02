@@ -1106,3 +1106,57 @@
   - overload `fs.read_file(path, inout out, max_bytes)`: ชื่อเดียวกับของเดิม แต่ชื่อแยก `read_to_vec` สื่อชัดว่าต่อท้าย `Vec` ไม่ทับของเดิม และทำให้ `read_file` มีลายเซ็นเดียว
   - ไม่อั้นขนาด (`max_bytes`): เสี่ยง OOM จากไฟล์ใหญ่หรือไฟล์พิเศษเช่น `/dev/zero`
 - **ผลเสียที่ยอมรับ:** ต้องระบุ `max_bytes` ทุกครั้งที่เรียก; `Vec` ไม่ล้าง heap เป็นศูนย์ตอนคืน จึงไม่เหมาะกับข้อมูลลับ
+
+## D-062 — `std/fmt`: จัดรูปแบบตัวเลข (จำนวนทศนิยมและเติมศูนย์)
+- **สถานะ:** Accepted (ผู้ใช้อนุมัติ 2027-01-02; ต่อจาก `D-029`, `D-031`, `D-032`, `D-057`)
+- **เหตุผล:** รายงานและตารางต้องการทศนิยมจำนวนหลักคงที่ (เช่น `3.14`) และเลขเติมศูนย์ข้างหน้า (เช่น `007`, `-007`, `00ff`) ซึ่งค้างอยู่ในหัวข้อ "ยังไม่ทำ" ของ `D-029`, `D-031`, `D-032` และ `D-057`
+- **ตัดสินใจ:**
+  1. **โมดูลใหม่ `use std/fmt`:** ไม่ต้องใช้ capability และไม่มี `unsafe`; มี 8 ฟังก์ชัน แบ่งเป็น 2 ชุดสมมาตร (ชุดต่อท้าย `inout Vec[u8]` ที่ใช้นอก `@arena` ได้ และชุดคืน `str` ใน `@arena` ชั้นในสุด)
+
+  | ต่อท้าย `inout out Vec[u8]` (`void`) | คืน `str` ใน `@arena` | ผลตัวอย่าง |
+  |---|---|---|
+  | `fixed(inout out, x f64, decimals usize)` | `fixed_str(x f64, decimals usize) str` | `3.14159, 2` → `"3.14"` |
+  | `int(inout out, n i64, width usize)` | `int_str(n i64, width usize) str` | `7, 3` → `"007"`, `-7, 4` → `"-007"` |
+  | `uint(inout out, n u64, width usize)` | `uint_str(n u64, width usize) str` | `7, 3` → `"007"` |
+  | `hex(inout out, n u64, width usize)` | `hex_str(n u64, width usize) str` | `255, 4` → `"00ff"` |
+
+  2. **ทศนิยม (`fixed` / `fixed_str`):**
+     - ปัดเศษแบบ **round half to even** (`2.5` → `"2"`, `3.5` → `"4"`, `-2.5` → `"-2"`, `-3.5` → `"-4"`) บนค่า binary64 จริง ไม่ผ่าน `x * 10^d` จึงไม่เกิด double-rounding หรือ overflow แม้กับค่าใหญ่ถึง `1e308`
+     - `decimals = 0` ไม่มีจุดทศนิยม
+     - ค่าพิเศษตรงกับ `D-031`: `NaN` → `"NaN"`, `inf` → `"inf"`, `-inf` → `"-inf"`, `-0.0` → `"-0.00"` (คง signbit)
+     - สำหรับ `decimals > 1074` (เกินความละเอียดต่ำสุดของ `f64` ที่ `5e-324`) คำนวณหลักจริงถึง 1074 แล้วเติมศูนย์ต่อท้ายให้ครบ
+  3. **จำนวนเต็มและฐานสิบหก (`int`, `uint`, `hex`):**
+     - เติม `'0'` นำหน้าจนครบ `width`; ถ้ายาวเกิน `width` ไม่ตัดเลขทิ้ง
+     - `int`: เครื่องหมาย `-` อยู่หน้าศูนย์และนับรวมใน `width` (`-7, 4` → `"-007"`, `-7, 2` → `"-7"`); จัดการ `i64::MIN` (`-9223372036854775808`) ได้โดยไม่ overflow
+     - `uint`: รองรับ `u64` เต็มช่วงถึง `18446744073709551615`
+     - `hex`: ฐาน 16 ตัวพิมพ์เล็ก (`0-9a-f`)
+  4. **หน่วยความจำและความปลอดภัย:**
+     - ชุด `Vec[u8]`: จองความจุครั้งเดียวก่อนเขียน, OOM หรือความยาวล้นหยุดด้วย `E0910: out of memory`; ตรวจ `inout` (`E0204`/`E0205`); ถ้าอาร์กิวเมนต์ติด taint `zero_on_free` ให้ `out` ติดด้วย (`E0221`)
+     - ชุด `*_str`: เรียกนอก `@arena` เป็น `E0202`, arena เต็มเป็น `E0910`, สืบทอดอายุของ `@arena` ชั้นในสุด (`E0209`) และติด taint `zero_on_free` จากทั้ง arena และอาร์กิวเมนต์ (`E0221`)
+  5. **ที่อยู่ของโค้ด:** เป็น intrinsic ที่เรียก runtime Zig ชุดเดียว (`D-039`, `D-052` ข้อ 2) ผลตรงกันทุกไบต์ทั้ง `vex run`, `vex build` และ `--release`
+- **ตัวอย่างการใช้:**
+
+  ```vex
+  var report Vec[u8] = collections.vec_new(64)
+  report.append_str("#")
+  fmt.uint(inout report, 7, 3)
+  report.append_str(" total=")
+  fmt.fixed(inout report, 3.14159, 2)
+
+  @arena(256) {
+      io.println("id=", fmt.int_str(7, 3), " val=", fmt.fixed_str(3.14159, 2))
+  }
+  ```
+
+- **เกณฑ์รับงาน:**
+  1. เทสต์ใน `std_fmt_acceptance.rs` ผ่านครบทั้ง 8 ฟังก์ชันตรงกันทุกไบต์ทั้ง `vex run`, `vex build` และ `--release` (รวม round half to even, `-0.0`, `NaN`/`inf`/`-inf`, `1e308`, `5e-324` ที่ `decimals = 1074` และ `1100`, `i64::MIN`, `u64::MAX`, `hex`, `width` เล็ก/ใหญ่)
+  2. เทสต์ compile-fail ครบ: `*_str` นอก `@arena` (`E0202`), คืน `*_str` ออกนอก `@arena` (`E0209`), taint `zero_on_free` (`E0221`), `inout` ไม่ mutable (`E0205`), `spawn` แย่ง `inout out` (`E0204`), และใช้ได้เมื่อ `capabilities = []`
+  3. มี Zig unit test, เทสต์ใน `lifetime_matrix.rs`, และเคส `fmt_numbers` ใน `runtime_parity_acceptance.rs` (ประกาศ `Spec-Change:` ตาม `D-035`)
+- **ขอบเขตงาน:** sema, ownership, IR และ verifier, สอง backend, Zig runtime, `std_fmt_acceptance.rs`, `lifetime_matrix.rs`, `runtime_parity_acceptance.rs`, `03-usability.md`, `std/README.md`, `guide.rs` และ `SKILL.md`
+- **ผลหลังทำจริง:** ระหว่างทำพบว่า `std.fmt.float.render` ของ Zig 0.17.1 ปัดแบบครึ่งออกจากศูนย์ (`2.5` → `3`) จึงแทนด้วย `formatFixedExact` (exact binary64 round half to even บน fixed stack bigint ใน `rt/vexrt.zig` ไม่มี heap และไม่ขึ้นกับ locale); `make verify` ผ่านทั้งหมด (รวม `cargo fmt --all -- --check`, `clippy -D warnings`, `runtime_zig` 14/14, `std_fmt_acceptance.rs` 2/2, `lifetime_matrix.rs` 14/14, `runtime_parity_acceptance.rs` 25/25 รวม `fmt_numbers`, `guide_and_skill_acceptance.rs` 10/10, `auto-audit` 18/18 และ `vac-check-vex` 5 ไฟล์ 33 เทสต์)
+- **ยังไม่ทำ:** เติมช่องว่าง, จัดชิดซ้าย/ขวา, ตัวคั่นหลักพัน (`,`), เลขวิทยาศาสตร์ที่กำหนดหลัก, ฐาน 2/8, และฐาน 16 ตัวพิมพ์ใหญ่ (`HEX`)
+- **ทางที่ไม่เลือก:**
+  - เฉพาะรุ่น `inout Vec[u8]`: เรียบง่ายกว่า แต่เวลาพิมพ์ค่าสั้นๆ ด้วย `io.println` หรือ `arena_str` ต้องสร้าง `Vec[u8]` แยกทุกครั้ง
+  - ปัดแบบ round half away from zero: ตรงกับ `math.round` แต่ผู้ใช้ออกแบบเลือก round half to even ตามมาตรฐาน IEEE 754 / `printf` / Rust / Go / Zig
+  - คูณ `x * 10^d` ด้วย `f64` ใน Vex ล้วน: overflow ที่ค่าใหญ่ และเกิด double-rounding ที่จุดกึ่งกลาง
+- **ผลเสียที่ยอมรับ:** ต้องจำชื่อคู่ `fixed`/`fixed_str`, `int`/`int_str`, `uint`/`uint_str`, `hex`/`hex_str`; `fixed` ปัดแบบ half-to-even ต่างจาก `math.round` (`D-055`) ที่ปัดครึ่งออกจากศูนย์; `Vec[u8]` ไม่ล้าง heap เป็นศูนย์ตอนคืน (`INH-002`)

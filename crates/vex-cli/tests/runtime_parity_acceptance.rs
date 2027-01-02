@@ -66,6 +66,7 @@ const PRELUDE: &str = r#"package main
 use std/clock
 use std/collections
 use std/fs
+use std/fmt
 use std/io
 use std/net
 use std/os
@@ -1007,6 +1008,19 @@ const SYSTEM: &[Case] = &[
         _ = fs.write_file("vec_in.txt", "hello")
         match fs.read_to_vec("vec_in.txt", inout v, 5) { Ok(n) { io.println(n, " ", v.len()) } Err(e) { io.println(e) } }
         match fs.read_to_vec("vec_in.txt", inout v, 4) { Ok(n) { io.println(n) } Err(e) { io.println(e, " ", v.len()) } }"#,
+    ),
+    case(
+        "fmt_numbers",
+        &["fmt_append", "fmt_arena"],
+        r#"
+        var v Vec[u8] = collections.vec_new(8)
+        fmt.fixed(inout v, 3.14159, 2)
+        v.append_str("|")
+        fmt.int(inout v, -7, 4)
+        v.append_str("|")
+        fmt.hex(inout v, 255, 4)
+        match text.from_utf8(v, 0, v.len()) { Ok(s) { io.println(s) } Err(e) { io.println(e) } }
+        io.println(fmt.fixed_str(2.5, 0), "|", fmt.uint_str(7, 3), "|", fmt.hex_str(255, 4))"#,
     ),
     case(
         "process_run",

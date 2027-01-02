@@ -162,6 +162,8 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
         "__vex_process_capture",
         runtime::__vex_process_capture as *const u8,
     );
+    builder.symbol("__vex_fmt_append", runtime::__vex_fmt_append as *const u8);
+    builder.symbol("__vex_fmt_arena", runtime::__vex_fmt_arena as *const u8);
     builder.symbol("__vex_vec_new", runtime::__vex_vec_new as *const u8);
     builder.symbol("__vex_vec_push", runtime::__vex_vec_push as *const u8);
     builder.symbol(

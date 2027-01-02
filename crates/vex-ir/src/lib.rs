@@ -12,7 +12,7 @@ mod rotate;
 mod verify;
 
 pub use ir::{
-    BinOpKind, BlockId, CmpOp, ContainerKind, EnumId, ExternId, FuncId, IrBlock, IrEnum,
+    BinOpKind, BlockId, CmpOp, ContainerKind, EnumId, ExternId, FmtKind, FuncId, IrBlock, IrEnum,
     IrEnumVariant, IrExternFn, IrField, IrFunction, IrInst, IrInstKind, IrLocalSlot, IrParam,
     IrResult, IrStruct, IrTerminator, IrType, OverflowMode, ResultId, SlotId, StdOp, StringId,
     StructId, TextKind, TraceEventKind, ValueId, register_slots,
