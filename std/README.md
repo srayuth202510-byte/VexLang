@@ -16,7 +16,7 @@
 | Testing | `use std/testing` | — | `testing.T` (`Fail(str)`, `Assert(bool, str)`, `eq(a, b)`, `must(Result[T, E]) T`) |
 | OS | `use std/os` | `os` (`E0242`) | `args() []str`, `getenv(str) Result[str, str]`, `exit(i32)` |
 | Clock | `use std/clock` | `clock` (`E0242`) | `now_ms() u64` (deterministic `0, 1, 2, ...` ใน `vex test`) |
-| Files | `use std/fs` | `fs` (`E0242`) | `read_file(str, inout []u8) Result[usize, str]` (ไฟล์ต้องไม่ใหญ่กว่า buffer), `write_file(str, str, []u8 หรือ Vec[u8]) Result[usize, str]` (เขียนทับทั้งไฟล์ ไม่ atomic), `exists(str) Result[bool, str]` (`D-056`) |
+| Files | `use std/fs` | `fs` (`E0242`) | `read_file(str, inout []u8) Result[usize, str]` (ไฟล์ต้องไม่ใหญ่กว่า buffer), `write_file(str, str, []u8 หรือ Vec[u8]) Result[usize, str]` (เขียนทับทั้งไฟล์ ไม่ atomic), `exists(str) Result[bool, str]` (`D-056`), `append_file(str, data) Result[usize, str]`, `read_dir(str, inout Vec[str]) Result[usize, str]` (ชื่ออยู่ใน `@arena`), `is_dir(str)`, `create_dir(str)`, `remove_file(str)`, `remove_dir(str)` คืน `Result[bool, str]` (`Ok(false)` ของสามตัวหลังคือไม่มีอะไรต้องทำ; `remove_dir` ลบเฉพาะโฟลเดอร์ว่าง), `rename(str, str) Result[void, str]` (แทนที่ไฟล์ปลายทาง) (`D-059`) |
 | Net | `use std/net` | `net` (`E0242`) | `tcp_connect(str) Result[i32, str]` (fail-closed ใน Phase 3) |
 
 หมายเหตุ: `testing.T` ใช้งานได้ทั้งแบบระบุ `use std/testing` และใน `*_test.vex` เดิมของ Phase 2

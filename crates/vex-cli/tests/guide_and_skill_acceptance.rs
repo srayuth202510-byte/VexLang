@@ -349,7 +349,7 @@ fn guide_and_skill_warn_that_nan_breaks_sorting() {
     }
 }
 
-/// ข้อจำกัดของ `std/fs` ที่ผู้เขียนโค้ดต้องรู้ก่อนใช้ (`D-056`)
+/// ข้อจำกัดของ `std/fs` ที่ผู้เขียนโค้ดต้องรู้ก่อนใช้ (`D-056`, `D-059`)
 #[test]
 fn guide_and_skill_teach_std_fs() {
     let guide = |topic: &str, lang: &str| {
@@ -370,6 +370,14 @@ fn guide_and_skill_teach_std_fs() {
             "`read_file(",
             "`write_file(",
             "`exists(",
+            "`append_file(",
+            "`read_dir(",
+            "`is_dir(",
+            "`create_dir(",
+            "`remove_file(",
+            "`remove_dir(",
+            "`rename(",
+            "`Ok(false)`",
             "file too large",
             "atomic",
             "`fs`",

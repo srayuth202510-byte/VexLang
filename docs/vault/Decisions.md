@@ -1001,6 +1001,7 @@
   3. `lifetime_matrix.rs` มีแถวของ `read_dir` พร้อมคู่ที่ปลอดภัย (`D-037` ข้อ 4)
   4. `tools/vexctl` ใช้ `fs.create_dir` และลบ `mkdir` ออกจาก `extern "C"` (ยังต้องมี `ffi` และ `unsafe` สำหรับ `chdir`, `fork`, `execvp`, `waitpid`, `_exit`)
 - **ขอบเขตงาน:** sema, ownership, IR, สอง backend, runtime, 03-usability, `std/README.md`, `vex guide`, `skills/vex/SKILL.md` และ `tools/vexctl`; ฟังก์ชัน runtime ใหม่ต้องเพิ่มใน `every_runtime_function_is_compared` ซึ่งต้องประกาศ `Spec-Change` และให้คนอนุมัติ (`D-035`)
+- **ผลหลังทำจริง:** ทุกแถวของตารางให้ผลตรงกันทั้ง `vex run`, `vex build` และ `--release` บน Linux (`std_fs_acceptance.rs`); สี่โปรแกรมต่อไฟล์เดียวกันพร้อมกัน 2,000 บรรทัดได้ครบทุกบรรทัด; `read_dir` ให้ error รหัสเดียวกับ `names.push(arena_str(..))` ทุกกรณีที่ลอง; ส่วนของ macOS เขียนตามเอกสารของระบบแต่ยังไม่ได้รันจริง เพราะ CI มีแต่ Linux
 - **ยังไม่ทำ:** ลบทั้งโฟลเดอร์พร้อมของข้างใน, สร้างหลายชั้นในคำสั่งเดียว, ขนาดและเวลาของไฟล์, เปลี่ยนสิทธิ์, สร้าง symlink, อ่านทีละส่วน, เปลี่ยนโฟลเดอร์ทำงาน (`chdir`)
 - **ทางที่ไม่เลือก:**
   - ให้ `read_dir` เขียนชื่อต่อกันลง `Vec[u8]`: ไม่ต้องมี `@arena` และรับชื่อที่ไม่ใช่ UTF-8 ได้ แต่ผู้เรียกต้องตัดชื่อเองทุกครั้ง เพิ่มเป็นอีกฟังก์ชันทีหลังได้
