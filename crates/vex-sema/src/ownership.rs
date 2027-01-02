@@ -2430,6 +2430,9 @@ impl OwnershipVerifier {
                     self.hold_containers(&arg.expr);
                 }
                 self.held_places.truncate(held);
+                for arg in args {
+                    self.consume_temporary(&arg.expr);
+                }
                 self.touch_opaque_args(args, None);
                 // std เขียนเฉพาะข้อมูลลงพารามิเตอร์ `inout` ไม่เก็บอาร์กิวเมนต์อื่นไว้ในนั้น
                 // จึงไม่ต้องตรวจว่ามีอะไรหลุดออกทางนี้แบบฟังก์ชันของผู้ใช้

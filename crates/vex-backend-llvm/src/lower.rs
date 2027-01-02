@@ -2387,6 +2387,34 @@ impl FnEmitter<'_, '_> {
                 );
                 LlvmVal::Scalar { ty: "i64", name: r }
             }
+            IrInstKind::VecBytes { vec } => {
+                let (_, vp) = self.scalar(*vec, &inst.span)?;
+                let none_lbl = self.fresh_label("bytes_none");
+                let done_lbl = self.fresh_label("bytes_done");
+                let addr = self.emit_vec_len_addr(&vp, &none_lbl);
+                let made_lbl = self.current_block.clone();
+                let n = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {n} = load i64, ptr {addr}, align 8{VEC_HEADER}"
+                );
+                let data = self.emit_vec_slot(&vp, "0", 1);
+                let _ = writeln!(self.body, "  br label %{done_lbl}");
+                self.start_block(&none_lbl);
+                let _ = writeln!(self.body, "  br label %{done_lbl}");
+                self.start_block(&done_lbl);
+                let ptr = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {ptr} = phi ptr [ {data}, %{made_lbl} ], [ null, %{none_lbl} ]"
+                );
+                let len = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {len} = phi i64 [ {n}, %{made_lbl} ], [ 0, %{none_lbl} ]"
+                );
+                LlvmVal::Pair { ptr, len }
+            }
             IrInstKind::VecFree { vec } => {
                 let (_, vp) = self.scalar(*vec, &inst.span)?;
                 let _ = writeln!(self.body, "  call void @__vex_vec_free(ptr {vp})");

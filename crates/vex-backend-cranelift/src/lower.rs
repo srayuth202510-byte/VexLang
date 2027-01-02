@@ -3888,6 +3888,31 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                 };
                 LoweredVal::Scalar(out)
             }
+            IrInstKind::VecBytes { vec } => {
+                let vptr = self.scalar(*vec, &inst.span)?;
+                let made_bb = self.builder.create_block();
+                let done_bb = self.builder.create_block();
+                let data = self.builder.append_block_param(done_bb, self.ptr_ty);
+                let len = self.builder.append_block_param(done_bb, self.ptr_ty);
+                // `Vec` ที่ยังไม่ถูกสร้างเป็น null และนับเป็นว่าง
+                let none = self.builder.ins().iconst(self.ptr_ty, 0);
+                self.builder
+                    .ins()
+                    .brif(vptr, made_bb, &[], done_bb, &[none, none]);
+                self.builder.switch_to_block(made_bb);
+                // ตำแหน่ง `data` และ `len` ตรงกับ `Vec` ใน `rt/vexrt.zig`
+                let d = self
+                    .builder
+                    .ins()
+                    .load(self.ptr_ty, MemFlags::new(), vptr, 0);
+                let l = self
+                    .builder
+                    .ins()
+                    .load(self.ptr_ty, MemFlags::new(), vptr, 8);
+                self.builder.ins().jump(done_bb, &[d, l]);
+                self.builder.switch_to_block(done_bb);
+                LoweredVal::Str(data, len)
+            }
             IrInstKind::VecFree { vec } => {
                 let vptr = self.scalar(*vec, &inst.span)?;
                 let f = self

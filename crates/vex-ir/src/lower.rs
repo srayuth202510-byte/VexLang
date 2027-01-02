@@ -3724,6 +3724,7 @@ impl<'m> FnLowerer<'m> {
             _ => return None,
         };
         let mut arg_vals = Vec::with_capacity(args.len() + 1);
+        let mut vecs = Vec::new();
         if op == StdOp::TextFromUtf8 {
             arg_vals.push(*self.arena_handles.last()?);
         }
@@ -3738,13 +3739,22 @@ impl<'m> FnLowerer<'m> {
                     IrType::I32 => Some(Type::I32),
                     _ => None,
                 });
-            let (v, _, ty) = self.lower_expr(&a.expr, want.as_ref())?;
+            let (v, sema_ty, ty) = self.lower_expr(&a.expr, want.as_ref())?;
+            if matches!(sema_ty, Type::Vec(_)) {
+                self.hold_temp(&a.expr, v, &sema_ty);
+                vecs.push((arg_vals.len(), a.expr.span.clone()));
+            }
             if let StdOp::FsWriteFile { text } = &mut op
                 && arg_vals.len() == 1
             {
                 *text = ty == IrType::Str;
             }
             arg_vals.push(v);
+        }
+        // อาร์กิวเมนต์ตัวหลังอาจทำให้ `Vec` ย้ายที่เก็บ จึงอ่านที่อยู่เมื่อคำนวณครบทุกตัวแล้ว (`D-057`)
+        for (at, arg_span) in vecs {
+            let vec = arg_vals[at];
+            arg_vals[at] = self.emit_val(IrType::Slice, IrInstKind::VecBytes { vec }, arg_span);
         }
         let result_id = res_pair.map(|(ok_ir, err_ir)| self.module.intern_result(ok_ir, err_ir));
         let ret_ir = match result_id {

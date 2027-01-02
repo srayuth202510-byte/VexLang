@@ -1504,6 +1504,12 @@ impl<'a> Verifier<'a> {
                 }
                 self.verify_type_eq(inst.result_ty, IrType::Usize, span, "VecLen.result");
             }
+            IrInstKind::VecBytes { vec } => {
+                if let Some(vt) = self.check_value_use(ctx, *vec, b_idx, use_pos, span) {
+                    self.verify_type_eq(vt, IrType::Ptr, span, "VecBytes.vec");
+                }
+                self.verify_type_eq(inst.result_ty, IrType::Slice, span, "VecBytes.result");
+            }
             IrInstKind::VecFree { vec } => {
                 if let Some(vt) = self.check_value_use(ctx, *vec, b_idx, use_pos, span) {
                     self.verify_type_eq(vt, IrType::Ptr, span, "VecFree.vec");

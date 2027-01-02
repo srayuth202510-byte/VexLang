@@ -855,6 +855,10 @@ pub enum IrInstKind {
     VecLen {
         vec: ValueId,
     },
+    /// ไบต์ทั้งหมดของ `Vec[u8]` เป็น slice ใช้ได้ถึงก่อน `Vec` เปลี่ยนครั้งถัดไปเท่านั้น (`D-057`)
+    VecBytes {
+        vec: ValueId,
+    },
     /// คืนหน่วยความจำของ `Vec[T]`
     VecFree {
         vec: ValueId,
@@ -1270,7 +1274,7 @@ impl IrInstKind {
             } => {
                 f(vec);
             }
-            Self::VecLen { vec } => {
+            Self::VecLen { vec } | Self::VecBytes { vec } => {
                 f(vec);
             }
             Self::VecFree { vec } => {

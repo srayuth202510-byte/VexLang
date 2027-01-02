@@ -4524,7 +4524,20 @@ impl Checker {
                     return None;
                 }
                 let bytes = Type::Slice(Box::new(Type::U8));
-                let _ = self.check_expr(&args[0].expr, Some(&bytes));
+                let source = &args[0].expr;
+                if let Some(found) = self.check_expr(source, None)
+                    && found != bytes
+                    && found != Type::Vec(Box::new(Type::U8))
+                {
+                    let found = found.display_name();
+                    self.emit(
+                        "E0202",
+                        "type_mismatch",
+                        source.span.clone(),
+                        format!("`text.from_utf8` reads `[]u8` or `Vec[u8]`, found `{found}`"),
+                        format!("`text.from_utf8` อ่านได้เฉพาะ `[]u8` หรือ `Vec[u8]` แต่พบ `{found}`"),
+                    );
+                }
                 let _ = self.check_expr(&args[1].expr, Some(&Type::Usize));
                 let _ = self.check_expr(&args[2].expr, Some(&Type::Usize));
                 Some(str_err())
@@ -4624,14 +4637,21 @@ impl Checker {
                 let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
                 let data = &args[1].expr;
                 let found = self.check_expr(data, None)?;
-                if found != Type::Str && found != Type::Slice(Box::new(Type::U8)) {
+                if found != Type::Str
+                    && found != Type::Slice(Box::new(Type::U8))
+                    && found != Type::Vec(Box::new(Type::U8))
+                {
                     let found = found.display_name();
                     self.emit(
                         "E0202",
                         "type_mismatch",
                         data.span.clone(),
-                        format!("`fs.write_file` writes `str` or `[]u8`, found `{found}`"),
-                        format!("`fs.write_file` เขียนได้เฉพาะ `str` หรือ `[]u8` แต่พบ `{found}`"),
+                        format!(
+                            "`fs.write_file` writes `Vec[u8]`, `str` or `[]u8`, found `{found}`"
+                        ),
+                        format!(
+                            "`fs.write_file` เขียนได้เฉพาะ `Vec[u8]`, `str` หรือ `[]u8` แต่พบ `{found}`"
+                        ),
                     );
                     return None;
                 }

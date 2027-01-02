@@ -58,8 +58,25 @@ func show(v Vec[u8]) {
     }
     io.println("")
 }
+func show_err(r Result[str, str]) {
+    match r {
+        Ok(s) { io.println("ok ", s) }
+        Err(e) { io.println(e) }
+    }
+}
+type Holder struct {
+    v Vec[u8]
+}
 func read(v Vec[u8]) usize { return v.len() }
 func eat(move v Vec[u8]) usize { return v.len() }
+func takes_slice(b []u8) usize { return b.len }
+func save(v Vec[u8]) usize {
+    match fs.write_file("out", v) {
+        Ok(n) { return n }
+        Err(_) { return 0 }
+    }
+}
+func first(_ u8, n usize) usize { return n }
 func make(n i64) Vec[u8] {
     var v Vec[u8] = collections.vec_new(1)
     v.append_str("row ", n)
@@ -274,4 +291,157 @@ fn append_str_follows_the_container_rules() {
     must(std::fs::write(dir.0.join("main.vex"), src), "write");
     let out = dir.vex(&["check", "main.vex", "--format=json"]);
     assert!(text(&out.stdout).contains("E0205"), "{}", text(&out.stdout));
+}
+
+fn file(dir: &Path, name: &str) -> Vec<u8> {
+    must(std::fs::read(dir.join(name)), name)
+}
+
+#[test]
+fn vec_bytes_reach_files_and_text() {
+    let body = r#"var out Vec[u8] = collections.vec_new(1024)
+    io.println(fs.write_file("empty", out)?)
+    for var i i64 = 0; i < 2000; i += 1 {
+        out.append_str("row ", i, "\n")
+    }
+    io.println(fs.write_file("report.txt", out)? == out.len())
+    out.append_str("end")
+    io.println(fs.write_file("more.txt", out)? == out.len())
+    var t Vec[u8] = collections.vec_new(1)
+    t.append_str("สวัสดี")
+    @arena(256) {
+        var unmade []Holder = arena_alloc(1)
+        io.println(fs.write_file("unmade", unmade[0].v)?)
+        io.println(text.from_utf8(t, 0, t.len())?)
+        io.println(text.from_utf8(t, 3, 6)?)
+        var b []u8 = arena_alloc(1)
+        b[0] = 255
+        show_err(text.from_utf8(t, 0, t.len() + 1))
+        show_err(text.from_utf8(b, 0, 2))
+        t.push(255)
+        show_err(text.from_utf8(t, 0, t.len()))
+        show_err(text.from_utf8(b, 0, 1))
+    }"#;
+    let rows: String = (0..2000).map(|i| format!("row {i}\n")).collect();
+    let more = format!("{rows}end");
+    let expected = "0\ntrue\ntrue\n0\nสวัสดี\nว\nbyte range out of bounds\nbyte range out of bounds\ninvalid utf-8\ninvalid utf-8\n";
+    check_all_with("bytes", body, expected, |dir| {
+        assert!(file(dir, "empty").is_empty());
+        assert_eq!(file(dir, "report.txt"), rows.as_bytes());
+        assert_eq!(file(dir, "more.txt"), more.as_bytes());
+    });
+}
+
+#[test]
+fn one_million_appends_write_the_right_file() {
+    let body = r#"var out Vec[u8] = collections.vec_new(1)
+    for var i i64 = 0; i < 1000000; i += 1 {
+        out.append_str(i % 10)
+    }
+    io.println(fs.write_file("digits", out)?)"#;
+    let want = "0123456789".repeat(100_000);
+    check_all_with("million", body, "1000000\n", |dir| {
+        assert!(file(dir, "digits") == want.as_bytes(), "wrong bytes");
+    });
+}
+
+#[test]
+fn vec_is_read_after_every_argument() {
+    let body = r#"var v Vec[u8] = collections.vec_new(1)
+    v.append_str("abc")
+    @arena(64) {
+        io.println(text.from_utf8(v, 0, first(v.pop()?, 2))?)
+        v.append_str("c")
+        show_err(text.from_utf8(v, 0, first(v.pop()?, 3)))
+    }"#;
+    check_all("late", body, "ab\nbyte range out of bounds\n");
+}
+
+/// ค่าละ 1 MiB วน 2,000 รอบใต้เพดาน 1 GiB: ถ้าไม่คืนจะจองไม่สำเร็จ
+#[cfg(unix)]
+#[test]
+fn temporary_vec_lives_through_the_call() {
+    let body = r#"var total usize = 0
+    for var i i64 = 0; i < 2000; i += 1 {
+        total += fs.write_file("row", make(i))?
+        @arena(64) {
+            total += text.from_utf8(make(i), 0, 5)?.len
+        }
+    }
+    io.println(total)"#;
+    let digits: usize = (0..2000u32).map(|i| i.to_string().len()).sum();
+    let expected = format!("{}\n", digits + 2000 * 9);
+    check_all_with("temp", body, &expected, |dir| {
+        assert_eq!(file(dir, "row"), b"row 1999");
+    });
+
+    let dir = TempDir::new("temp_limit");
+    let big = body.replace("make(i)", "big(i)");
+    let src = program(&big).replace(
+        "func run()",
+        "func big(n i64) Vec[u8] {\n    var v Vec[u8] = collections.vec_new(1048576)\n    v.append_str(\"row \", n)\n    return v\n}\nfunc run()",
+    );
+    must(std::fs::write(dir.0.join("main.vex"), src), "write");
+    for extra in [None, Some("--release")] {
+        let mut args = vec!["build", "main.vex", "-o", "app"];
+        args.extend(extra);
+        let built = dir.vex(&args);
+        assert!(built.status.success(), "{}", text(&built.stderr));
+        let out = dir.run(Command::new("sh").args(["-c", "ulimit -v 1048576 && exec ./app"]));
+        assert_eq!(
+            text(&out.stdout),
+            expected,
+            "{extra:?}: {}",
+            text(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn reading_a_vec_keeps_its_rules() {
+    let v = "var v Vec[u8] = collections.vec_new(1)\n    v.append_str(\"ab\")\n    ";
+    let wide = "var n Vec[i64] = collections.vec_new(1)\n    ";
+    let bodies = [
+        (format!("{wide}_ = fs.write_file(\"a\", n)"), Some("E0202")),
+        (
+            format!("{wide}@arena(64) {{ _ = text.from_utf8(n, 0, 1) }}"),
+            Some("E0202"),
+        ),
+        (format!("{v}_ = v[:]"), Some("E0202")),
+        (format!("{v}io.println(takes_slice(v))"), Some("E0202")),
+        (
+            format!("{v}@arena(64) {{ _ = text.from_utf8(v, 0, eat(move v)) }}"),
+            Some("E0204"),
+        ),
+        (
+            format!(
+                "{v}@scope {{\n        t := spawn save(v)\n        v.append_str(\"x\")\n        io.println(t.join())\n    }}"
+            ),
+            Some("E0204"),
+        ),
+        (
+            format!("{v}io.println(eat(move v))\n    _ = fs.write_file(\"a\", v)"),
+            Some("E0208"),
+        ),
+        (
+            format!(
+                "{v}@arena(64, zero_on_free) {{ v.append_str(arena_str(\"key\")) }}\n    @arena(64) {{ dbg(text.from_utf8(v, 0, 1)?) }}"
+            ),
+            Some("E0221"),
+        ),
+        (
+            format!(
+                "{v}var s str = \"\"\n    @arena(64) {{ s = text.from_utf8(v, 0, 1)? }}\n    io.println(s)"
+            ),
+            Some("E0209"),
+        ),
+        (
+            format!(
+                "{v}@scope {{\n        t := spawn save(v)\n        io.println(t.join())\n    }}\n    v.append_str(\"x\")"
+            ),
+            None,
+        ),
+    ];
+    let cases: Vec<(&str, Option<&str>)> = bodies.iter().map(|(b, c)| (b.as_str(), *c)).collect();
+    check_codes("reads", &cases);
 }
