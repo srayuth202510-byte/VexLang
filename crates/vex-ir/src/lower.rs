@@ -537,6 +537,16 @@ struct OwnedSlot {
     span: Span,
 }
 
+/// ค่าชั่วคราวที่เป็นเจ้าของ container
+#[derive(Clone)]
+struct Temp {
+    val: ValueId,
+    ty: Type,
+    span: Span,
+    /// กำลังรอโอนไปให้เจ้าของใหม่ `mark_moved` จะเอาออกจากรายการเมื่อโอนจริง
+    moving: bool,
+}
+
 /// เป้าหมายการกระโดดของ `break`/`continue` และระดับ cleanup/temp ที่ต้องคืนก่อนกระโดด
 #[derive(Debug, Clone, Copy)]
 struct LoopTarget {
@@ -582,7 +592,7 @@ struct FnLowerer<'m> {
     next_region_id: u32,
     loop_stack: Vec<LoopTarget>,
     /// ค่าชั่วคราวที่เป็นเจ้าของ container และรอคืนเมื่อจบ statement (`D-026`)
-    temps: Vec<(ValueId, Type, Span)>,
+    temps: Vec<Temp>,
     ret_sema: Type,
     ret_ir: IrType,
     /// เงื่อนไข `ensures` ที่ต้องตรวจเมื่อ `?` คืนค่าก่อนกำหนด (ว่างเสมอใน `--release`)
@@ -1195,18 +1205,52 @@ impl<'m> FnLowerer<'m> {
     fn hold_temp(&mut self, expr: &Expr, val: ValueId, ty: &Type) {
         if !is_place_expr(expr) && self.owns_container(ty) {
             self.mark_moved(expr, &expr.span);
-            self.temps.push((val, ty.clone(), expr.span.clone()));
+            self.temps.push(Temp {
+                val,
+                ty: ty.clone(),
+                span: expr.span.clone(),
+                moving: false,
+            });
         }
+    }
+
+    /// จดค่าใหม่ที่กำลังจะโอน เพื่อให้ `?` หรือ `break` ที่ออกก่อนโอนยังคืนมันได้ (`BUG-074`)
+    ///
+    /// ตัวแปรยังเป็นเจ้าของค่าของมันจนกว่าจะโอน และสมาชิกของ `Ok(...)`/struct/enum ถูกจดทีละตัวแล้ว
+    fn hold_moving(&mut self, expr: &Expr, val: ValueId, ty: &Type) {
+        match &expr.kind {
+            ExprKind::Dbg { expr: inner } => self.hold_moving(inner, val, ty),
+            ExprKind::StructLit { .. } | ExprKind::EnumVariant { .. } => {}
+            ExprKind::Call { callee, .. } if is_result_ctor(callee) => {}
+            _ if !is_place_expr(expr) && self.owns_container(ty) => self.temps.push(Temp {
+                val,
+                ty: ty.clone(),
+                span: expr.span.clone(),
+                moving: true,
+            }),
+            _ => {}
+        }
+    }
+
+    /// คำนวณค่าที่จะโอนเข้าไปในค่าอื่นหรือในฟังก์ชัน
+    fn lower_moving(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+    ) -> Option<(ValueId, Type, IrType)> {
+        let out = self.lower_expr(expr, expected)?;
+        self.hold_moving(expr, out.0, &out.1);
+        Some(out)
     }
 
     /// คืนค่าชั่วคราวที่ค้างตั้งแต่ `mark` โดยยังไม่เอาออกจากรายการ (ใช้บนเส้นทางที่กระโดดออกก่อน)
     fn emit_temps_from(&mut self, mark: usize) {
         let pending: Vec<_> = self.temps.iter().skip(mark).cloned().collect();
-        for (val, ty, span) in pending.iter().rev() {
+        for temp in pending.iter().rev() {
             if self.is_terminated() {
                 break;
             }
-            self.emit_drop_value(*val, ty, span);
+            self.emit_drop_value(temp.val, &temp.ty, &temp.span);
         }
     }
 
@@ -1389,7 +1433,7 @@ impl<'m> FnLowerer<'m> {
                 }
             }
             ExprKind::Dbg { expr: inner } => self.mark_moved(inner, span),
-            ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if matches!(n.as_str(), "Ok" | "Err")) => {
+            ExprKind::Call { callee, args } if is_result_ctor(callee) => {
                 for arg in args {
                     self.mark_moved(&arg.expr, span);
                 }
@@ -1404,7 +1448,12 @@ impl<'m> FnLowerer<'m> {
                     self.mark_moved(arg, span);
                 }
             }
-            _ => {}
+            _ => {
+                let held = |t: &Temp| t.moving && t.span == expr.span;
+                if let Some(at) = self.temps.iter().rposition(held) {
+                    self.temps.remove(at);
+                }
+            }
         }
     }
 
@@ -2913,7 +2962,7 @@ impl<'m> FnLowerer<'m> {
                 // จัดเรียงค่าตามลำดับการประกาศใน struct ไม่ใช่ลำดับที่เขียนใน literal
                 for f_decl in &info.fields {
                     let init = fields.iter().find(|i| i.name == f_decl.name)?;
-                    let (f_val, _, _) = self.lower_expr(&init.value, Some(&f_decl.ty))?;
+                    let (f_val, _, _) = self.lower_moving(&init.value, Some(&f_decl.ty))?;
                     ordered_vals.push(f_val);
                 }
                 let ir_ty = IrType::Struct(struct_id);
@@ -2941,7 +2990,7 @@ impl<'m> FnLowerer<'m> {
                     .find(|(_, v)| v.name == *variant)?;
                 let mut ordered = Vec::with_capacity(vinfo.fields.len());
                 for (arg, expected_ty) in args.iter().zip(vinfo.fields.iter()) {
-                    let (v, _, _) = self.lower_expr(arg, Some(expected_ty))?;
+                    let (v, _, _) = self.lower_moving(arg, Some(expected_ty))?;
                     ordered.push(v);
                 }
                 let ir_ty = IrType::Enum(enum_id);
@@ -3372,7 +3421,7 @@ impl<'m> FnLowerer<'m> {
                     None
                 } else {
                     let arg = args.first()?;
-                    let (v, _, _) = self.lower_expr(&arg.expr, Some(ok))?;
+                    let (v, _, _) = self.lower_moving(&arg.expr, Some(ok))?;
                     Some(v)
                 };
                 let val = self.emit_val(
@@ -3386,7 +3435,7 @@ impl<'m> FnLowerer<'m> {
                 return Some((val, exp.clone(), res_ir));
             }
             let arg = args.first()?;
-            let (err_val, _, _) = self.lower_expr(&arg.expr, Some(err))?;
+            let (err_val, _, _) = self.lower_moving(&arg.expr, Some(err))?;
             // บันทึกจุดกำเนิด Err ลง fixed stack ring buffer (ไม่เก็บ payload ตาม INH-002)
             self.emit_void(IrInstKind::ErrTraceClear, span.clone());
             self.emit_void(IrInstKind::ErrTracePush { is_origin: true }, span.clone());
@@ -3425,6 +3474,7 @@ impl<'m> FnLowerer<'m> {
         if sig.is_extern {
             let extern_id = *self.module.extern_ids.get(name)?;
             let mut arg_vals = Vec::with_capacity(args.len());
+            let mut borrowed = Vec::new();
             for (idx, arg) in args.iter().enumerate() {
                 if let Some(expected_ty) = sig.params.get(idx) {
                     let is_c_str_bridge = matches!(arg.expr.kind, ExprKind::StrLit(_))
@@ -3437,13 +3487,17 @@ impl<'m> FnLowerer<'m> {
                             arg.expr.span.clone(),
                         );
                         arg_vals.push(ptr);
-                    } else if let Some((v, ty, _)) = self.lower_expr(&arg.expr, Some(expected_ty)) {
-                        self.hold_temp(&arg.expr, v, &ty);
+                    } else if let Some((v, ty, _)) = self.lower_moving(&arg.expr, Some(expected_ty))
+                    {
+                        borrowed.push((&arg.expr, v, ty));
                         arg_vals.push(v);
                     }
                 } else if let Some((v, _, _)) = self.lower_expr(&arg.expr, None) {
                     arg_vals.push(v);
                 }
+            }
+            for (expr, v, ty) in borrowed {
+                self.hold_temp(expr, v, &ty);
             }
             let kind = IrInstKind::CallExtern {
                 extern_id,
@@ -3459,6 +3513,7 @@ impl<'m> FnLowerer<'m> {
         } else {
             let func_id = *self.module.func_ids.get(name)?;
             let mut arg_vals = Vec::with_capacity(args.len());
+            let mut borrowed = Vec::new();
             for (arg, (expected_ty, &mode)) in args
                 .iter()
                 .zip(sig.params.iter().zip(sig.param_modes.iter()))
@@ -3467,14 +3522,18 @@ impl<'m> FnLowerer<'m> {
                     if let Some((ptr, _, _)) = self.lower_place_addr(&arg.expr) {
                         arg_vals.push(ptr);
                     }
-                } else if let Some((v, ty, _)) = self.lower_expr(&arg.expr, Some(expected_ty)) {
+                } else if let Some((v, ty, _)) = self.lower_moving(&arg.expr, Some(expected_ty)) {
                     if mode == ParamMode::Let {
-                        self.hold_temp(&arg.expr, v, &ty);
+                        borrowed.push((&arg.expr, v, ty));
                     }
                     arg_vals.push(v);
                 }
             }
             // ปลดเจ้าของฝั่งผู้เรียกหลังคำนวณครบทุกอาร์กิวเมนต์ เพื่อให้ `?` ในตัวถัดไปยังคืนค่าก่อนหน้าได้
+            // และตัวแปรใน `f(Ok(v), v.len())` ยังอ่านได้
+            for (expr, v, ty) in borrowed {
+                self.hold_temp(expr, v, &ty);
+            }
             for (arg, &mode) in args.iter().zip(sig.param_modes.iter()) {
                 if mode == ParamMode::Move {
                     self.mark_moved(&arg.expr, &arg.span);
@@ -3739,10 +3798,9 @@ impl<'m> FnLowerer<'m> {
                     IrType::I32 => Some(Type::I32),
                     _ => None,
                 });
-            let (v, sema_ty, ty) = self.lower_expr(&a.expr, want.as_ref())?;
+            let (v, sema_ty, ty) = self.lower_moving(&a.expr, want.as_ref())?;
             if matches!(sema_ty, Type::Vec(_)) {
-                self.hold_temp(&a.expr, v, &sema_ty);
-                vecs.push((arg_vals.len(), a.expr.span.clone()));
+                vecs.push((arg_vals.len(), &a.expr, sema_ty));
             }
             if let StdOp::FsWriteFile { text } = &mut op
                 && arg_vals.len() == 1
@@ -3752,9 +3810,11 @@ impl<'m> FnLowerer<'m> {
             arg_vals.push(v);
         }
         // อาร์กิวเมนต์ตัวหลังอาจทำให้ `Vec` ย้ายที่เก็บ จึงอ่านที่อยู่เมื่อคำนวณครบทุกตัวแล้ว (`D-057`)
-        for (at, arg_span) in vecs {
+        for (at, expr, ty) in vecs {
             let vec = arg_vals[at];
-            arg_vals[at] = self.emit_val(IrType::Slice, IrInstKind::VecBytes { vec }, arg_span);
+            self.hold_temp(expr, vec, &ty);
+            let kind = IrInstKind::VecBytes { vec };
+            arg_vals[at] = self.emit_val(IrType::Slice, kind, expr.span.clone());
         }
         let result_id = res_pair.map(|(ok_ir, err_ir)| self.module.intern_result(ok_ir, err_ir));
         let ret_ir = match result_id {
@@ -3938,7 +3998,7 @@ impl<'m> FnLowerer<'m> {
         }
 
         let mut arg_vals = Vec::with_capacity(args.len());
-        let mut kept_ranges = Vec::new();
+        let mut borrowed = Vec::new();
         for (i, (arg, (_, _, p_sema, mode, sz))) in args.iter().zip(&arg_layouts).enumerate() {
             if *sz == 0 {
                 arg_vals.push(None);
@@ -3946,16 +4006,22 @@ impl<'m> FnLowerer<'m> {
                 arg_vals.push(Some(self.lower_place_addr(&arg.expr)?.0));
             } else {
                 let first = self.temps.len();
-                let (val, ty, _) = self.lower_expr(&arg.expr, Some(p_sema))?;
+                let (val, ty, _) = self.lower_moving(&arg.expr, Some(p_sema))?;
                 if *mode == ParamMode::Let && self.owns_container(p_sema) {
-                    // รวมเจ้าของของฟิลด์ เช่น `make()` ใน `f(make().v)`
-                    self.hold_temp(&arg.expr, val, &ty);
-                    kept_ranges.push(first..self.temps.len());
+                    borrowed.push((first..self.temps.len(), &arg.expr, val, ty));
                 }
                 arg_vals.push(Some(val));
             }
         }
         // โอนหลังคำนวณครบทุกอาร์กิวเมนต์ เพื่อให้ `?` ในตัวหลังยังคืนค่าก่อนหน้าได้
+        let mut kept = Vec::new();
+        for (range, expr, val, ty) in borrowed.into_iter().rev() {
+            // รวมเจ้าของของฟิลด์ เช่น `make()` ใน `f(make().v)`
+            kept.extend(self.temps.drain(range).filter(|t| !t.moving));
+            let first = self.temps.len();
+            self.hold_temp(expr, val, &ty);
+            kept.extend(self.temps.drain(first..));
+        }
         for ((arg, (_, _, p_sema, mode, _)), val) in args.iter().zip(&arg_layouts).zip(&arg_vals) {
             if let Some(val) = *val
                 && *mode == ParamMode::Move
@@ -3965,12 +4031,11 @@ impl<'m> FnLowerer<'m> {
                 self.emit_live_transfer_value(val, p_sema, false, &arg.span);
             }
         }
-        let mut kept = Vec::new();
-        for range in kept_ranges.into_iter().rev() {
-            kept.extend(self.temps.drain(range));
-        }
         let mut kept_layouts: Vec<(u32, IrType, Type)> = Vec::with_capacity(kept.len());
-        for (val, ty, at) in &kept {
+        for Temp {
+            val, ty, span: at, ..
+        } in &kept
+        {
             self.emit_live_transfer_value(*val, ty, false, at);
             let ir = self.module.sema_to_ir(ty, at)?;
             let (sz, al) = ir.size_and_align_with(
@@ -4012,7 +4077,7 @@ impl<'m> FnLowerer<'m> {
             val.map(|val| (*off, *ir, val, arg.span.clone()))
         });
         let kept_in = kept.iter().zip(&kept_layouts);
-        let kept_in = kept_in.map(|((val, _, at), (off, ir, _))| (*off, *ir, *val, at.clone()));
+        let kept_in = kept_in.map(|(t, (off, ir, _))| (*off, *ir, t.val, t.span.clone()));
         for (offset, ty, val, at) in args_in.chain(kept_in) {
             let ptr = self.payload_field(payload_ptr, offset, &at);
             self.emit_void(IrInstKind::Store { ptr, val, ty }, at);
@@ -4627,6 +4692,11 @@ impl<'m> FnLowerer<'m> {
             _ => None,
         }
     }
+}
+
+/// `Ok(...)` หรือ `Err(...)` ซึ่งห่อค่าโดยไม่สร้างเจ้าของใหม่
+fn is_result_ctor(callee: &Expr) -> bool {
+    matches!(&callee.kind, ExprKind::Ident(n) if matches!(n.as_str(), "Ok" | "Err"))
 }
 
 /// แปลงนิพจน์ `Expr` เป็นข้อความสั้นๆ สำหรับป้ายชื่อของ `dbg(...)`
