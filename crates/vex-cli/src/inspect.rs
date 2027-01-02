@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use vex_diag::{Diagnostic, Lang, Span, escape_json_str};
-use vex_ir::{IrModule, Verified, lower};
+use vex_ir::{IrInstKind, IrModule, StdOp, Verified, lower};
 use vex_parser::{
     Ast, Block, ContractKind, DeferBody, ElseBranch, Expr, ExprKind, ForStmt, ParamMode, Stmt,
     TopDecl, Unchecked,
@@ -120,6 +120,14 @@ fn collect_metadata(ast: &Ast<Unchecked>) -> AstMetadata {
             }
             "std/fs" => {
                 meta.required_caps.insert("fs".to_string());
+            }
+            "std/process" => {
+                meta.required_caps.insert("process".to_string());
+                meta.unsafe_entries.push(UnsafeEntry {
+                    kind: "process_import",
+                    detail: "use std/process".to_string(),
+                    span: imp.span.clone(),
+                });
             }
             _ => {}
         }
@@ -618,15 +626,26 @@ fn render_inspect_text(
     lines.join("\n")
 }
 
+/// ตัวเลือกสำหรับคำสั่ง `vex inspect`
+pub struct InspectOptions {
+    pub unsafe_only: bool,
+    pub release: bool,
+    pub locked: bool,
+    pub allow_process: bool,
+    pub format: OutputFormat,
+    pub lang: Lang,
+}
+
 /// รันคำสั่ง `vex inspect [--unsafe] <file> [--format=json]`
-pub fn run_inspect(
-    path: &str,
-    unsafe_only: bool,
-    release: bool,
-    locked: bool,
-    format: OutputFormat,
-    lang: Lang,
-) -> (u8, String, bool) {
+pub fn run_inspect(path: &str, opts_in: InspectOptions) -> (u8, String, bool) {
+    let InspectOptions {
+        unsafe_only,
+        release,
+        locked,
+        allow_process,
+        format,
+        lang,
+    } = opts_in;
     let entry = Path::new(path);
     let manifest = match load_and_verify_manifest(entry, locked, false) {
         Ok(m) => m,
@@ -645,7 +664,7 @@ pub fn run_inspect(
 
     let package = ast.package().to_string();
     let package_span = ast.package_span().clone();
-    let meta = collect_metadata(&ast);
+    let mut meta = collect_metadata(&ast);
 
     let mut opts = if release {
         CheckOptions::release()
@@ -659,6 +678,8 @@ pub fn run_inspect(
         .unwrap_or_default();
     if let Some(ref m) = manifest {
         opts = opts.with_capabilities(m.capabilities.clone());
+    } else {
+        opts = opts.with_allow_process(allow_process);
     }
 
     let typed = match check_with_options(ast, opts) {
@@ -683,6 +704,36 @@ pub fn run_inspect(
             );
         }
     };
+
+    let mut seen_process_calls = BTreeSet::new();
+    for func in ir.functions() {
+        for block in &func.blocks {
+            for inst in &block.insts {
+                if let IrInstKind::StdCall { op, .. } = &inst.kind {
+                    let detail = match op {
+                        StdOp::ProcessRun => "process.run",
+                        StdOp::ProcessRunIn => "process.run_in",
+                        StdOp::ProcessCapture => "process.capture",
+                        StdOp::ProcessCaptureIn => "process.capture_in",
+                        _ => continue,
+                    };
+                    let key = (
+                        detail,
+                        inst.span.file.clone(),
+                        inst.span.byte_start,
+                        inst.span.byte_end,
+                    );
+                    if seen_process_calls.insert(key) {
+                        meta.unsafe_entries.push(UnsafeEntry {
+                            kind: "process_call",
+                            detail: detail.to_string(),
+                            span: inst.span.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     // ป้องกัน unused import warning ถ้ามีการเปลี่ยน schema ในอนาคต
     let _: fn(&Diagnostic) = |_| {};

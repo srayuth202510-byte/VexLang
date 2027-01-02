@@ -348,6 +348,8 @@ struct RuntimeIds {
     fs_read_file: ClFuncId,
     fs_write_file: ClFuncId,
     fs_append_file: ClFuncId,
+    process_run: ClFuncId,
+    process_capture: ClFuncId,
     vec_new: ClFuncId,
     vec_push: ClFuncId,
     vec_append_text: ClFuncId,
@@ -899,6 +901,27 @@ fn declare_runtime_helpers<M: Module>(
     fs_data_sig.params.push(AbiParam::new(ptr_ty));
     fs_data_sig.returns.push(AbiParam::new(types::I8));
 
+    let mut process_run_sig = module.make_signature();
+    process_run_sig.params.push(byte_param());
+    process_run_sig.params.push(AbiParam::new(ptr_ty));
+    process_run_sig.params.push(AbiParam::new(types::I64));
+    process_run_sig.params.push(AbiParam::new(ptr_ty));
+    process_run_sig.params.push(AbiParam::new(types::I64));
+    process_run_sig.params.push(AbiParam::new(ptr_ty));
+    process_run_sig.returns.push(AbiParam::new(types::I8));
+
+    let mut process_capture_sig = module.make_signature();
+    process_capture_sig.params.push(byte_param());
+    process_capture_sig.params.push(AbiParam::new(ptr_ty));
+    process_capture_sig.params.push(AbiParam::new(types::I64));
+    process_capture_sig.params.push(AbiParam::new(ptr_ty));
+    process_capture_sig.params.push(AbiParam::new(types::I64));
+    process_capture_sig.params.push(AbiParam::new(ptr_ty));
+    process_capture_sig.params.push(AbiParam::new(ptr_ty));
+    process_capture_sig.params.push(AbiParam::new(types::I64));
+    process_capture_sig.params.push(AbiParam::new(ptr_ty));
+    process_capture_sig.returns.push(AbiParam::new(types::I8));
+
     let mut str_out_pair_i32_sig = module.make_signature();
     str_out_pair_i32_sig.params.push(AbiParam::new(ptr_ty));
     str_out_pair_i32_sig.params.push(AbiParam::new(types::I64));
@@ -1103,6 +1126,8 @@ fn declare_runtime_helpers<M: Module>(
         fs_read_file: decl(module, "__vex_fs_read_file", &fs_data_sig)?,
         fs_write_file: decl(module, "__vex_fs_write_file", &fs_data_sig)?,
         fs_append_file: decl(module, "__vex_fs_append_file", &fs_data_sig)?,
+        process_run: decl(module, "__vex_process_run", &process_run_sig)?,
+        process_capture: decl(module, "__vex_process_capture", &process_capture_sig)?,
         vec_new: decl(module, "__vex_vec_new", &vec_new_sig)?,
         vec_push: decl(module, "__vex_vec_push", &vec_push_sig)?,
         vec_append_text: decl(module, "__vex_vec_append_text", &vec_append_text_sig)?,
@@ -3803,6 +3828,108 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                             self.rt.fs_write_file
                         };
                         self.lower_fs_call(func, args, *result_id, &inst.span)?
+                    }
+                    StdOp::ProcessRun | StdOp::ProcessRunIn => {
+                        let with_dir = *op == StdOp::ProcessRunIn;
+                        let rid = (*result_id).ok_or_else(|| {
+                            backend_err(
+                                &inst.span,
+                                "missing ResultId for std/process",
+                                "ขาด ResultId",
+                            )
+                        })?;
+                        let res = self.ir.results()[rid.0 as usize].clone();
+                        let has_dir = self.builder.ins().iconst(types::I8, i64::from(with_dir));
+                        let (dir_p, dir_l, argv_idx) = if with_dir {
+                            let (p, l) = self.str_pair(args[0], &inst.span)?;
+                            (p, to_u64(&mut self.builder, l, self.ptr_ty), 1)
+                        } else {
+                            (
+                                self.builder.ins().iconst(self.ptr_ty, 0),
+                                self.builder.ins().iconst(types::I64, 0),
+                                0,
+                            )
+                        };
+                        let (args_p, args_l) = self.str_pair(args[argv_idx], &inst.span)?;
+                        let args_l64 = to_u64(&mut self.builder, args_l, self.ptr_ty);
+                        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            res.size,
+                            align_shift(res.align),
+                        ));
+                        let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                        let payload = self
+                            .builder
+                            .ins()
+                            .iadd_imm(base, i64::from(res.payload_offset));
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.process_run, self.builder.func);
+                        let call = self
+                            .builder
+                            .ins()
+                            .call(f, &[has_dir, dir_p, dir_l, args_p, args_l64, payload]);
+                        let tag = self.builder.inst_results(call)[0];
+                        self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                        LoweredVal::Scalar(base)
+                    }
+                    StdOp::ProcessCapture | StdOp::ProcessCaptureIn => {
+                        let with_dir = *op == StdOp::ProcessCaptureIn;
+                        let rid = (*result_id).ok_or_else(|| {
+                            backend_err(
+                                &inst.span,
+                                "missing ResultId for std/process",
+                                "ขาด ResultId",
+                            )
+                        })?;
+                        let res = self.ir.results()[rid.0 as usize].clone();
+                        let has_dir = self.builder.ins().iconst(types::I8, i64::from(with_dir));
+                        let (dir_p, dir_l, idx) = if with_dir {
+                            let (p, l) = self.str_pair(args[0], &inst.span)?;
+                            (p, to_u64(&mut self.builder, l, self.ptr_ty), 1)
+                        } else {
+                            (
+                                self.builder.ins().iconst(self.ptr_ty, 0),
+                                self.builder.ins().iconst(types::I64, 0),
+                                0,
+                            )
+                        };
+                        let (args_p, args_l) = self.str_pair(args[idx], &inst.span)?;
+                        let args_l64 = to_u64(&mut self.builder, args_l, self.ptr_ty);
+                        let out_vec = self.scalar(args[idx + 1], &inst.span)?;
+                        let err_vec = self.scalar(args[idx + 2], &inst.span)?;
+                        let max_raw = self.scalar(args[idx + 3], &inst.span)?;
+                        let max_bytes = to_u64(&mut self.builder, max_raw, self.ptr_ty);
+                        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            res.size,
+                            align_shift(res.align),
+                        ));
+                        let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                        let payload = self
+                            .builder
+                            .ins()
+                            .iadd_imm(base, i64::from(res.payload_offset));
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.process_capture, self.builder.func);
+                        let call = self.builder.ins().call(
+                            f,
+                            &[
+                                has_dir, dir_p, dir_l, args_p, args_l64, out_vec, err_vec,
+                                max_bytes, payload,
+                            ],
+                        );
+                        let tag = self.builder.inst_results(call)[0];
+                        let oom = self.builder.ins().icmp_imm(IntCC::Equal, tag, 2);
+                        self.emit_check_or_continue(
+                            oom,
+                            "out of memory",
+                            "หน่วยความจำไม่พอ",
+                            &inst.span,
+                        )?;
+                        self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                        LoweredVal::Scalar(base)
                     }
                     StdOp::NetTcpConnect => {
                         let rid = (*result_id).ok_or_else(|| {

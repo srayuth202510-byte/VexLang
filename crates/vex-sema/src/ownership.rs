@@ -2515,6 +2515,26 @@ impl OwnershipVerifier {
                     let tainted = self.region_stack.last().is_some_and(|r| r.zero_on_free);
                     self.store_in_container(names, &root, &text, tainted, &callee.span);
                 }
+                // `argv` และ `dir` ปรากฏใน `ps` / `/proc/<pid>/cmdline` จึงห้ามส่งข้อมูลลับ (`INH-002`, `D-060`)
+                if self.std_module_alias(base) == Some("process") {
+                    let sensitive = match name.as_str() {
+                        "run_in" | "capture_in" => 2,
+                        _ => 1,
+                    };
+                    for arg in args.iter().take(sensitive) {
+                        if self.expr_zero_on_free_tainted(&arg.expr) {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0221",
+                                kind: "process_on_zero_on_free",
+                                severity: Severity::Error,
+                                span: Some(arg.expr.span.clone()),
+                                message_en: format!("`process.{name}` forbids arguments or working directory derived from `@arena(..., zero_on_free)` (INH-002)"),
+                                message_th: format!("ห้ามส่งอาร์กิวเมนต์หรือโฟลเดอร์ทำงานจาก `@arena(..., zero_on_free)` เข้า `process.{name}` เพื่อป้องกันข้อมูลลับรั่วไหล (INH-002)"),
+                                suggested_edits: Vec::new(),
+                            });
+                        }
+                    }
+                }
                 return;
             }
             let written = matches!(
@@ -3282,7 +3302,7 @@ impl OwnershipVerifier {
                 if self.lookup_var(alias).is_none()
                     && matches!(
                         alias.as_str(),
-                        "text" | "io" | "collections" | "os" | "net" | "clock" | "fs"
+                        "text" | "io" | "collections" | "os" | "net" | "clock" | "fs" | "process"
                     ) =>
             {
                 Some(alias)
@@ -3314,6 +3334,7 @@ impl OwnershipVerifier {
             ("fs", "read_file" | "read_dir" | "write_file" | "append_file") => {
                 Some(str_result(Type::Usize))
             }
+            ("process", "run" | "run_in" | "capture" | "capture_in") => Some(str_result(Type::I32)),
             _ => None,
         }
     }

@@ -1,6 +1,6 @@
 # VexLang Standard Library (`std/*`) — Phase 3 (`D-022`)
 
-โมดูลมาตรฐาน 8 ตัวถูกติดตั้งในตัวคอมไพเลอร์ (`vex-sema` → `vex-ir` → `vex-backend-cranelift`)
+โมดูลมาตรฐาน 9 ตัวถูกติดตั้งในตัวคอมไพเลอร์ (`vex-sema` → `vex-ir` → `vex-backend-cranelift`)
 ส่วน `std/slices`, `std/strings` และ `std/math` เขียนด้วย Vex ในโฟลเดอร์นี้และฝังซอร์สไปกับคอมไพเลอร์ (`D-052`, `D-055`)
 รันเทสต์ของโมดูลกลุ่มนี้ด้วย `vex test std` หลัง build คอมไพเลอร์ใหม่
 โดยยังคงหลักการ **Zero Hidden Allocation**, **Explicit Capabilities (`D-019`)**, และ **Fail-Closed (`P1`)**
@@ -17,6 +17,7 @@
 | OS | `use std/os` | `os` (`E0242`) | `args() []str`, `getenv(str) Result[str, str]`, `exit(i32)` |
 | Clock | `use std/clock` | `clock` (`E0242`) | `now_ms() u64` (deterministic `0, 1, 2, ...` ใน `vex test`) |
 | Files | `use std/fs` | `fs` (`E0242`) | `read_file(str, inout []u8) Result[usize, str]` (ไฟล์ต้องไม่ใหญ่กว่า buffer), `write_file(str, str, []u8 หรือ Vec[u8]) Result[usize, str]` (เขียนทับทั้งไฟล์ ไม่ atomic), `exists(str) Result[bool, str]` (`D-056`), `append_file(str, data) Result[usize, str]`, `read_dir(str, inout Vec[str]) Result[usize, str]` (ชื่ออยู่ใน `@arena`), `is_dir(str)`, `create_dir(str)`, `remove_file(str)`, `remove_dir(str)` คืน `Result[bool, str]` (`Ok(false)` ของสามตัวหลังคือไม่มีอะไรต้องทำ; `remove_dir` ลบเฉพาะโฟลเดอร์ว่าง), `rename(str, str) Result[void, str]` (แทนที่ไฟล์ปลายทาง) (`D-059`) |
+| Process | `use std/process` | `process` (`E0242`) / `--allow-process` (ไฟล์เดี่ยว) | `run(args)`, `run_in(dir, args)`, `capture(args, inout out Vec[u8], inout err Vec[u8], max_bytes usize)`, `capture_in(dir, args, inout out Vec[u8], inout err Vec[u8], max_bytes usize)` คืน `Result[i32, str]` ไม่ผ่าน shell; `args` เป็น `[]str` หรือ `Vec[str]`; ปิดเป็นค่าเริ่มต้นในไฟล์เดี่ยว และห้ามข้อมูลลับ `zero_on_free` (`E0221`, `D-060`) |
 | Net | `use std/net` | `net` (`E0242`) | `tcp_connect(str) Result[i32, str]` (fail-closed ใน Phase 3) |
 
 หมายเหตุ: `testing.T` ใช้งานได้ทั้งแบบระบุ `use std/testing` และใน `*_test.vex` เดิมของ Phase 2

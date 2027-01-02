@@ -1009,3 +1009,70 @@
   - ให้ `create_dir` และ `remove_file` เป็น `Err` เมื่อไม่มีอะไรต้องทำ: เหมือนคำสั่งของระบบ แต่ผู้เรียกส่วนใหญ่ต้องการแค่ให้ผลสุดท้ายถูก และจะต้องเทียบข้อความ error เอง
   - เพิ่ม `remove_all`: สะดวก แต่ path ผิดตัวเดียวลบข้อมูลทั้งโฟลเดอร์ และต้องกัน symlink ที่ถูกสลับระหว่างลบ ควรมี decision ของตัวเอง
 - **ผลเสียที่ยอมรับ:** ชื่อไฟล์เสียชื่อเดียวทำให้อ่านโฟลเดอร์นั้นไม่ได้เลย; ผู้เรียกต้องเผื่อขนาด arena ให้พอกับชื่อทั้งหมด; ฟังก์ชันช่วยอย่าง `func logs(inout names Vec[str])` เติมชื่อให้ผู้เรียกไม่ได้ เพราะ `read_dir` ต้องอยู่ใน `@arena` ของฟังก์ชันเดียวกัน (กฎเดียวกับ `text.from_utf8`) จึงต้องเรียกตรงที่ใช้ชื่อ; การดูว่าแต่ละรายการเป็นโฟลเดอร์หรือไม่ต้องเรียก `is_dir` ทีละชื่อ; `rename` แทนที่ไฟล์ปลายทางโดยไม่ถาม
+
+## D-060 — `std/process`: รันโปรแกรมและจับผลลัพธ์พร้อมสิทธิ์เข้มงวด
+- **สถานะ:** Accepted (ผู้ใช้อนุมัติ 2027-01-02; ต่อจาก `D-019`, `D-022`, `D-056`, `D-059`)
+- **เหตุผล:** โปรแกรมที่ต้องรันคำสั่งภายนอกยังต้องเรียก `fork`, `execvp`, `waitpid`, `chdir`, `_exit` ผ่าน `extern "C"` และ `unsafe` เช่น [tools/vexctl/main.vex](../../tools/vexctl/main.vex) ซึ่งไม่ลอง `waitpid` ใหม่เมื่อถูก `EINTR`, เรียก `io.eprint` ใน child หลัง `fork`, และเปลี่ยน cwd ของทั้งโปรเซส
+- **ตัดสินใจ:**
+  1. **ฟังก์ชัน:** เพิ่มโมดูลมาตรฐาน `std/process` มีสี่ตัว (ไม่ผ่าน shell ส่ง `argv` ตรงเข้า OS; ถ้า `args[0]` มี `/` รันตรง ไม่มี `/` ค้นใน `PATH`)
+
+  | `std/process` | ผล |
+  |---|---|
+  | `run(args) Result[i32, str]` | รันในโฟลเดอร์ปัจจุบัน ใช้ `stdin`/`stdout`/`stderr` ร่วมกับแม่; `args` รับ `[]str` หรือ `Vec[str]` |
+  | `run_in(dir str, args) Result[i32, str]` | เหมือน `run` แต่เริ่มลูกใน `dir` (ไม่เปลี่ยน cwd ของแม่) |
+  | `capture(args, inout out Vec[u8], inout err Vec[u8], max_bytes usize) Result[i32, str]` | จับ `stdout` ต่อท้าย `out`, `stderr` ต่อท้าย `err`; `stdin` ของลูกเชื่อม `/dev/null` |
+  | `capture_in(dir str, args, inout out Vec[u8], inout err Vec[u8], max_bytes usize) Result[i32, str]` | เหมือน `capture` แต่เริ่มลูกใน `dir` |
+
+  2. **ค่าคืน `Ok(code)`:** จบปกติได้ `0..=255`; ถูก signal ปิดได้ `128 + signal` (เหมือน shell); exit code ที่ไม่ใช่ 0 ยังเป็น `Ok(code)` ส่วน `Err` ใช้เมื่อเริ่มโปรแกรมไม่สำเร็จหรืออินพุตผิด
+  3. **เพดาน `max_bytes` และกัน deadlock:** อ่าน `stdout` และ `stderr` พร้อมกันด้วย `poll()`; `max_bytes` คุมยอดไบต์ที่จับได้ใหม่รวม `out + err` ของการเรียกครั้งนั้น (ของเดิมใน `out`/`err` ไม่ถูกนับและไม่ถูกลบ); ถ้าเกิน `max_bytes` ให้ส่ง `SIGKILL`, `waitpid` เก็บกวาด, คืนความยาว `out`/`err` กลับเท่าก่อนเรียก แล้วคืน `Err("output too large")`
+  4. **สิทธิ์เข้มงวดกว่า `std/os`/`std/fs`:**
+     - เพิ่ม capability `"process"` แยกจาก `"os"` และ `"fs"` ใน `vex.toml` (`E0242`)
+     - **Project mode (มี `vex.toml`):** ต้องมี `"process"` ใน `capabilities` ทั้งไฟล์หลักและ dependency; CLI flag `--allow-process` ห้ามข้าม `vex.toml`
+     - **Single-file mode (ไม่มี `vex.toml`):** ปิดเป็นค่าเริ่มต้น (`E0242`) เปิดได้เฉพาะเมื่อระบุ `--allow-process` บน CLI (`check`, `run`, `build`, `test`, `inspect`)
+  5. **รายงานออดิตใน `vex inspect --unsafe --json` (และ text):** `capabilities.required` มี `"process"` และเพิ่มรายการ `"process_import"` (`use std/process`) กับ `"process_call"` (`process.run`/`run_in`/`capture`/`capture_in`) พร้อม `file:line:col` และ byte span ลงใน `unsafe_blocks` / `spans`
+  6. **ข้อมูลลับ (`INH-002`):** ห้ามส่งค่าที่ติด taint จาก `@arena(..., zero_on_free)` เข้า `args` หรือ `dir` (`E0221`) เพราะ `argv` ปรากฏใน `ps`/`/proc/<pid>/cmdline`
+  7. **ข้อความ error:** คงที่ ไม่มี path/arg อยู่ข้างใน จึงใช้ `?` กับ `arena_str` ได้
+
+  | ข้อความ | เมื่อ |
+  |---|---|
+  | `"empty args"` | `args` ว่าง หรือ `args[0]` ว่าง |
+  | `"invalid argument"` | สมาชิกใดใน `args` มีไบต์ NUL (`\0`) |
+  | `"invalid path"` | `dir` ว่าง, มี NUL, หรือยาวเกินที่ระบบรับได้ |
+  | `"directory not found"` | ไม่พบโฟลเดอร์ `dir` |
+  | `"not a directory"` | `dir` ไม่ใช่โฟลเดอร์ |
+  | `"not found"` | ไม่พบโปรแกรม `args[0]` (หรือใน `PATH`) |
+  | `"is a directory"` | `args[0]` เป็นโฟลเดอร์ |
+  | `"not executable"` | ไฟล์ไม่ใช่รูปแบบที่รันได้ (`ENOEXEC`) |
+  | `"permission denied"` | ไม่มีสิทธิ์เข้า `dir` หรือไม่มีสิทธิ์รันโปรแกรม |
+  | `"output too large"` | ยอดไบต์ใหม่รวม `out + err` เกิน `max_bytes` |
+  | `"process error"` | กรณีระบบอื่นทั้งหมด |
+
+  8. **ความปลอดภัยใน `@scope`/`spawn`:** เตรียม `argv` และค้น `PATH` ในโปรเซสแม่ก่อน `fork`, `fflush(stdout)` ก่อน `fork`, ใช้ `O_CLOEXEC` กับ pipe ทุกปลาย, ฝั่งลูกเรียกเฉพาะ syscall ที่ async-signal-safe (`dup2`, `chdir`, `execve`, เขียน `errno` กลับทาง pipe, `_exit(127)`), ฝั่งแม่ลอง `waitpid`/`poll`/`read` ใหม่เมื่อถูก `EINTR`; `capture` ที่ส่ง `out` กับ `err` เป็น `Vec` เดียวกันถูกปฏิเสธด้วย `E0204`
+  9. **ที่อยู่ของโค้ด:** เป็น intrinsic ที่เรียก runtime Zig ชุดเดียว (`D-039`, `D-052` ข้อ 2)
+- **ตัวอย่างการใช้:**
+
+  ```vex
+  var args Vec[str] = collections.vec_new(3)
+  args.push("git")
+  args.push("status")
+  args.push("--short")
+  var out Vec[u8] = collections.vec_new(256)
+  var err Vec[u8] = collections.vec_new(64)
+  code := process.capture_in(".", args, inout out, inout err, 65536)?
+  ```
+
+- **เกณฑ์รับงาน:**
+  1. เทสต์ครอบคลุม 4 ฟังก์ชัน (ทั้ง `[]str` และ `Vec[str]`), ทุกแถวข้อความ error, non-zero exit code และ signal (`128 + sig`) ให้ผลตรงกันทั้ง `vex run`, `vex build` และ `--release`
+  2. เทสต์กัน command injection (ช่องว่าง, `;`, `|`, `$(...)`, ภาษาไทย), `capture` ที่ลูกเขียน `stdout`/`stderr` สลับกันเกิน 128 KB ไม่ค้าง, `max_bytes` พอดี/เกิน 1 ไบต์/`0` และลูกที่ไม่จบเองถูก `SIGKILL` ไม่เหลือ zombie
+  3. เทสต์สิทธิ์ครบ: project ไม่มี `"process"` (รวมทั้งเมื่อส่ง `--allow-process` และเมื่อมาจาก dependency) → `E0242`, single-file ไม่มี `--allow-process` → `E0242`, single-file มี `--allow-process` → ผ่าน, `zero_on_free` → `E0221`, `inout` ซ้ำ → `E0204`
+  4. `vex inspect --unsafe --json` รายงาน `"process_import"` และ `"process_call"` พร้อมตำแหน่งจริง
+  5. `tools/vexctl` เลิกใช้ `extern "C"` และ `unsafe` ทั้งหมด, `tools/vexctl/vex.toml` เหลือ `capabilities = ["fs", "os", "process"]` และ `vex check tools/vexctl/main.vex --locked` ผ่าน
+- **ขอบเขตงาน:** sema, ownership, IR และ verifier, สอง backend, Zig runtime, `vex-cli` (`manifest.rs`, `main.rs`, `inspect.rs`), `vex-diag` (`explain.rs`, `guide.rs`), `docs/spec/03-usability.md`, `std/README.md`, `skills/vex/SKILL.md`, `tools/vexctl` และชุดเทสต์ (รวม `runtime_parity_acceptance.rs` ที่ประกาศ `Spec-Change:` ตาม `D-035`)
+- **ผลหลังทำจริง:** `make verify` ผ่านทั้งหมด (รวม `cargo fmt --all -- --check`, `clippy -D warnings`, `runtime_zig`, `auto-audit` 18/18, `vac-check-vex` 5 ไฟล์ 33 เทสต์); `std_process_acceptance.rs` ผ่านครบ 6/6 (ทั้ง `vex run`, `vex build`, `vex build --release`, `[]str`/`Vec[str]`, `signal 143`, กัน command injection + ภาษาไทย, `stdout`/`stderr` สลับกันเกิน 128 KB ไม่ค้าง, `max_bytes` พอดี/เกิน 1 ไบต์/`0`/`SIGKILL` ลูกไม่จบ, `capture_in` ใน `sub`, `cat` ต่อ `/dev/null`, `run_in("sub", ["./adir"])` คืน `"is a directory"`, `process.capture` ใน `@scope`/`spawn`, ข้อความ error ครบ 11 รายการ, สิทธิ์เข้มงวดทั้ง project/single-file/`--allow-process`/dependency, `E0221`, `E0204`, `E0205`); `runtime_parity_acceptance.rs` ผ่านครบ 25/25 รวม `process_run` และ `process_capture`; `vex test std` ผ่าน 25/25; `tools/vexctl` ปลอด `extern "C"` และ `unsafe` ทั้งหมด (`vex check tools/vexctl/main.vex --locked` ผ่าน และ `vex inspect --unsafe --json` รายงาน `allowed/required: ["fs","os","process"]`, `process_import` ที่บรรทัด 7 และ `process_call` ที่บรรทัด 72)
+- **ยังไม่ทำ:** ส่งข้อมูลเข้า `stdin` ของลูก, แก้ไข/ล้าง env ต่อคำสั่ง, รันแบบไม่รอ (`spawn`/`kill`/timeout), ยกเลิกผ่าน `CancelToken`, จำกัดสิทธิ์ราย dependency หรือ allowlist คำสั่งใน `vex.toml`
+- **ทางที่ไม่เลือก:**
+  - รวมสิทธิ์ไว้ใน `os`: ทำให้โปรแกรมที่แค่ต้องอ่าน `os.args()` หรือ `getenv()` รันคำสั่งอื่นได้ด้วย
+  - เปิดไฟล์เดี่ยวให้ใช้ได้โดยไม่ต้องระบุ `--allow-process`: โปรแกรมที่รันคำสั่งอื่นทำได้เกือบทุกอย่าง จึงควร fail-closed (`P1`)
+  - ผ่าน `sh -c`: เสี่ยง command injection และพฤติกรรมขึ้นกับ shell ของเครื่อง
+  - จับเฉพาะ `stdout` หรืออ่านจนจบทีละ pipe: เสี่ยง deadlock เมื่อลูกเขียน `stdout` และ `stderr` สลับกันเกินขนาด pipe buffer
+- **ผลเสียที่ยอมรับ:** สคริปต์ไฟล์เดี่ยวที่ใช้ `std/process` ต้องเติม `--allow-process` ทุกคำสั่ง; โปรแกรมลูกใน `capture` ที่หยุดเขียนแล้วนอนไม่จบยังรอไม่มีกำหนดเพราะไม่มี timeout; `out`/`err` ที่ถูก `append` ใน runtime ยังไม่ถูกล้างเป็นศูนย์ตอนคืน (เป็นอยู่แล้วกับ `Vec`)

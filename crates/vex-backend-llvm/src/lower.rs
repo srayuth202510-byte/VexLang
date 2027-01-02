@@ -355,6 +355,8 @@ declare zeroext i8 @__vex_fs_read_file(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_write_file(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_append_file(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_read_dir(ptr, ptr, i64, ptr, ptr, i64, i32, i32, ptr)\n\
+declare zeroext i8 @__vex_process_run(i8 zeroext, ptr, i64, ptr, i64, ptr)\n\
+declare zeroext i8 @__vex_process_capture(i8 zeroext, ptr, i64, ptr, i64, ptr, ptr, i64, ptr)\n\
 declare ptr @__vex_vec_new(i64, i64, i64)\n\
 declare zeroext i8 @__vex_vec_grow(ptr)\n\
 declare zeroext i8 @__vex_vec_append_text(ptr, ptr, i64)\n\
@@ -3871,6 +3873,66 @@ impl FnEmitter<'_, '_> {
                     "__vex_fs_write_file"
                 };
                 self.lower_fs_call(func, args, result_id, span)
+            }
+            StdOp::ProcessRun | StdOp::ProcessRunIn => {
+                let with_dir = op == StdOp::ProcessRunIn;
+                let rid = result_id.ok_or_else(|| {
+                    backend_err(span, "missing ResultId for std/process", "ขาด ResultId")
+                })?;
+                let res = self.result_def(rid, span)?.clone();
+                let (dir_p, dir_l, idx) = if with_dir {
+                    let (p, l) = self.pair(args[0], span)?;
+                    (p, l, 1)
+                } else {
+                    ("null".to_string(), "0".to_string(), 0)
+                };
+                let (args_p, args_l) = self.pair(args[idx], span)?;
+                let base = self.alloc_raw(res.size, res.align);
+                let payload = self.gep_offset(&base, res.payload_offset);
+                let tag = self.fresh();
+                let has_dir = u8::from(with_dir);
+                let _ = writeln!(
+                    self.body,
+                    "  {tag} = call zeroext i8 @__vex_process_run(i8 zeroext {has_dir}, ptr {dir_p}, i64 {dir_l}, ptr {args_p}, i64 {args_l}, ptr {payload})"
+                );
+                let _ = writeln!(self.body, "  store i8 {tag}, ptr {base}, align 1");
+                Ok(LlvmVal::Scalar {
+                    ty: "ptr",
+                    name: base,
+                })
+            }
+            StdOp::ProcessCapture | StdOp::ProcessCaptureIn => {
+                let with_dir = op == StdOp::ProcessCaptureIn;
+                let rid = result_id.ok_or_else(|| {
+                    backend_err(span, "missing ResultId for std/process", "ขาด ResultId")
+                })?;
+                let res = self.result_def(rid, span)?.clone();
+                let (dir_p, dir_l, idx) = if with_dir {
+                    let (p, l) = self.pair(args[0], span)?;
+                    (p, l, 1)
+                } else {
+                    ("null".to_string(), "0".to_string(), 0)
+                };
+                let (args_p, args_l) = self.pair(args[idx], span)?;
+                let (_, out_vec) = self.scalar(args[idx + 1], span)?;
+                let (_, err_vec) = self.scalar(args[idx + 2], span)?;
+                let (_, max_bytes) = self.scalar(args[idx + 3], span)?;
+                let base = self.alloc_raw(res.size, res.align);
+                let payload = self.gep_offset(&base, res.payload_offset);
+                let tag = self.fresh();
+                let has_dir = u8::from(with_dir);
+                let _ = writeln!(
+                    self.body,
+                    "  {tag} = call zeroext i8 @__vex_process_capture(i8 zeroext {has_dir}, ptr {dir_p}, i64 {dir_l}, ptr {args_p}, i64 {args_l}, ptr {out_vec}, ptr {err_vec}, i64 {max_bytes}, ptr {payload})"
+                );
+                let oom = self.fresh();
+                let _ = writeln!(self.body, "  {oom} = icmp eq i8 {tag}, 2");
+                self.emit_check_i1(&oom, "out of memory", "หน่วยความจำไม่พอ", span);
+                let _ = writeln!(self.body, "  store i8 {tag}, ptr {base}, align 1");
+                Ok(LlvmVal::Scalar {
+                    ty: "ptr",
+                    name: base,
+                })
             }
             StdOp::NetTcpConnect => {
                 let rid = result_id.ok_or_else(|| {

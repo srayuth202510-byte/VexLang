@@ -404,6 +404,11 @@ pub enum StdOp {
         text: bool,
         append: bool,
     },
+    /// `D-060`
+    ProcessRun,
+    ProcessRunIn,
+    ProcessCapture,
+    ProcessCaptureIn,
 }
 
 impl StdOp {
@@ -423,6 +428,16 @@ impl StdOp {
             Self::FsReadFile | Self::FsWriteFile { text: false, .. } => {
                 &[IrType::Str, IrType::Slice]
             }
+            Self::ProcessRun => &[IrType::Slice],
+            Self::ProcessRunIn => &[IrType::Str, IrType::Slice],
+            Self::ProcessCapture => &[IrType::Slice, IrType::Ptr, IrType::Ptr, IrType::Usize],
+            Self::ProcessCaptureIn => &[
+                IrType::Str,
+                IrType::Slice,
+                IrType::Ptr,
+                IrType::Ptr,
+                IrType::Usize,
+            ],
             Self::IoReadLine | Self::OsArgs | Self::ClockNowMs => &[],
             Self::TextUtf8ByteLen
             | Self::TextUtf8CodepointCount

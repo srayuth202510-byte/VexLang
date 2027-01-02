@@ -396,6 +396,25 @@ unsafe extern "C" {
         col: u32,
         out: *mut u8,
     ) -> u8;
+    pub(crate) fn __vex_process_run(
+        has_dir: u8,
+        dir: *const u8,
+        dir_len: u64,
+        args: *const u8,
+        args_len: u64,
+        out: *mut u8,
+    ) -> u8;
+    pub(crate) fn __vex_process_capture(
+        has_dir: u8,
+        dir: *const u8,
+        dir_len: u64,
+        args: *const u8,
+        args_len: u64,
+        out_vec: *mut u8,
+        err_vec: *mut u8,
+        max_bytes: u64,
+        out: *mut u8,
+    ) -> u8;
     pub(crate) fn __vex_vec_new(cap: u64, size: u64, align: u64) -> *mut u8;
     pub(crate) fn __vex_vec_push(vec: *mut u8, val: *const u8) -> u8;
     pub(crate) fn __vex_vec_append_text(vec: *mut u8, parts: *const [u64; 3], count: u64) -> u8;

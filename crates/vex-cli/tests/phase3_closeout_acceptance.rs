@@ -222,4 +222,28 @@ fn vexctl_drives_a_real_project() {
             .env("VEX_BIN", "/nonexistent/vex"),
     );
     assert_eq!(missing.status.code(), Some(127));
+
+    // `tools/vexctl` ต้องปลอด `ffi` และ `unsafe` และผ่าน `--locked` (`D-060`)
+    let ctl_main = repo_root().join("tools/vexctl/main.vex");
+    let locked_ok = output(
+        Command::new(env!("CARGO_BIN_EXE_vex"))
+            .args(["check", "--locked"])
+            .arg(&ctl_main),
+    );
+    assert!(locked_ok.status.success(), "{}", text(&locked_ok.stderr));
+    let insp = output(
+        Command::new(env!("CARGO_BIN_EXE_vex"))
+            .args(["inspect", "--unsafe", "--json"])
+            .arg(&ctl_main),
+    );
+    assert!(insp.status.success(), "{}", text(&insp.stderr));
+    let json = text(&insp.stdout);
+    assert!(
+        json.contains("\"allowed\":[\"fs\",\"os\",\"process\"]"),
+        "{json}"
+    );
+    assert!(!json.contains("\"unsafe_block\""), "{json}");
+    assert!(!json.contains("\"extern_c\""), "{json}");
+    assert!(json.contains("\"process_import\""), "{json}");
+    assert!(json.contains("\"process_call\""), "{json}");
 }

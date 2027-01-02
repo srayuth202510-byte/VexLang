@@ -92,6 +92,7 @@ struct CliArgs {
     check_only: bool,
     write: bool,
     unsafe_only: bool,
+    allow_process: bool,
     trace: bool,
     trace_arena: bool,
     format: OutputFormat,
@@ -125,6 +126,7 @@ fn usage_text() -> &'static str {
        --check              Check formatting without writing files (`vex fmt`)\n\
        -w, --write          Write formatted files in place (`vex fmt`)\n\
        --unsafe             Focus on unsafe/extern/zero_on_free entries (`vex inspect`)\n\
+       --allow-process      Allow `std/process` in single-file mode (never overrides vex.toml)\n\
        --release            Build optimized binary via LLVM backend (forbids `dbg(...)`)\n\
        --debug              Emit full DWARF debug info with `vex build --release`\n\
        --target <triple>    Cross-compile target triple for `vex build --release`\n\
@@ -172,6 +174,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             check_only: false,
             write: false,
             unsafe_only: false,
+            allow_process: false,
             trace: false,
             trace_arena: false,
             format: OutputFormat::Text,
@@ -191,6 +194,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
     let mut check_only = false;
     let mut write = false;
     let mut unsafe_only = false;
+    let mut allow_process = false;
     let mut trace = false;
     let mut trace_arena = false;
     let mut format = OutputFormat::Text;
@@ -246,6 +250,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
             "--check" => check_only = true,
             "-w" | "--write" => write = true,
             "--unsafe" => unsafe_only = true,
+            "--allow-process" => allow_process = true,
             "--trace" => trace = true,
             "--trace-arena" => trace_arena = true,
             "--format=json" | "--json" => format = OutputFormat::Json,
@@ -430,6 +435,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, Box<Diagnostic>> {
         check_only,
         write,
         unsafe_only,
+        allow_process,
         trace,
         trace_arena,
         format,
@@ -507,8 +513,9 @@ fn compile_to_ir(
     release: bool,
     locked: bool,
     write_lock: bool,
+    allow_process: bool,
 ) -> Result<IrModule<Verified>, (u8, Vec<Diagnostic>)> {
-    on_big_stack(|| compile_to_ir_here(path, release, locked, write_lock))
+    on_big_stack(|| compile_to_ir_here(path, release, locked, write_lock, allow_process))
 }
 
 fn compile_to_ir_here(
@@ -516,6 +523,7 @@ fn compile_to_ir_here(
     release: bool,
     locked: bool,
     write_lock: bool,
+    allow_process: bool,
 ) -> Result<IrModule<Verified>, (u8, Vec<Diagnostic>)> {
     let entry = Path::new(path);
     let manifest = load_and_verify_manifest(entry, locked, write_lock)?;
@@ -526,7 +534,10 @@ fn compile_to_ir_here(
         CheckOptions::dev()
     };
     if let Some(ref m) = manifest {
+        // ใน project mode ให้ยึด `vex.toml` เท่านั้น ห้าม `--allow-process` ข้ามสิทธิ์ (`D-060`)
         opts = opts.with_capabilities(m.capabilities.clone());
+    } else {
+        opts = opts.with_allow_process(allow_process);
     }
     let typed = check_with_options(ast, opts).map_err(|ds| (EXIT_COMPILE_ERROR, ds))?;
     lower(typed).map_err(|ds| (EXIT_COMPILE_ERROR, ds))
@@ -603,7 +614,13 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             };
-            match compile_to_ir(path, parsed.release, parsed.locked, false) {
+            match compile_to_ir(
+                path,
+                parsed.release,
+                parsed.locked,
+                false,
+                parsed.allow_process,
+            ) {
                 Ok(_ir) => {
                     let out = match parsed.format {
                         OutputFormat::Json => {
@@ -641,7 +658,13 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             };
-            let mut ir = match compile_to_ir(path, parsed.release, parsed.locked, true) {
+            let mut ir = match compile_to_ir(
+                path,
+                parsed.release,
+                parsed.locked,
+                true,
+                parsed.allow_process,
+            ) {
                 Ok(ir) => ir,
                 Err((code, diags)) => {
                     let to_stdout = parsed.format == OutputFormat::Json;
@@ -716,13 +739,19 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     to_stdout,
                 );
             }
-            let compiled =
-                compile_to_ir(path, parsed.release, parsed.locked, true).and_then(|ir| {
-                    inline_small_functions(ir)
-                        .and_then(if_convert)
-                        .and_then(rotate_loops)
-                        .map_err(|diags| (EXIT_COMPILE_ERROR, diags))
-                });
+            let compiled = compile_to_ir(
+                path,
+                parsed.release,
+                parsed.locked,
+                true,
+                parsed.allow_process,
+            )
+            .and_then(|ir| {
+                inline_small_functions(ir)
+                    .and_then(if_convert)
+                    .and_then(rotate_loops)
+                    .map_err(|diags| (EXIT_COMPILE_ERROR, diags))
+            });
             let ir = match compiled {
                 Ok(ir) => ir,
                 Err((code, diags)) => {
@@ -886,11 +915,14 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
             on_big_stack(|| {
                 inspect::run_inspect(
                     path,
-                    parsed.unsafe_only,
-                    parsed.release,
-                    parsed.locked,
-                    parsed.format,
-                    parsed.lang,
+                    inspect::InspectOptions {
+                        unsafe_only: parsed.unsafe_only,
+                        release: parsed.release,
+                        locked: parsed.locked,
+                        allow_process: parsed.allow_process,
+                        format: parsed.format,
+                        lang: parsed.lang,
+                    },
                 )
             })
         }
@@ -901,6 +933,7 @@ fn run_with_args(args: &[String]) -> (u8, String, bool) {
                     target,
                     parsed.release,
                     parsed.locked,
+                    parsed.allow_process,
                     parsed.format,
                     parsed.lang,
                 )
@@ -1264,7 +1297,13 @@ fn run_test_command(parsed: &CliArgs) -> (u8, String, bool) {
         let Some(p_str) = file_path.to_str() else {
             continue;
         };
-        let mut ir = match compile_to_ir(p_str, parsed.release, parsed.locked, true) {
+        let mut ir = match compile_to_ir(
+            p_str,
+            parsed.release,
+            parsed.locked,
+            true,
+            parsed.allow_process,
+        ) {
             Ok(ir) => ir,
             Err((code, diags)) => {
                 let to_stdout = parsed.format == OutputFormat::Json;

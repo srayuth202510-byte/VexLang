@@ -21,6 +21,7 @@ pub const BUILTIN_STD_MODULES: &[&str] = &[
     "std/net",
     "std/clock",
     "std/fs",
+    "std/process",
 ];
 
 /// ตรวจว่า import path เป็น built-in `std/*` module ที่รองรับหรือไม่
@@ -34,6 +35,19 @@ pub fn is_builtin_std_module(path: &str) -> bool {
 pub fn std_param_modes(module: &str, func: &str) -> &'static [ParamMode] {
     match (module, func) {
         ("fs", "read_file" | "read_dir") => &[ParamMode::Let, ParamMode::Inout],
+        ("process", "capture") => &[
+            ParamMode::Let,
+            ParamMode::Inout,
+            ParamMode::Inout,
+            ParamMode::Let,
+        ],
+        ("process", "capture_in") => &[
+            ParamMode::Let,
+            ParamMode::Let,
+            ParamMode::Inout,
+            ParamMode::Inout,
+            ParamMode::Let,
+        ],
         _ => &[],
     }
 }
@@ -225,7 +239,7 @@ impl<'a> Merger<'a> {
     fn is_imported_std_alias(unit: &ModuleUnit, name: &str) -> bool {
         matches!(
             name,
-            "text" | "io" | "collections" | "os" | "net" | "clock" | "fs"
+            "text" | "io" | "collections" | "os" | "net" | "clock" | "fs" | "process"
         ) && unit
             .ast
             .imports()

@@ -1412,7 +1412,11 @@ impl<'a> Verifier<'a> {
                     | crate::StdOp::FsRemoveDir
                     | crate::StdOp::FsRename
                     | crate::StdOp::FsReadFile
-                    | crate::StdOp::FsWriteFile { .. } => match result_id {
+                    | crate::StdOp::FsWriteFile { .. }
+                    | crate::StdOp::ProcessRun
+                    | crate::StdOp::ProcessRunIn
+                    | crate::StdOp::ProcessCapture
+                    | crate::StdOp::ProcessCaptureIn => match result_id {
                         Some(rid) if (rid.0 as usize) < self.raw.results.len() => {
                             IrType::Result(*rid)
                         }

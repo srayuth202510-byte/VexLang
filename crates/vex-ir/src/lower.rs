@@ -3304,7 +3304,7 @@ impl<'m> FnLowerer<'m> {
                 && self.lookup_var(alias).is_none()
                 && matches!(
                     alias.as_str(),
-                    "text" | "io" | "collections" | "os" | "net" | "clock" | "fs"
+                    "text" | "io" | "collections" | "os" | "net" | "clock" | "fs" | "process"
                 )
             {
                 return self.lower_std_call(alias, name, args, expected, span);
@@ -3801,6 +3801,19 @@ impl<'m> FnLowerer<'m> {
                 },
                 Some((IrType::Usize, IrType::Str)),
             ),
+            ("process", "run" | "run_in" | "capture" | "capture_in") => (
+                match func {
+                    "run_in" => StdOp::ProcessRunIn,
+                    "capture" => StdOp::ProcessCapture,
+                    "capture_in" => StdOp::ProcessCaptureIn,
+                    _ => StdOp::ProcessRun,
+                },
+                Type::Result {
+                    ok: Box::new(Type::I32),
+                    err: Box::new(Type::Str),
+                },
+                Some((IrType::I32, IrType::Str)),
+            ),
             _ => return None,
         };
         let mut arg_vals = Vec::with_capacity(args.len() + 1);
@@ -3820,8 +3833,10 @@ impl<'m> FnLowerer<'m> {
                     _ => None,
                 });
             let (v, sema_ty, ty) = self.lower_moving(&a.expr, want.as_ref())?;
-            // `read_dir` แก้ `Vec` เอง จึงต้องได้ตัวมัน ไม่ใช่ไบต์ข้างใน
-            if op != StdOp::FsReadDir && matches!(sema_ty, Type::Vec(_)) {
+            // `read_dir` และ `process.capture*` แก้ `Vec` เอง จึงต้องได้ตัวมัน ส่วน `args` เป็น `[]str`
+            if matches!(sema_ty, Type::Vec(_))
+                && matches!(op.param_types().get(arg_vals.len()), Some(IrType::Slice))
+            {
                 vecs.push((arg_vals.len(), &a.expr, sema_ty));
             }
             if let StdOp::FsWriteFile { text, .. } = &mut op

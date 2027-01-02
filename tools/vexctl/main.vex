@@ -4,15 +4,8 @@ use manifest
 use std/fs
 use std/io
 use std/os
+use std/process
 use std/text
-
-extern "C" {
-    func chdir(path *const u8) i32
-    func fork() i32
-    func execvp(file *const u8, argv *const *const u8) i32
-    func waitpid(pid i32, status *mut i32, options i32) i32
-    func _exit(code i32)
-}
 
 // ตัวเลือกการทำงานที่ส่งต่อให้คำสั่ง `vex`
 type Options struct {
@@ -42,87 +35,73 @@ func fail(msg str) {
 }
 
 // อ่าน `vex.toml` ทั้งไฟล์ลง `buf` แล้วบอกสาเหตุด้วยข้อความของ `vexctl`
-func read_manifest(inout buf []u8) Result[usize, str] {
-    match fs.read_file("vex.toml", inout buf) {
-        Ok(used) { return Ok(used) }
-        Err(why) {
-            if why == "file too large" {
-                return Err("vex.toml is over 64 KB")
+func read_manifest(dir str, inout buf []u8) Result[usize, str] {
+    @arena(65536) {
+        match fs.read_file(arena_str(dir, "/vex.toml"), inout buf) {
+            Ok(used) { return Ok(used) }
+            Err(why) {
+                if why == "file too large" {
+                    return Err("vex.toml is over 64 KB")
+                }
+                if why == "not found" || why == "permission denied" {
+                    return Err("cannot open vex.toml in the project directory")
+                }
+                return Err("cannot read vex.toml in the project directory")
             }
-            if why == "not found" || why == "permission denied" {
-                return Err("cannot open vex.toml in the project directory")
-            }
-            return Err("cannot read vex.toml in the project directory")
         }
     }
-}
-
-// คืน exit code ของโปรแกรมลูก; ถูก signal ปิดถือเป็น 128 + signal เหมือน shell
-func exec_cmd(argv []*const u8) i32 {
-    var status i32 = 0
-    unsafe {
-        pid := fork()
-        if pid < 0 {
-            fail("fork failed")
-            return 70
-        }
-        if pid == 0 {
-            _ = execvp(argv[0], argv.ptr)
-            fail("cannot run vex (set VEX_BIN or add it to PATH)")
-            _exit(127)
-        }
-        if waitpid(pid, &status, 0) != pid {
-            fail("waitpid failed")
-            return 70
-        }
-    }
-    signal := status & 127
-    if signal != 0 {
-        return 128 + signal
-    }
-    return (status >> 8) & 255
 }
 
 // `output` เป็นข้อความว่างเมื่อไม่ต้องส่ง `-o`
-func run_vex(opts Options, sub str, target str, output str) i32 {
+func run_vex(dir str, opts Options, sub str, target str, output str) i32 {
     @arena(65536) {
-        // ช่องท้ายที่ไม่ได้เขียนเป็น NULL อยู่แล้ว เพราะ @arena เริ่มต้นเป็นศูนย์
-        var argv []*const u8 = arena_alloc(7)
-        argv[0] = arena_str(opts.vex).ptr
-        argv[1] = arena_str(sub).ptr
-        argv[2] = arena_str(target).ptr
+        var argv []str = arena_alloc(6)
+        argv[0] = opts.vex
+        argv[1] = sub
+        argv[2] = target
         var n usize = 3
         if output.len > 0 {
-            argv[n] = arena_str("-o").ptr
-            argv[n + 1] = arena_str(output).ptr
+            argv[n] = "-o"
+            argv[n + 1] = output
             n += 2
         }
         if opts.locked {
-            argv[n] = arena_str("--locked").ptr
+            argv[n] = "--locked"
+            n += 1
         }
-        return exec_cmd(argv)
+        match process.run_in(dir, argv[:n]) {
+            Ok(code) { return code }
+            Err(why) {
+                if why == "not found" || why == "permission denied" || why == "not executable" || why == "is a directory" {
+                    fail("cannot run vex (set VEX_BIN or add it to PATH)")
+                    return 127
+                }
+                fail(arena_str("cannot run vex: ", why))
+                return 70
+            }
+        }
     }
 }
 
 // สร้างโฟลเดอร์ `target` (ถ้ายังไม่มี) แล้วเรียก `vex build` ไปยัง `target/<name>`
-func build(opts Options, name str) i32 {
+func build(dir str, opts Options, name str) i32 {
     @arena(65536) {
-        match fs.create_dir("target") {
+        match fs.create_dir(arena_str(dir, "/target")) {
             Ok(_) {}
             Err(why) {
                 fail(arena_str("cannot create target: ", why))
                 return 1
             }
         }
-        return run_vex(opts, "build", "main.vex", arena_str("target/", name))
+        return run_vex(dir, opts, "build", "main.vex", arena_str("target/", name))
     }
 }
 
 // คืน exit code ของคำสั่ง หรือข้อความบอกว่าทำไมเริ่มคำสั่งไม่ได้
-func run_command(cmd str, opts Options) Result[i32, str] {
+func run_command(dir str, cmd str, opts Options) Result[i32, str] {
     @arena(65536) {
         var buf []u8 = arena_alloc(65536)
-        used := read_manifest(inout buf)?
+        used := read_manifest(dir, inout buf)?
         src := buf[:used]
         name_range := manifest.find_string(src, "name")
         version_range := manifest.find_string(src, "version")
@@ -146,15 +125,15 @@ func run_command(cmd str, opts Options) Result[i32, str] {
         var code i32 = 0
         all := cmd == "ci"
         if all || cmd == "check" {
-            code = run_vex(opts, "check", "main.vex", "")
+            code = run_vex(dir, opts, "check", "main.vex", "")
         }
         if code == 0 && (all || cmd == "test") {
-            code = run_vex(opts, "test", ".", "")
+            code = run_vex(dir, opts, "test", ".", "")
         }
         if code == 0 && (all || cmd == "build") {
             // `buf` ใช้ arena ชั้นนอกเต็มแล้ว
             @arena(65536) {
-                code = build(opts, text.from_utf8(src, name.start, name.end)?)
+                code = build(dir, opts, text.from_utf8(src, name.start, name.end)?)
             }
         }
         return Ok(code)
@@ -166,12 +145,11 @@ func is_command(cmd str) bool {
     return cmd == "info" || cmd == "check" || cmd == "test" || cmd == "build" || cmd == "ci"
 }
 
-// เปลี่ยน working directory ไปยังโฟลเดอร์โปรเจกต์เป้าหมาย
-func change_dir(dir str) bool {
-    @arena(65536) {
-        unsafe {
-            return chdir(arena_str(dir).ptr) == 0
-        }
+// ตรวจว่าโฟลเดอร์โปรเจกต์เป้าหมายมีอยู่จริงโดยไม่เปลี่ยน cwd ของโปรเซสนี้
+func check_project_dir(dir str) bool {
+    match fs.is_dir(dir) {
+        Ok(yes) { return yes }
+        Err(_) { return false }
     }
 }
 
@@ -213,11 +191,11 @@ pub func main() i32 {
         Ok(path) { bin = path }
         Err(_) {}
     }
-    if !change_dir(dir) {
+    if !check_project_dir(dir) {
         fail("cannot enter project directory")
         return 66
     }
-    match run_command(cmd, Options { vex: bin, locked: locked }) {
+    match run_command(dir, cmd, Options { vex: bin, locked: locked }) {
         Ok(code) { return code }
         Err(msg) {
             fail(msg)

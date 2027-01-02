@@ -161,6 +161,7 @@ pub fn run_graph(
     target: &str,
     release: bool,
     locked: bool,
+    allow_process: bool,
     format: OutputFormat,
     lang: Lang,
 ) -> (u8, String, bool) {
@@ -303,7 +304,7 @@ pub fn run_graph(
         let Some(p_str) = file.to_str() else {
             continue;
         };
-        let ir = match compile_to_ir(p_str, release, locked, false) {
+        let ir = match compile_to_ir(p_str, release, locked, false, allow_process) {
             Ok(ir) => ir,
             Err((_, mut ds)) => {
                 diags.append(&mut ds);

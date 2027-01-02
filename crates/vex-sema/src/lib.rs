@@ -321,6 +321,34 @@ impl Checker {
                     "importing `std/fs`",
                     "การนำเข้า `std/fs`",
                 ),
+                "std/process" => {
+                    if self.options.allowed_capabilities.is_some() {
+                        self.require_capability(
+                            "process",
+                            &imp.span,
+                            "importing `std/process`",
+                            "การนำเข้า `std/process`",
+                        );
+                    } else if !self.options.allow_process_without_manifest {
+                        let edit = SuggestedEdit {
+                            span: imp.span.clone(),
+                            replacement:
+                                "/* run with --allow-process or add \"process\" to capabilities in vex.toml */"
+                                    .to_string(),
+                            description:
+                                "รันด้วย `--allow-process` หรือเพิ่ม capability `process` ใน `vex.toml`"
+                                    .to_string(),
+                        };
+                        self.emit_with_edits(
+                            "E0242",
+                            "capability_denied",
+                            imp.span.clone(),
+                            "capability `process` is required for importing `std/process` (pass `--allow-process` in single-file mode or add \"process\" to vex.toml capabilities)",
+                            "ต้องมี capability `process` สำหรับการนำเข้า `std/process` (ระบุ `--allow-process` ในโหมดไฟล์เดี่ยว หรือเพิ่ม \"process\" ใน vex.toml)",
+                            vec![edit],
+                        );
+                    }
+                }
                 _ => {}
             }
         }
@@ -3565,7 +3593,7 @@ impl Checker {
             && self.lookup_var(alias).is_none()
             && matches!(
                 alias.as_str(),
-                "text" | "io" | "collections" | "os" | "net" | "clock" | "fs"
+                "text" | "io" | "collections" | "os" | "net" | "clock" | "fs" | "process"
             )
         {
             return self.check_std_call(alias, name, args, expected, span);
@@ -4758,6 +4786,51 @@ impl Checker {
                 }
                 Some(Type::Result {
                     ok: Box::new(Type::Usize),
+                    err: Box::new(Type::Str),
+                })
+            }
+            ("process", "run" | "run_in" | "capture" | "capture_in") => {
+                let with_dir = matches!(func, "run_in" | "capture_in");
+                let captures = matches!(func, "capture" | "capture_in");
+                let want_arity = usize::from(with_dir) + 1 + if captures { 3 } else { 0 };
+                if !check_arity(self, want_arity) {
+                    return None;
+                }
+                let mut idx = 0usize;
+                if with_dir {
+                    let _ = self.check_expr(&args[idx].expr, Some(&Type::Str));
+                    idx += 1;
+                }
+                let argv = &args[idx].expr;
+                if let Some(found) = self.check_expr(argv, None)
+                    && found != Type::Slice(Box::new(Type::Str))
+                    && found != Type::Vec(Box::new(Type::Str))
+                {
+                    let found = found.display_name();
+                    self.emit(
+                        "E0202",
+                        "type_mismatch",
+                        argv.span.clone(),
+                        format!("`process.{func}` expects `[]str` or `Vec[str]` arguments, found `{found}`"),
+                        format!("`process.{func}` ต้องรับอาร์กิวเมนต์เป็น `[]str` หรือ `Vec[str]` แต่พบ `{found}`"),
+                    );
+                    return None;
+                }
+                idx += 1;
+                if captures {
+                    let want = Type::Vec(Box::new(Type::U8));
+                    for buf in [&args[idx], &args[idx + 1]] {
+                        if buf.mode == ParamMode::Inout
+                            && let Some(found) = self.check_inout_arg(&buf.expr)
+                            && found != want
+                        {
+                            self.emit_type_mismatch(&buf.expr, &want, &found);
+                        }
+                    }
+                    let _ = self.check_expr(&args[idx + 2].expr, Some(&Type::Usize));
+                }
+                Some(Type::Result {
+                    ok: Box::new(Type::I32),
                     err: Box::new(Type::Str),
                 })
             }

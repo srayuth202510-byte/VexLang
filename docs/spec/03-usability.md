@@ -98,8 +98,8 @@ dependency = "<name> <tree_sha256> <file_count>"
 ```
  tree digest = SHA-256 ของรายการ `relative_path\0file_sha256\n` ที่เรียง path แบบ bytewise.
 - `--locked`: ต้องมี lock และ digest ตรงทั้ง manifest และ dependency tree; มิฉะนั้น `E0241` โดยไม่เขียนไฟล์.
-- capabilities ที่อนุญาต: `unsafe`, `ffi`, `os`, `net`, `clock`, `fs` (ค่าเริ่มต้นว่าง). การใช้ `extern "C"` ต้องมี `ffi`, `unsafe { ... }` ต้องมี `unsafe`, `std/os` ต้องมี `os`, `std/net` ต้องมี `net`, `std/clock` ต้องมี `clock`, `std/fs` ต้องมี `fs`; มิฉะนั้น `E0242`.
-- manifest-less single-file mode ทำงานแบบ original ได้ แต่ถ้าพบ `extern "C"`/`unsafe` ใน project mode ที่ประกาศ capabilities ต้องตรวจสิทธิ์.
+- capabilities ที่อนุญาต: `unsafe`, `ffi`, `os`, `net`, `clock`, `fs`, `process` (ค่าเริ่มต้นว่าง). การใช้ `extern "C"` ต้องมี `ffi`, `unsafe { ... }` ต้องมี `unsafe`, `std/os` ต้องมี `os`, `std/net` ต้องมี `net`, `std/clock` ต้องมี `clock`, `std/fs` ต้องมี `fs`, `std/process` ต้องมี `process`; มิฉะนั้น `E0242`.
+- manifest-less single-file mode ทำงานแบบ original ได้ ยกเว้น `std/process` ที่ปิดเป็นค่าเริ่มต้นและต้องระบุ `--allow-process` (ซึ่งไม่มีผลข้าม `vex.toml` ใน project mode, `D-060`).
 
 ## 3. CLI Tooling — `D-020`/`D-021`
 - `vex fmt [file...]` / `--check` / `-w` / `--write`; `--check` return 1 เมื่อต้องจัดรูปแบบ; parse/lex error fail-closed; idempotent.
@@ -109,7 +109,7 @@ dependency = "<name> <tree_sha256> <file_count>"
 - pretty printers: `scripts/pretty/vex_gdb.py`, `scripts/pretty/vex_lldb.py`.
 
 ## 4. Standard Library — `D-022`
-- Built-in module names: `std/io`, `std/collections`, `std/os`, `std/testing`, `std/text`, `std/net`, `std/clock`, `std/fs`, `std/slices`, `std/strings`, `std/math`.
+- Built-in module names: `std/io`, `std/collections`, `std/os`, `std/testing`, `std/text`, `std/net`, `std/clock`, `std/fs`, `std/process`, `std/slices`, `std/strings`, `std/math`.
 - `std/text`: `utf8_byte_len(str) usize`, `utf8_codepoint_count(str) usize`, `utf8_grapheme_count(str) usize`, `grapheme_next(str, usize) usize`, `nfc(str) str`, `is_valid_utf8(str) bool`, `from_utf8(buf, start usize, end usize) Result[str, str]` (`buf` เป็น `[]u8` หรือ `Vec[u8]`; คัดลอกช่วง `start..end` ลง `@arena` ที่ครอบอยู่; ช่วงผิดหรือไม่ใช่ UTF-8 เป็น `Err`, `D-029`).
 - `std/io`: `print(v, ...)`, `println(v, ...)`, `eprint(v, ...)` (libc-backed) รับ `str`, จำนวนเต็ม, `f32`/`f64` และ `bool` ตั้งแต่ 1 ค่า พิมพ์ต่อกันโดยไม่เติมช่องว่าง และคำนวณทุกค่าก่อนพิมพ์ (`D-029`); ทศนิยมใช้หลักน้อยที่สุดที่อ่านกลับได้ค่าเดิม เช่น `1.0`, `0.1`, `1e+16` (`D-031`); `arena_str(v, ...)` ใช้รูปแบบเดียวกันเพื่อสร้าง `str` ใน `@arena` (`D-032`); `read_line() Result[str, str]`.
 - `std/math` เขียนด้วย Vex โดย `sqrt`, `floor`, `ceil`, `trunc` เป็นคำสั่งของ CPU ไฟล์ `--release` บน x86-64 จึงต้องใช้ CPU ระดับ `x86-64-v2` ขึ้นไป ลายเซ็นและผลทุกตัวอยู่ในตารางของ `D-055`.
@@ -119,6 +119,7 @@ dependency = "<name> <tree_sha256> <file_count>"
 - `std/collections`: `Vec[T]` (`push`, `pop`, `len`, `get` และ `append_str(a, b, ...)` เฉพาะ `Vec[u8]` ตาม `D-057`) และ `Map[K,V]` (`insert`, `get`, `len`) ผ่าน compiler intrinsics ที่ใช้ `@arena`/SlotMap.
 - `std/os`: `args() []str`, `getenv(str) Result[str,str]`, `exit(i32) void` — ต้องมี capability `os`; `args()[0]` คือตัวโปรแกรม (ไฟล์ `.vex` เมื่อใช้ `vex run`) และ `vex run app.vex -- a b` ส่ง `a`, `b` ให้โปรแกรม.
 - `std/fs`: `read_file(str, inout []u8) Result[usize,str]`, `write_file(str, data) Result[usize,str]` (`data` เป็น `str`, `[]u8` หรือ `Vec[u8]`), `exists(str) Result[bool,str]`, `append_file(str, data) Result[usize,str]`, `read_dir(str, inout Vec[str]) Result[usize,str]` (ใน `@arena` เท่านั้น ชื่ออยู่ใน arena นั้นและเรียงตามไบต์), `is_dir(str)`, `create_dir(str)`, `remove_file(str)`, `remove_dir(str)` คืน `Result[bool,str]` (`Ok(false)` ของสามตัวหลังคือไม่มีอะไรต้องทำ; `remove_dir` ลบเฉพาะโฟลเดอร์ว่าง), `rename(str, str) Result[void,str]` (แทนที่ไฟล์ปลายทาง) — ต้องมี capability `fs` ผู้เรียกกำหนดขนาดสูงสุดด้วย `buf` และ `write_file` ไม่ atomic ข้อความ error ทุกตัวอยู่ในตารางของ `D-056` และ `D-059`.
+- `std/process`: `run(args)`, `run_in(dir str, args)`, `capture(args, inout out Vec[u8], inout err Vec[u8], max_bytes usize)`, `capture_in(dir str, args, inout out Vec[u8], inout err Vec[u8], max_bytes usize)` คืน `Result[i32,str]` โดยไม่ผ่าน shell (`args` เป็น `[]str` หรือ `Vec[str]`) — `Ok(code)` คือ `0..=255` หรือ `128 + signal`, `capture*` อ่าน `stdout`/`stderr` พร้อมกันด้วย `poll()` และคุมยอดไบต์ใหม่รวมด้วย `max_bytes` (เกินแล้ว `SIGKILL`, คืนความยาวเดิม, `Err("output too large")`), ห้ามข้อมูลลับ `zero_on_free` (`E0221`), ต้องมี capability `process` ใน project mode หรือ `--allow-process` ใน single-file mode, และ `vex inspect --unsafe` รายงาน `process_import`/`process_call` (`D-060`).
 - `std/net` / `std/clock`: `clock.now_ms() u64` deterministic 0.. เพิ่มทีละ 1 ใน test runner; `net` เปิดเฉพาะมี capability `net` และยังคง fail-closed.
 - Thai grapheme/NFC: จัดลำดับ CCC ไทย/ละติน, compose คู่ base+mark ที่รู้จัก, นับ grapheme โดยรวม base + combining marks (ไทยบน/ล่าง/วรรณยุกต์/ทัณฑฆาต) เป็น cluster เดียว และไม่แยก `ำ`.
 

@@ -17,6 +17,8 @@ pub struct CheckOptions {
     pub profile: BuildProfile,
     /// `Some(set)` เมื่อตรวจใน project mode (`vex.toml`); `None` = single-file mode
     pub allowed_capabilities: Option<BTreeSet<String>>,
+    /// อนุญาต `std/process` ใน single-file mode เท่านั้นเมื่อระบุ `--allow-process` (`D-060`)
+    pub allow_process_without_manifest: bool,
 }
 
 impl CheckOptions {
@@ -24,6 +26,13 @@ impl CheckOptions {
     #[must_use]
     pub fn with_capabilities(mut self, caps: BTreeSet<String>) -> Self {
         self.allowed_capabilities = Some(caps);
+        self
+    }
+
+    /// เปิดสิทธิ์ `std/process` สำหรับ single-file mode (`--allow-process`, `D-060`)
+    #[must_use]
+    pub const fn with_allow_process(mut self, allow: bool) -> Self {
+        self.allow_process_without_manifest = allow;
         self
     }
 }
@@ -35,6 +44,7 @@ impl CheckOptions {
         Self {
             profile: BuildProfile::Dev,
             allowed_capabilities: None,
+            allow_process_without_manifest: false,
         }
     }
 
@@ -44,6 +54,7 @@ impl CheckOptions {
         Self {
             profile: BuildProfile::Release,
             allowed_capabilities: None,
+            allow_process_without_manifest: false,
         }
     }
 }

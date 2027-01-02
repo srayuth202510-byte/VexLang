@@ -18,6 +18,16 @@ extern fn rmdir(path: [*:0]const u8) c_int;
 extern fn rename(from: [*:0]const u8, to: [*:0]const u8) c_int;
 extern fn readlink(path: [*:0]const u8, buf: [*]u8, len: usize) isize;
 extern fn closedir(dir: *std.c.DIR) c_int;
+extern fn fork() c_int;
+extern fn _exit(code: c_int) noreturn;
+extern fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
+extern fn waitpid(pid: c_int, status: *c_int, options: c_int) c_int;
+extern fn chdir(path: [*:0]const u8) c_int;
+extern fn pipe(fds: *[2]c_int) c_int;
+extern fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
+extern fn dup2(oldfd: c_int, newfd: c_int) c_int;
+extern fn kill(pid: c_int, sig: c_int) c_int;
+extern fn poll(fds: [*]std.c.pollfd, nfds: std.c.nfds_t, timeout: c_int) c_int;
 // บน macOS รุ่น x86_64 ชื่อเดิมของสองตัวนี้คืน `dirent` แบบเก่า
 const inode64 = if (is_mac and builtin.cpu.arch == .x86_64) "$INODE64" else "";
 const opendir = @extern(*const fn ([*:0]const u8) callconv(.c) ?*std.c.DIR, .{ .name = "opendir" ++ inode64 });
@@ -1088,6 +1098,20 @@ const Vec = struct {
         std.debug.assert(@offsetOf(Vec, "cap") == 16);
     }
 
+    fn appendBytes(v: *Vec, bytes: []const u8) bool {
+        if (bytes.len == 0) return true;
+        std.debug.assert(v.size == 1);
+        const end = std.math.add(usize, v.len, bytes.len) catch return false;
+        if (end > v.cap) {
+            const cap = @max(std.math.mul(usize, v.cap, 2) catch end, end);
+            v.data = @ptrCast(grow(v.data, cap, 1) orelse return false);
+            v.cap = cap;
+        }
+        @memcpy(v.data[v.len..end], bytes);
+        v.len = end;
+        return true;
+    }
+
     fn at(v: *const Vec, i: usize) []u8 {
         return v.data[i * v.size ..][0..v.size];
     }
@@ -2070,6 +2094,500 @@ fn listNames(arena: ?*Bump, dir: *std.c.DIR, v: *Vec, at: Origin, out: *FsResult
         const item: Str = .{ .ptr = copy, .len = name.len };
         if (__vex_vec_push(v, std.mem.asBytes(&item)) != 0) return 3;
     }
+}
+
+// --- std/process (`D-060`) ---
+
+const ProcessResult = extern union {
+    code: i32,
+    text: Str,
+
+    fn ok(out: *ProcessResult, code: i32) u8 {
+        out.* = .{ .code = code };
+        return 0;
+    }
+    fn err(out: *ProcessResult, comptime msg: []const u8) u8 {
+        out.* = .{ .text = .of(msg) };
+        return 1;
+    }
+};
+
+const ChildErr = extern struct {
+    stage: u8,
+    idx: u32,
+    code: i32,
+};
+
+fn getEnviron() [*:null]const ?[*:0]const u8 {
+    if (is_mac) {
+        const Mac = struct {
+            extern fn _NSGetEnviron() *[*:null]const ?[*:0]const u8;
+        };
+        return Mac._NSGetEnviron().*;
+    }
+    const linux_environ = @extern(*const [*:null]const ?[*:0]const u8, .{ .name = "environ" });
+    return linux_environ.*;
+}
+
+fn setCloexec(fd: c_int) bool {
+    return fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) == 0;
+}
+
+fn openPipe() ?[2]c_int {
+    var fds: [2]c_int = undefined;
+    if (pipe(&fds) != 0) return null;
+    if (!setCloexec(fds[0]) or !setCloexec(fds[1])) {
+        _ = close(fds[0]);
+        _ = close(fds[1]);
+        return null;
+    }
+    return fds;
+}
+
+fn dupTo(src: c_int, dst: c_int) bool {
+    if (src == dst) return fcntl(dst, std.c.F.SETFD, @as(c_int, 0)) == 0;
+    while (true) {
+        if (dup2(src, dst) >= 0) return true;
+        if (!interrupted()) return false;
+    }
+}
+
+fn writeChildErr(fd: c_int, info: ChildErr) void {
+    const bytes = std.mem.asBytes(&info);
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const n = write(fd, bytes[done..].ptr, bytes.len - done);
+        if (n > 0) {
+            done += @intCast(n);
+        } else if (n == 0 or !interrupted()) {
+            return;
+        }
+    }
+}
+
+fn readChildErr(fd: c_int) ?ChildErr {
+    var info: ChildErr = undefined;
+    const bytes = std.mem.asBytes(&info);
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const n = read(fd, bytes[done..].ptr, bytes.len - done);
+        if (n > 0) {
+            done += @intCast(n);
+        } else if (n == 0) {
+            return null;
+        } else if (!interrupted()) {
+            return null;
+        }
+    }
+    return info;
+}
+
+fn waitChild(pid: c_int) ?c_int {
+    var status: c_int = 0;
+    while (true) {
+        const r = waitpid(pid, &status, 0);
+        if (r == pid) return status;
+        if (!interrupted()) return null;
+    }
+}
+
+fn childExitCode(status: c_int) i32 {
+    const sig = status & 0x7f;
+    if (sig != 0) return 128 + sig;
+    return (status >> 8) & 0xff;
+}
+
+fn dupCString(bytes: []const u8) ?[*:0]u8 {
+    const buf = alloc(u8, bytes.len + 1) orelse return null;
+    @memcpy(buf[0..bytes.len], bytes);
+    buf[bytes.len] = 0;
+    return buf[0..bytes.len :0].ptr;
+}
+
+fn joinPathCString(dir: []const u8, name: []const u8) ?[*:0]u8 {
+    const base = if (dir.len == 0) "." else dir;
+    const need_slash = base[base.len - 1] != '/';
+    const len = std.math.add(usize, base.len, name.len + @intFromBool(need_slash)) catch return null;
+    const buf = alloc(u8, len + 1) orelse return null;
+    @memcpy(buf[0..base.len], base);
+    var at = base.len;
+    if (need_slash) {
+        buf[at] = '/';
+        at += 1;
+    }
+    @memcpy(buf[at .. at + name.len], name);
+    buf[len] = 0;
+    return buf[0..len :0].ptr;
+}
+
+const PreparedExec = struct {
+    argv: [][*:0]u8,
+    argv_ptrs: []?[*:0]const u8,
+    candidates: [][*:0]u8,
+
+    fn deinit(self: *PreparedExec) void {
+        for (self.candidates) |c| {
+            // ข้าม pointer ที่ใช้ร่วมกับ `argv[0]`
+            if (self.argv.len == 0 or c != self.argv[0]) free(c);
+        }
+        if (self.candidates.len > 0) free(@ptrCast(self.candidates.ptr));
+        for (self.argv) |a| free(a);
+        if (self.argv.len > 0) free(@ptrCast(self.argv.ptr));
+        if (self.argv_ptrs.len > 0) free(@ptrCast(self.argv_ptrs.ptr));
+    }
+};
+
+/// เตรียม `argv` และรายการ path จาก `PATH` ในโปรเซสแม่ก่อน `fork` เพื่อไม่จอง heap ในลูก (`D-060`)
+fn prepareExec(args_p: ?[*]const Str, args_l: u64, out: *ProcessResult, prep: *PreparedExec) u8 {
+    if (args_l == 0) return out.err("empty args");
+    const count = std.math.cast(usize, args_l) orelse return out.err("process error");
+    const items = (args_p orelse return out.err("empty args"))[0..count];
+    if (items[0].get().len == 0) return out.err("empty args");
+    for (items) |item| {
+        if (std.mem.indexOfScalar(u8, item.get(), 0) != null) return out.err("invalid argument");
+    }
+
+    const argv = alloc([*:0]u8, count) orelse return out.err("process error");
+    const argv_ptrs = alloc(?[*:0]const u8, count + 1) orelse {
+        free(@ptrCast(argv.ptr));
+        return out.err("process error");
+    };
+    var made: usize = 0;
+    for (items, 0..) |item, i| {
+        argv[i] = dupCString(item.get()) orelse {
+            for (argv[0..made]) |a| free(a);
+            free(@ptrCast(argv.ptr));
+            free(@ptrCast(argv_ptrs.ptr));
+            return out.err("process error");
+        };
+        argv_ptrs[i] = argv[i];
+        made += 1;
+    }
+    argv_ptrs[count] = null;
+
+    const prog = items[0].get();
+    var candidates: [][*:0]u8 = &.{};
+    if (std.mem.indexOfScalar(u8, prog, '/') != null) {
+        const list = alloc([*:0]u8, 1) orelse {
+            for (argv) |a| free(a);
+            free(@ptrCast(argv.ptr));
+            free(@ptrCast(argv_ptrs.ptr));
+            return out.err("process error");
+        };
+        list[0] = argv[0];
+        candidates = list;
+    } else {
+        const raw_path = if (getenv("PATH")) |p| std.mem.span(p) else "/bin:/usr/bin";
+        if (raw_path.len > 0) {
+            var n: usize = 1;
+            for (raw_path) |b| {
+                if (b == ':') n += 1;
+            }
+            const list = alloc([*:0]u8, n) orelse {
+                for (argv) |a| free(a);
+                free(@ptrCast(argv.ptr));
+                free(@ptrCast(argv_ptrs.ptr));
+                return out.err("process error");
+            };
+            var c_made: usize = 0;
+            var it = std.mem.splitScalar(u8, raw_path, ':');
+            while (it.next()) |seg| {
+                if (std.mem.indexOfScalar(u8, seg, 0) != null) continue;
+                list[c_made] = joinPathCString(seg, prog) orelse {
+                    for (list[0..c_made]) |c| free(c);
+                    free(@ptrCast(list.ptr));
+                    for (argv) |a| free(a);
+                    free(@ptrCast(argv.ptr));
+                    free(@ptrCast(argv_ptrs.ptr));
+                    return out.err("process error");
+                };
+                c_made += 1;
+            }
+            candidates = list[0..c_made];
+        }
+    }
+    prep.* = .{ .argv = argv, .argv_ptrs = argv_ptrs, .candidates = candidates };
+    return 0;
+}
+
+fn candidateIsDir(dir: ?[*:0]const u8, cand: [*:0]const u8) bool {
+    const name = std.mem.span(cand);
+    if (name.len > 0 and name[0] != '/') {
+        if (dir) |d| {
+            const joined = joinPathCString(std.mem.span(d), name) orelse return false;
+            defer free(joined);
+            return isDir(joined);
+        }
+    }
+    return isDir(cand);
+}
+
+fn mapChildErr(dir: ?[*:0]const u8, info: ChildErr, candidates: [][*:0]u8, out: *ProcessResult) u8 {
+    const code: std.c.E = @enumFromInt(info.code);
+    if (info.stage == 1) {
+        return switch (code) {
+            .NOENT => out.err("directory not found"),
+            .NOTDIR => out.err("not a directory"),
+            .ACCES, .PERM => out.err("permission denied"),
+            .NAMETOOLONG => out.err("invalid path"),
+            else => out.err("process error"),
+        };
+    }
+    return switch (code) {
+        .NOENT, .NOTDIR => out.err("not found"),
+        .ISDIR => out.err("is a directory"),
+        .ACCES => if (info.idx < candidates.len and candidateIsDir(dir, candidates[info.idx]))
+            out.err("is a directory")
+        else
+            out.err("permission denied"),
+        .PERM => out.err("permission denied"),
+        .NOEXEC => out.err("not executable"),
+        else => out.err("process error"),
+    };
+}
+
+fn execPrepared(
+    dir: ?[*:0]const u8,
+    prep: *const PreparedExec,
+    envp: [*:null]const ?[*:0]const u8,
+    err_wr_initial: c_int,
+    capture_fds: ?struct { dev_null: c_int, out_wr: c_int, err_wr: c_int },
+) noreturn {
+    var err_wr = err_wr_initial;
+    if (capture_fds) |cf| {
+        if (err_wr <= 2) {
+            const moved = fcntl(err_wr, std.c.F.DUPFD_CLOEXEC, @as(c_int, 3));
+            if (moved >= 0) err_wr = moved;
+        }
+        if (!dupTo(cf.dev_null, 0) or !dupTo(cf.out_wr, 1) or !dupTo(cf.err_wr, 2)) {
+            writeChildErr(err_wr, .{ .stage = 2, .idx = 0, .code = errno().* });
+            _exit(127);
+        }
+    }
+    if (dir) |d| {
+        if (chdir(d) != 0) {
+            writeChildErr(err_wr, .{ .stage = 1, .idx = 0, .code = errno().* });
+            _exit(127);
+        }
+    }
+    var best_code: i32 = @intFromEnum(std.c.E.NOENT);
+    var best_idx: u32 = 0;
+    var has_meaningful = false;
+    for (prep.candidates, 0..) |cand, i| {
+        _ = execve(cand, @ptrCast(prep.argv_ptrs.ptr), envp);
+        const e = errno().*;
+        const tag: std.c.E = @enumFromInt(e);
+        if (!has_meaningful and (tag == .ACCES or tag == .ISDIR or tag == .NOEXEC or tag == .PERM)) {
+            best_code = e;
+            best_idx = @intCast(i);
+            has_meaningful = true;
+        } else if (!has_meaningful and tag != .NOENT and tag != .NOTDIR) {
+            best_code = e;
+            best_idx = @intCast(i);
+        }
+    }
+    writeChildErr(err_wr, .{ .stage = 2, .idx = best_idx, .code = best_code });
+    _exit(127);
+}
+
+/// 0 = `Ok`, 1 = `Err` (`D-060`)
+export fn __vex_process_run(
+    has_dir: u8,
+    dir_p: ?[*]const u8,
+    dir_l: u64,
+    args_p: ?[*]const Str,
+    args_l: u64,
+    out: *ProcessResult,
+) u8 {
+    var cdir: CPath = undefined;
+    const dir: ?[*:0]const u8 = if (has_dir != 0)
+        cdir.set(dir_p, dir_l) orelse return out.err("invalid path")
+    else
+        null;
+    var prep: PreparedExec = undefined;
+    if (prepareExec(args_p, args_l, out, &prep) != 0) return 1;
+    defer prep.deinit();
+
+    const err_pipe = openPipe() orelse return out.err("process error");
+    const envp = getEnviron();
+    _ = fflush(c_stdout.*);
+    const pid = fork();
+    if (pid < 0) {
+        _ = close(err_pipe[0]);
+        _ = close(err_pipe[1]);
+        return out.err("process error");
+    }
+    if (pid == 0) {
+        _ = close(err_pipe[0]);
+        execPrepared(dir, &prep, envp, err_pipe[1], null);
+    }
+    _ = close(err_pipe[1]);
+    const child_err = readChildErr(err_pipe[0]);
+    _ = close(err_pipe[0]);
+    const status = waitChild(pid) orelse return out.err("process error");
+    if (child_err) |info| return mapChildErr(dir, info, prep.candidates, out);
+    return out.ok(childExitCode(status));
+}
+
+/// 0 = `Ok`, 1 = `Err`, 2 = หน่วยความจำไม่พอ (`D-060`)
+export fn __vex_process_capture(
+    has_dir: u8,
+    dir_p: ?[*]const u8,
+    dir_l: u64,
+    args_p: ?[*]const Str,
+    args_l: u64,
+    out_vec: ?*Vec,
+    err_vec: ?*Vec,
+    max_bytes: u64,
+    out: *ProcessResult,
+) u8 {
+    var cdir: CPath = undefined;
+    const dir: ?[*:0]const u8 = if (has_dir != 0)
+        cdir.set(dir_p, dir_l) orelse return out.err("invalid path")
+    else
+        null;
+    var prep: PreparedExec = undefined;
+    if (prepareExec(args_p, args_l, out, &prep) != 0) return 1;
+    defer prep.deinit();
+
+    const err_pipe = openPipe() orelse return out.err("process error");
+    const out_pipe = openPipe() orelse {
+        _ = close(err_pipe[0]);
+        _ = close(err_pipe[1]);
+        return out.err("process error");
+    };
+    const err_out_pipe = openPipe() orelse {
+        _ = close(err_pipe[0]);
+        _ = close(err_pipe[1]);
+        _ = close(out_pipe[0]);
+        _ = close(out_pipe[1]);
+        return out.err("process error");
+    };
+    const dev_null = openFile("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }) orelse {
+        _ = close(err_pipe[0]);
+        _ = close(err_pipe[1]);
+        _ = close(out_pipe[0]);
+        _ = close(out_pipe[1]);
+        _ = close(err_out_pipe[0]);
+        _ = close(err_out_pipe[1]);
+        return out.err("process error");
+    };
+
+    const envp = getEnviron();
+    _ = fflush(c_stdout.*);
+    const pid = fork();
+    if (pid < 0) {
+        _ = close(err_pipe[0]);
+        _ = close(err_pipe[1]);
+        _ = close(out_pipe[0]);
+        _ = close(out_pipe[1]);
+        _ = close(err_out_pipe[0]);
+        _ = close(err_out_pipe[1]);
+        _ = close(dev_null);
+        return out.err("process error");
+    }
+    if (pid == 0) {
+        _ = close(err_pipe[0]);
+        _ = close(out_pipe[0]);
+        _ = close(err_out_pipe[0]);
+        execPrepared(dir, &prep, envp, err_pipe[1], .{
+            .dev_null = dev_null,
+            .out_wr = out_pipe[1],
+            .err_wr = err_out_pipe[1],
+        });
+    }
+    _ = close(err_pipe[1]);
+    _ = close(out_pipe[1]);
+    _ = close(err_out_pipe[1]);
+    _ = close(dev_null);
+
+    const child_err = readChildErr(err_pipe[0]);
+    _ = close(err_pipe[0]);
+    if (child_err) |info| {
+        _ = close(out_pipe[0]);
+        _ = close(err_out_pipe[0]);
+        _ = waitChild(pid);
+        return mapChildErr(dir, info, prep.candidates, out);
+    }
+
+    const orig_out = if (out_vec) |v| v.len else 0;
+    const orig_err = if (err_vec) |v| v.len else 0;
+    var captured: u64 = 0;
+    var pfds = [2]std.c.pollfd{
+        .{ .fd = out_pipe[0], .events = std.c.POLL.IN, .revents = 0 },
+        .{ .fd = err_out_pipe[0], .events = std.c.POLL.IN, .revents = 0 },
+    };
+    const targets = [2]?*Vec{ out_vec, err_vec };
+    var open_count: usize = 2;
+    var buf: [4096]u8 = undefined;
+    var fail_code: u8 = 0;
+
+    while (open_count > 0 and fail_code == 0) {
+        const ready = poll(&pfds, pfds.len, -1);
+        if (ready < 0) {
+            if (interrupted()) continue;
+            fail_code = 3;
+            break;
+        }
+        for (&pfds, targets) |*pfd, dst_opt| {
+            if (pfd.fd < 0) continue;
+            if (pfd.revents & (std.c.POLL.IN | std.c.POLL.HUP | std.c.POLL.ERR) == 0) {
+                if (pfd.revents & std.c.POLL.NVAL != 0) {
+                    pfd.fd = -1;
+                    open_count -= 1;
+                    fail_code = 3;
+                    break;
+                }
+                continue;
+            }
+            const n = readSome(pfd.fd, &buf) orelse {
+                fail_code = 3;
+                break;
+            };
+            if (n == 0) {
+                _ = close(pfd.fd);
+                pfd.fd = -1;
+                open_count -= 1;
+                continue;
+            }
+            if (@as(u64, n) > max_bytes - captured) {
+                fail_code = 1;
+                break;
+            }
+            captured += @as(u64, n);
+            const dst = dst_opt orelse {
+                fail_code = 2;
+                break;
+            };
+            if (!dst.appendBytes(buf[0..n])) {
+                fail_code = 2;
+                break;
+            }
+        }
+    }
+
+    if (fail_code != 0) {
+        for (&pfds) |*pfd| {
+            if (pfd.fd >= 0) {
+                _ = close(pfd.fd);
+                pfd.fd = -1;
+            }
+        }
+        _ = kill(pid, @intFromEnum(std.c.SIG.KILL));
+        _ = waitChild(pid);
+        if (out_vec) |v| v.len = orig_out;
+        if (err_vec) |v| v.len = orig_err;
+        if (fail_code == 1) return out.err("output too large");
+        if (fail_code == 2) return 2;
+        return out.err("process error");
+    }
+
+    const status = waitChild(pid) orelse {
+        if (out_vec) |v| v.len = orig_out;
+        if (err_vec) |v| v.len = orig_err;
+        return out.err("process error");
+    };
+    return out.ok(childExitCode(status));
 }
 
 // --- Phase 4 Structured Concurrency M1 (`@scope`, `spawn`, `Task[T]`, `D-041`) ---
@@ -3058,4 +3576,32 @@ test "join waits for the report of a panic in another task" {
     stopped = false;
     __vex_scope_exit(s, 1);
     try std.testing.expect(reported);
+}
+
+test "process_run and process_capture work and roll back on limit" {
+    var res: ProcessResult = undefined;
+    try std.testing.expectEqual(@as(u8, 1), __vex_process_run(0, null, 0, null, 0, &res));
+    try std.testing.expectEqualStrings("empty args", res.text.get());
+
+    const ok_args = [_]Str{.of("true")};
+    try std.testing.expectEqual(@as(u8, 0), __vex_process_run(0, null, 0, &ok_args, ok_args.len, &res));
+    try std.testing.expectEqual(@as(i32, 0), res.code);
+
+    const out_v = __vex_vec_new(4, 1, 1) orelse return error.OutOfMemory;
+    defer __vex_vec_free(out_v);
+    const err_v = __vex_vec_new(4, 1, 1) orelse return error.OutOfMemory;
+    defer __vex_vec_free(err_v);
+    try std.testing.expect(out_v.appendBytes("!"));
+    try std.testing.expect(err_v.appendBytes("?"));
+
+    const cap_args = [_]Str{ .of("sh"), .of("-c"), .of("printf hi; printf er >&2") };
+    try std.testing.expectEqual(@as(u8, 0), __vex_process_capture(0, null, 0, &cap_args, cap_args.len, out_v, err_v, 4, &res));
+    try std.testing.expectEqual(@as(i32, 0), res.code);
+    try std.testing.expectEqualStrings("!hi", out_v.data[0..out_v.len]);
+    try std.testing.expectEqualStrings("?er", err_v.data[0..err_v.len]);
+
+    try std.testing.expectEqual(@as(u8, 1), __vex_process_capture(0, null, 0, &cap_args, cap_args.len, out_v, err_v, 3, &res));
+    try std.testing.expectEqualStrings("output too large", res.text.get());
+    try std.testing.expectEqualStrings("!hi", out_v.data[0..out_v.len]);
+    try std.testing.expectEqualStrings("?er", err_v.data[0..err_v.len]);
 }

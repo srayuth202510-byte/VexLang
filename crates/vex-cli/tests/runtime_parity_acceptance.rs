@@ -27,6 +27,7 @@ struct Case {
     stdin: &'static [u8],
     thai: bool,
     trace_arena: bool,
+    allow_process: bool,
 }
 
 const fn case(name: &'static str, calls: &'static [&'static str], body: &'static str) -> Case {
@@ -37,6 +38,7 @@ const fn case(name: &'static str, calls: &'static [&'static str], body: &'static
         stdin: b"",
         thai: false,
         trace_arena: false,
+        allow_process: false,
     }
 }
 
@@ -51,6 +53,10 @@ impl Case {
     }
     const fn trace_arena(mut self) -> Self {
         self.trace_arena = true;
+        self
+    }
+    const fn allow_process(mut self) -> Self {
+        self.allow_process = true;
         self
     }
 }
@@ -164,20 +170,22 @@ fn both(dir: &Path, file: &Path, opts: Case) -> (Seen, Seen) {
     let lang = if opts.thai { "--lang=th" } else { "--lang=en" };
     let mut run = Command::new(vex);
     run.args(["run", lang]).current_dir(dir).arg(file);
+    if opts.allow_process {
+        run.arg("--allow-process");
+    }
     if opts.trace_arena {
         run.arg("--trace-arena");
     }
     let bin = dir
         .join(file.file_stem().unwrap_or_default())
         .with_extension("bin");
+    let mut build_cmd = Command::new(vex);
+    build_cmd.args(["build", lang]).current_dir(dir);
+    if opts.allow_process {
+        build_cmd.arg("--allow-process");
+    }
     let built = must(
-        Command::new(vex)
-            .args(["build", lang])
-            .current_dir(dir)
-            .arg(file)
-            .arg("-o")
-            .arg(&bin)
-            .output(),
+        build_cmd.arg(file).arg("-o").arg(&bin).output(),
         "vex build",
     );
     // โค้ดที่คอมไพล์ไม่ผ่านจะ "ตรงกัน" โดยไม่ได้รันอะไรเลย
@@ -212,8 +220,13 @@ fn hide_addresses(text: &str) -> String {
 }
 
 fn source(c: &Case) -> String {
+    let prelude = if c.allow_process {
+        PRELUDE.replace("use std/os\n", "use std/os\nuse std/process\n")
+    } else {
+        PRELUDE.to_string()
+    };
     format!(
-        "{PRELUDE}\nfunc main() i32 {{\n    @arena(4096) {{\n{}\n    }}\n    return 0\n}}\n",
+        "{prelude}\nfunc main() i32 {{\n    @arena(4096) {{\n{}\n    }}\n    return 0\n}}\n",
         c.body
     )
 }
@@ -986,6 +999,30 @@ const SYSTEM: &[Case] = &[
         match fs.read_file("in.txt", inout b) { Ok(v) { io.println(v, " ", b[4]) } Err(e) { io.println(e) } }
         match fs.read_file("in.txt", inout b[:4]) { Ok(v) { io.println(v) } Err(e) { io.println(e) } }"#,
     ),
+    case(
+        "process_run",
+        &["process_run"],
+        r#"
+        var a []str = arena_alloc(1)
+        a[0] = "true"
+        match process.run(a) { Ok(c) { io.println(c) } Err(e) { io.println(e) } }
+        match process.run_in("no_such_dir", a) { Ok(c) { io.println(c) } Err(e) { io.println(e) } }"#,
+    )
+    .allow_process(),
+    case(
+        "process_capture",
+        &["process_capture"],
+        r#"
+        var out Vec[u8] = collections.vec_new(8)
+        var err Vec[u8] = collections.vec_new(8)
+        var a []str = arena_alloc(3)
+        a[0] = "sh"
+        a[1] = "-c"
+        a[2] = "printf hi; printf er >&2"
+        match process.capture(a, inout out, inout err, 64) { Ok(c) { io.println(c, " ", out.len(), " ", err.len()) } Err(e) { io.println(e) } }
+        match process.capture(a, inout out, inout err, 3) { Ok(c) { io.println(c) } Err(e) { io.println(e) } }"#,
+    )
+    .allow_process(),
 ];
 
 #[test]
