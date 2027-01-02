@@ -291,7 +291,8 @@ fn complex_random_shape_checks_quickly_without_losing_diagnostics() {
     assert!(elapsed.as_secs() < 8, "ตรวจช้าเกินไป: {elapsed:?}");
     let log = text(&out.stdout);
     // จำนวน diagnostic ตรงกับก่อนยุบที่มา ทุกข้อความครบถ้วน (P1, P4, D-045, D-046)
-    for (code, count) in [("E0204", 24), ("E0208", 7), ("E0209", 37)] {
+    // `E0209` เคยเป็น 37: `set(inout rows_local, rr[1])` สองจุดเท่ากับ `rr[0] = rr[1]` ซึ่ง `D-033` ข้อ 2 อนุญาต
+    for (code, count) in [("E0204", 24), ("E0208", 7), ("E0209", 35)] {
         let found = log.matches(&format!("\"code\":\"{code}\"")).count();
         assert_eq!(found, count, "{code} เปลี่ยนไป: {log}");
     }

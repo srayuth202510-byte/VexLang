@@ -546,6 +546,36 @@ fn parameters_pass_beside_targets_that_cannot_hold_them() {
     }
 }
 
+/// ส่งชื่ออื่นของพารามิเตอร์เป็น `inout` ได้เมื่อสิ่งที่ฟังก์ชันย้ายข้ามช่องได้อยู่ในหน่วยความจำก้อนเดียว (`D-033` ข้อ 2)
+#[test]
+fn another_name_of_a_parameter_passes_as_inout() {
+    let mut failures = Vec::new();
+    for (param, value, ty, escapes) in [
+        ("b []str", "b", "[]str", false),
+        ("b [][]u8", "b", "[][]u8", false),
+        ("b []S", "b", "[]S", false),
+        ("b [][]i64", "b[0:1]", "[][]i64", false),
+        ("n N", "n.b", "[][]u8", false),
+        // ชั้นในหลายก้อนอาจมาจากคนละ arena (`D-033` ข้อ 4)
+        ("b [][]str", "b", "[][]str", true),
+        ("b [][][]u8", "b", "[][][]u8", true),
+        ("b []T", "b", "[]T", true),
+        ("n N", "n", "N", true),
+        // ของพารามิเตอร์อื่น
+        ("b [][]u8, s []u8", "b", "[][]u8, x []u8", true),
+    ] {
+        let extra = if param.contains(", s") { ", s" } else { "" };
+        let src = format!(
+            "package main\ntype S struct {{\n    m str\n}}\ntype T struct {{\n    w []str\n}}\ntype N struct {{\n    b [][]u8\n    c []u8\n}}\nfunc put(inout t {ty}) {{ }}\nfunc f({param}) {{\n    var q = {value}\n    put(inout q{extra})\n}}\nfunc main() i32 {{ return 0 }}\n"
+        );
+        let got = codes(&src);
+        if escapes != is_escape(&got) || !escapes && !got.is_empty() {
+            failures.push(format!("{param}: {value}: {got:?}"));
+        }
+    }
+    assert_none(&failures);
+}
+
 /// เมื่อมี raw pointer ชนิดของการจองพิสูจน์อะไรไม่ได้ เพราะแปลงเป็นชนิดใดก็ได้ (`P1`)
 #[test]
 fn allocation_types_prove_nothing_through_raw_pointers() {

@@ -3110,7 +3110,7 @@ impl OwnershipVerifier {
                 || (has_chan && param_ty.is_some_and(|t| self.type_contains_channel_of_ref(t)))
             {
                 // ฟังก์ชันอาจเก็บอาร์กิวเมนต์ใดก็ได้ลงในตัวแปรหรือในหน่วยความจำที่มันชี้
-                let plain = self.is_plain_memory(param_ty);
+                let plain = self.is_single_memory(param_ty);
                 let memory = self.expr_sources(&arg.expr).memory(!plain);
                 if is_inout {
                     self.check_param_store(&memory, &values, &arg.span);
@@ -4136,6 +4136,16 @@ impl OwnershipVerifier {
             }
             _ => false,
         }
+    }
+
+    /// ฟังก์ชันย้ายค่าที่มีอายุข้ามช่องได้แค่ในหน่วยความจำก้อนเดียว เช่น `[][]u8` แต่ไม่ใช่ `[][]str`
+    fn is_single_memory(&self, ty: Option<&Type>) -> bool {
+        self.is_plain_memory(ty)
+            || ty.is_some_and(|t| {
+                matches!(t, Type::Slice(elem) if !self.shares_ref_memory(Some(elem)))
+                    // raw pointer ข้างในแปลงเป็นชนิดใดก็ได้ (`P1`)
+                    && self.stored_types(t).is_some()
+            })
     }
 
     /// ที่มาของค่า `expr` ว่างเมื่อค่านั้นไม่มีอายุ เช่น ตัวเลขหรือข้อความคงที่
