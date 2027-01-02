@@ -4688,7 +4688,19 @@ impl Checker {
                     err: Box::new(Type::Str),
                 })
             }
-            ("fs", "exists") => {
+            ("fs", "rename") => {
+                if !check_arity(self, 2) {
+                    return None;
+                }
+                for arg in args {
+                    let _ = self.check_expr(&arg.expr, Some(&Type::Str));
+                }
+                Some(Type::Result {
+                    ok: Box::new(Type::Void),
+                    err: Box::new(Type::Str),
+                })
+            }
+            ("fs", "exists" | "is_dir" | "create_dir" | "remove_file" | "remove_dir") => {
                 if !check_arity(self, 1) {
                     return None;
                 }

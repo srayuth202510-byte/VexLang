@@ -391,6 +391,11 @@ pub enum StdOp {
     NetTcpConnect,
     /// `D-056`
     FsExists,
+    FsIsDir,
+    FsCreateDir,
+    FsRemoveFile,
+    FsRemoveDir,
+    FsRename,
     FsReadFile,
     /// เนื้อหาเป็น `str` เมื่อ `text` ไม่งั้นเป็น `[]u8`
     FsWriteFile {
@@ -411,7 +416,7 @@ impl StdOp {
             Self::IoPrintFloat { single: true, .. } => &[IrType::F32],
             Self::IoPrintFloat { single: false, .. } => &[IrType::F64],
             Self::OsExit => &[IrType::I32],
-            Self::FsWriteFile { text: true, .. } => &[IrType::Str, IrType::Str],
+            Self::FsRename | Self::FsWriteFile { text: true, .. } => &[IrType::Str, IrType::Str],
             Self::FsReadFile | Self::FsWriteFile { text: false, .. } => {
                 &[IrType::Str, IrType::Slice]
             }
@@ -426,7 +431,11 @@ impl StdOp {
             | Self::IoEprint
             | Self::OsGetenv
             | Self::NetTcpConnect
-            | Self::FsExists => &[IrType::Str],
+            | Self::FsExists
+            | Self::FsIsDir
+            | Self::FsCreateDir
+            | Self::FsRemoveFile
+            | Self::FsRemoveDir => &[IrType::Str],
         }
     }
 }

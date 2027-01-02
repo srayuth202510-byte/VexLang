@@ -3756,8 +3756,22 @@ impl<'m> FnLowerer<'m> {
                 },
                 Some((IrType::I32, IrType::Str)),
             ),
-            ("fs", "exists") => (
-                StdOp::FsExists,
+            ("fs", "rename") => (
+                StdOp::FsRename,
+                Type::Result {
+                    ok: Box::new(Type::Void),
+                    err: Box::new(Type::Str),
+                },
+                Some((IrType::Void, IrType::Str)),
+            ),
+            ("fs", "exists" | "is_dir" | "create_dir" | "remove_file" | "remove_dir") => (
+                match func {
+                    "is_dir" => StdOp::FsIsDir,
+                    "create_dir" => StdOp::FsCreateDir,
+                    "remove_file" => StdOp::FsRemoveFile,
+                    "remove_dir" => StdOp::FsRemoveDir,
+                    _ => StdOp::FsExists,
+                },
                 Type::Result {
                     ok: Box::new(Type::Bool),
                     err: Box::new(Type::Str),

@@ -12,6 +12,11 @@ extern fn access(path: [*:0]const u8, mode: c_int) c_int;
 extern fn open(path: [*:0]const u8, flags: std.c.O, ...) c_int;
 extern fn read(fd: c_int, buf: [*]u8, len: usize) isize;
 extern fn close(fd: c_int) c_int;
+extern fn mkdir(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+extern fn unlink(path: [*:0]const u8) c_int;
+extern fn rmdir(path: [*:0]const u8) c_int;
+extern fn rename(from: [*:0]const u8, to: [*:0]const u8) c_int;
+extern fn readlink(path: [*:0]const u8, buf: [*]u8, len: usize) isize;
 extern fn exit(code: c_int) noreturn;
 extern fn getentropy(out: *anyopaque, len: usize) c_int;
 extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
@@ -1793,9 +1798,16 @@ const FsResult = extern union {
         out.* = .{ .text = .of(msg) };
         return 1;
     }
+    fn yes(out: *FsResult, answer: bool) u8 {
+        out.* = .{ .found = @intFromBool(answer) };
+        return 0;
+    }
     /// แปลง `errno` ของคำสั่งที่เพิ่งล้ม
     fn fail(out: *FsResult) u8 {
-        return switch (@as(std.c.E, @enumFromInt(errno().*))) {
+        return out.failWith(lastError());
+    }
+    fn failWith(out: *FsResult, code: std.c.E) u8 {
+        return switch (code) {
             .NOENT, .NOTDIR => out.err("not found"),
             .ACCES, .PERM => out.err("permission denied"),
             .ISDIR => out.err("is a directory"),
@@ -1804,6 +1816,10 @@ const FsResult = extern union {
         };
     }
 };
+
+fn lastError() std.c.E {
+    return @enumFromInt(errno().*);
+}
 
 /// path ที่จบด้วย NUL บน stack; ถ้ามี NUL อยู่ข้างใน C จะตัดชื่อแล้วไปเปิดไฟล์อื่น จึงต้องปฏิเสธก่อน
 const CPath = struct {
@@ -1824,13 +1840,86 @@ export fn __vex_fs_exists(path_p: ?[*]const u8, path_l: u64, out: *FsResult) u8 
     var cpath: CPath = undefined;
     const path = cpath.set(path_p, path_l) orelse return out.err("invalid path");
     // 0 คือ `F_OK`
-    const found = access(path, 0) == 0;
-    if (!found) switch (@as(std.c.E, @enumFromInt(errno().*))) {
-        .NOENT, .NOTDIR => {},
-        else => return out.fail(),
+    if (access(path, 0) == 0) return out.yes(true);
+    return switch (lastError()) {
+        .NOENT, .NOTDIR => out.yes(false),
+        else => |code| out.failWith(code),
     };
-    out.* = .{ .found = @intFromBool(found) };
-    return 0;
+}
+
+/// ถามด้วย `/` ต่อท้าย ระบบจะตอบสำเร็จเฉพาะโฟลเดอร์ และไม่ต้องมีสิทธิ์อ่านโฟลเดอร์นั้น; `false` มีสาเหตุใน `errno`
+fn isDir(path: [*:0]const u8) bool {
+    const name = std.mem.span(path);
+    var buf: [@sizeOf(CPath) + 1]u8 = undefined;
+    @memcpy(buf[0..name.len], name);
+    buf[name.len..][0..2].* = .{ '/', 0 };
+    return access(buf[0 .. name.len + 1 :0], 0) == 0;
+}
+
+/// มี path นี้จริง รวม symlink ที่ปลายทางหาย; ใช้แยกว่า `ENOTDIR` มาจากตัว path เองหรือมีไฟล์อยู่กลางทาง
+fn present(path: [*:0]const u8) bool {
+    var byte: [1]u8 = undefined;
+    return access(path, 0) == 0 or readlink(path, &byte, byte.len) >= 0;
+}
+
+export fn __vex_fs_is_dir(path_p: ?[*]const u8, path_l: u64, out: *FsResult) u8 {
+    var cpath: CPath = undefined;
+    const path = cpath.set(path_p, path_l) orelse return out.err("invalid path");
+    if (isDir(path)) return out.yes(true);
+    return switch (lastError()) {
+        .NOENT, .NOTDIR => out.yes(false),
+        else => |code| out.failWith(code),
+    };
+}
+
+export fn __vex_fs_create_dir(path_p: ?[*]const u8, path_l: u64, out: *FsResult) u8 {
+    var cpath: CPath = undefined;
+    const path = cpath.set(path_p, path_l) orelse return out.err("invalid path");
+    if (mkdir(path, 0o777) == 0) return out.yes(true);
+    return switch (lastError()) {
+        // macOS ตอบ `EISDIR` สำหรับ `/`
+        .EXIST, .ISDIR => if (isDir(path)) out.yes(false) else out.err("already exists"),
+        else => |code| out.failWith(code),
+    };
+}
+
+export fn __vex_fs_remove_file(path_p: ?[*]const u8, path_l: u64, out: *FsResult) u8 {
+    var cpath: CPath = undefined;
+    const path = cpath.set(path_p, path_l) orelse return out.err("invalid path");
+    if (unlink(path) == 0) return out.yes(true);
+    return switch (lastError()) {
+        .NOENT => out.yes(false),
+        .NOTDIR => if (isDir(path)) out.err("is a directory") else out.yes(false),
+        // macOS ตอบ `EPERM` เมื่อเป็นโฟลเดอร์
+        .PERM => |code| if (isDir(path)) out.err("is a directory") else out.failWith(code),
+        else => |code| out.failWith(code),
+    };
+}
+
+export fn __vex_fs_remove_dir(path_p: ?[*]const u8, path_l: u64, out: *FsResult) u8 {
+    var cpath: CPath = undefined;
+    const path = cpath.set(path_p, path_l) orelse return out.err("invalid path");
+    if (rmdir(path) == 0) return out.yes(true);
+    return switch (lastError()) {
+        .NOENT => out.yes(false),
+        .NOTDIR => if (present(path)) out.err("not a directory") else out.yes(false),
+        .NOTEMPTY, .EXIST => out.err("directory not empty"),
+        else => |code| out.failWith(code),
+    };
+}
+
+export fn __vex_fs_rename(from_p: ?[*]const u8, from_l: u64, to_p: ?[*]const u8, to_l: u64, out: *FsResult) u8 {
+    var cfrom: CPath = undefined;
+    var cto: CPath = undefined;
+    const from = cfrom.set(from_p, from_l) orelse return out.err("invalid path");
+    const to = cto.set(to_p, to_l) orelse return out.err("invalid path");
+    if (rename(from, to) == 0) return 0;
+    return switch (lastError()) {
+        .XDEV => out.err("different filesystem"),
+        .NOTEMPTY, .EXIST => out.err("directory not empty"),
+        .NOTDIR => if (isDir(from) and present(to)) out.err("not a directory") else out.err("not found"),
+        else => |code| out.failWith(code),
+    };
 }
 
 fn interrupted() bool {

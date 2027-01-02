@@ -934,6 +934,31 @@ const SYSTEM: &[Case] = &[
         match fs.write_file("none/out.txt", "") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }"#,
     ),
     case(
+        "directories",
+        &[
+            "fs_create_dir",
+            "fs_is_dir",
+            "fs_remove_dir",
+            "fs_remove_file",
+        ],
+        r#"
+        match fs.create_dir("d") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }
+        match fs.create_dir("d") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }
+        match fs.is_dir("d") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }
+        match fs.remove_file("d") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }
+        match fs.remove_dir("d") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }
+        match fs.remove_dir("d") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }
+        match fs.is_dir("") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }"#,
+    ),
+    case(
+        "file_rename",
+        &["fs_rename"],
+        r#"
+        _ = fs.write_file("from.txt", "hello")
+        match fs.rename("from.txt", "to.txt") { Ok { io.println("moved") } Err(e) { io.println(e) } }
+        match fs.rename("from.txt", "to.txt") { Ok { io.println("moved") } Err(e) { io.println(e) } }"#,
+    ),
+    case(
         "file_append",
         &["fs_append_file"],
         r#"

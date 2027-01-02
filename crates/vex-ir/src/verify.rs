@@ -1405,6 +1405,11 @@ impl<'a> Verifier<'a> {
                     | crate::StdOp::OsGetenv
                     | crate::StdOp::NetTcpConnect
                     | crate::StdOp::FsExists
+                    | crate::StdOp::FsIsDir
+                    | crate::StdOp::FsCreateDir
+                    | crate::StdOp::FsRemoveFile
+                    | crate::StdOp::FsRemoveDir
+                    | crate::StdOp::FsRename
                     | crate::StdOp::FsReadFile
                     | crate::StdOp::FsWriteFile { .. } => match result_id {
                         Some(rid) if (rid.0 as usize) < self.raw.results.len() => {

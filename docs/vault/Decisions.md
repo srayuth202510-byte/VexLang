@@ -955,7 +955,7 @@
   | ข้อความ | เมื่อ |
   |---|---|
   | `"already exists"` | `create_dir` บน path ที่เป็นไฟล์ |
-  | `"not a directory"` | `read_dir` หรือ `remove_dir` บนไฟล์ |
+  | `"not a directory"` | `read_dir` หรือ `remove_dir` บนไฟล์ หรือ `rename` โฟลเดอร์ไปทับไฟล์ |
   | `"directory not empty"` | `remove_dir` บนโฟลเดอร์ที่มีของ หรือ `rename` ไปทับโฟลเดอร์ที่มีของ |
   | `"different filesystem"` | `rename` ข้ามระบบไฟล์ ซึ่งไม่คัดลอกให้เอง |
   | `"invalid utf-8"` | `read_dir` เจอชื่อที่ไม่ใช่ UTF-8 |

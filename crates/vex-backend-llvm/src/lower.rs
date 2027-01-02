@@ -346,6 +346,11 @@ declare void @__vex_os_exit(i32)\n\
 declare i64 @__vex_clock_now_ms()\n\
 declare i32 @__vex_net_tcp_connect(ptr, i64, ptr, ptr)\n\
 declare zeroext i8 @__vex_fs_exists(ptr, i64, ptr)\n\
+declare zeroext i8 @__vex_fs_is_dir(ptr, i64, ptr)\n\
+declare zeroext i8 @__vex_fs_create_dir(ptr, i64, ptr)\n\
+declare zeroext i8 @__vex_fs_remove_file(ptr, i64, ptr)\n\
+declare zeroext i8 @__vex_fs_remove_dir(ptr, i64, ptr)\n\
+declare zeroext i8 @__vex_fs_rename(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_read_file(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_write_file(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_append_file(ptr, i64, ptr, i64, ptr)\n\
@@ -3813,6 +3818,13 @@ impl FnEmitter<'_, '_> {
                 Ok(LlvmVal::Scalar { ty: "i64", name: r })
             }
             StdOp::FsExists => self.lower_fs_call("__vex_fs_exists", args, result_id, span),
+            StdOp::FsIsDir => self.lower_fs_call("__vex_fs_is_dir", args, result_id, span),
+            StdOp::FsCreateDir => self.lower_fs_call("__vex_fs_create_dir", args, result_id, span),
+            StdOp::FsRemoveFile => {
+                self.lower_fs_call("__vex_fs_remove_file", args, result_id, span)
+            }
+            StdOp::FsRemoveDir => self.lower_fs_call("__vex_fs_remove_dir", args, result_id, span),
+            StdOp::FsRename => self.lower_fs_call("__vex_fs_rename", args, result_id, span),
             StdOp::FsReadFile => self.lower_fs_call("__vex_fs_read_file", args, result_id, span),
             StdOp::FsWriteFile { append, .. } => {
                 let func = if append {

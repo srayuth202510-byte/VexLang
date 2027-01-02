@@ -3334,7 +3334,10 @@ impl OwnershipVerifier {
             ("os", "args") => Some(Type::Slice(Box::new(Type::Str))),
             ("clock", "now_ms") => Some(Type::U64),
             ("net", "tcp_connect") => Some(str_result(Type::I32)),
-            ("fs", "exists") => Some(str_result(Type::Bool)),
+            ("fs", "exists" | "is_dir" | "create_dir" | "remove_file" | "remove_dir") => {
+                Some(str_result(Type::Bool))
+            }
+            ("fs", "rename") => Some(str_result(Type::Void)),
             ("fs", "read_file" | "write_file" | "append_file") => Some(str_result(Type::Usize)),
             _ => None,
         }

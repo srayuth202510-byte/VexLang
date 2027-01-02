@@ -746,3 +746,256 @@ fn append_file_rejects_other_types() {
         "`fs.append_file` writes ",
     );
 }
+
+/// แต่ละการเรียกพิมพ์ `ok true`, `ok false`, `ok` (ของ `rename`) หรือ `err <ข้อความ>`
+fn path_program(calls: &[String]) -> String {
+    let body: String = calls
+        .iter()
+        .map(|c| {
+            let show = if c.starts_with("rename") {
+                "done"
+            } else {
+                "show"
+            };
+            format!("    {show}(fs.{c})\n")
+        })
+        .collect();
+    format!(
+        "package main
+use std/fs
+use std/io
+func show(r Result[bool, str]) {{
+    match r {{
+        Ok(v) {{ io.println(\"ok \", v) }}
+        Err(e) {{ io.println(\"err \", e) }}
+    }}
+}}
+func done(r Result[void, str]) {{
+    match r {{
+        Ok {{ io.println(\"ok\") }}
+        Err(e) {{ io.println(\"err \", e) }}
+    }}
+}}
+func main() {{
+{body}}}
+"
+    )
+}
+
+/// `a.txt`, โฟลเดอร์ว่าง `dir`, `full/x` และ symlink `ld` → `dir`, `lf` → `a.txt`, `dang` → ไม่มี
+fn sample_tree(dir: &Path) {
+    must(std::fs::write(dir.join("a.txt"), "a"), "write");
+    must(std::fs::create_dir(dir.join("dir")), "mkdir");
+    must(std::fs::create_dir(dir.join("full")), "mkdir");
+    must(std::fs::write(dir.join("full/x"), "x"), "write");
+    for (to, link) in [("dir", "ld"), ("a.txt", "lf"), ("gone", "dang")] {
+        must(symlink(to, dir.join(link)), "symlink");
+    }
+}
+
+/// เรียกทีละรายการตามลำดับบน `sample_tree` แล้วเทียบผลทีละบรรทัด
+fn check_paths(cases: &[(&str, &str)], verify: impl Fn(&Path, &str)) {
+    let calls: Vec<String> = cases.iter().map(|(c, _)| (*c).to_string()).collect();
+    let expected: String = cases.iter().map(|(_, want)| format!("{want}\n")).collect();
+    check_files(&path_program(&calls), sample_tree, &expected, verify);
+}
+
+#[test]
+fn is_dir_follows_links() {
+    check_paths(
+        &[
+            ("is_dir(\"dir\")", "ok true"),
+            ("is_dir(\"dir/\")", "ok true"),
+            ("is_dir(\"ld\")", "ok true"),
+            ("is_dir(\".\")", "ok true"),
+            ("is_dir(\"/\")", "ok true"),
+            ("is_dir(\"a.txt\")", "ok false"),
+            ("is_dir(\"lf\")", "ok false"),
+            ("is_dir(\"dang\")", "ok false"),
+            ("is_dir(\"none\")", "ok false"),
+            ("is_dir(\"a.txt/b\")", "ok false"),
+        ],
+        |_, _| {},
+    );
+    if permissions_are_ignored() {
+        return;
+    }
+    check_files(
+        &path_program(&["is_dir(\"dir\")".into(), "is_dir(\"dir/in\")".into()]),
+        |dir| {
+            sample_tree(dir);
+            set_mode(&dir.join("dir"), 0o000);
+        },
+        "ok true\nerr permission denied\n",
+        |_, _| {},
+    );
+}
+
+#[test]
+fn create_dir_says_whether_it_created() {
+    check_paths(
+        &[
+            ("create_dir(\"new\")", "ok true"),
+            ("create_dir(\"ไทย\")", "ok true"),
+            ("create_dir(\"new\")", "ok false"),
+            ("create_dir(\"dir\")", "ok false"),
+            ("create_dir(\"ld\")", "ok false"),
+            ("create_dir(\"/\")", "ok false"),
+            ("create_dir(\"a.txt\")", "err already exists"),
+            ("create_dir(\"dang\")", "err already exists"),
+            ("create_dir(\"none/b\")", "err not found"),
+            ("create_dir(\"a.txt/b\")", "err not found"),
+        ],
+        |dir, how| {
+            assert!(dir.join("new").is_dir(), "{how}");
+            assert!(dir.join("ไทย").is_dir(), "{how}");
+            assert!(!dir.join("none").exists(), "{how}");
+        },
+    );
+}
+
+#[test]
+fn remove_file_removes_only_files_and_links() {
+    check_paths(
+        &[
+            ("remove_file(\"ld/\")", "err is a directory"),
+            ("remove_file(\"lf\")", "ok true"),
+            ("exists(\"a.txt\")", "ok true"),
+            ("remove_file(\"ld\")", "ok true"),
+            ("remove_file(\"dang\")", "ok true"),
+            ("remove_file(\"a.txt/b\")", "ok false"),
+            ("remove_file(\"a.txt\")", "ok true"),
+            ("remove_file(\"a.txt\")", "ok false"),
+            ("remove_file(\"none/b\")", "ok false"),
+            ("remove_file(\"dir\")", "err is a directory"),
+        ],
+        |dir, how| {
+            assert!(dir.join("dir").is_dir(), "{how}");
+            for gone in ["lf", "ld", "dang", "a.txt"] {
+                assert!(
+                    dir.join(gone).symlink_metadata().is_err(),
+                    "{how}: {gone} is still there"
+                );
+            }
+        },
+    );
+}
+
+#[test]
+fn remove_dir_removes_only_empty_directories() {
+    check_paths(
+        &[
+            ("remove_dir(\"ld\")", "err not a directory"),
+            ("remove_dir(\"dang\")", "err not a directory"),
+            ("remove_dir(\"a.txt\")", "err not a directory"),
+            ("remove_dir(\"full\")", "err directory not empty"),
+            ("remove_dir(\"a.txt/b\")", "ok false"),
+            ("remove_dir(\"none\")", "ok false"),
+            ("remove_dir(\"dir\")", "ok true"),
+            ("remove_dir(\"dir\")", "ok false"),
+        ],
+        |dir, how| {
+            assert!(!dir.join("dir").exists(), "{how}");
+            assert_eq!(read(dir, "full/x"), b"x", "{how}");
+            assert!(dir.join("ld").is_symlink(), "{how}");
+        },
+    );
+}
+
+#[test]
+fn rename_replaces_in_one_step() {
+    check_paths(
+        &[
+            ("rename(\"none\", \"z\")", "err not found"),
+            ("rename(\"a.txt/b\", \"z\")", "err not found"),
+            ("rename(\"a.txt\", \"none/z\")", "err not found"),
+            ("rename(\"dir\", \"a.txt/z\")", "err not found"),
+            ("rename(\"a.txt\", \"dir\")", "err is a directory"),
+            ("rename(\"dir\", \"a.txt\")", "err not a directory"),
+            ("rename(\"dir\", \"full\")", "err directory not empty"),
+            ("rename(\"a.txt\", \"a.txt\")", "ok"),
+            ("rename(\"a.txt\", \"full/x\")", "ok"),
+            ("rename(\"dir\", \"dir2\")", "ok"),
+            ("rename(\"lf\", \"moved\")", "ok"),
+        ],
+        |dir, how| {
+            assert_eq!(read(dir, "full/x"), b"a", "{how}");
+            assert!(!dir.join("a.txt").exists(), "{how}");
+            assert!(dir.join("dir2").is_dir(), "{how}");
+            assert!(!dir.join("dir").exists(), "{how}");
+            assert!(dir.join("moved").is_symlink(), "{how}");
+        },
+    );
+}
+
+#[test]
+fn path_functions_reject_bad_paths() {
+    let long = "a".repeat(5000);
+    let mut calls = Vec::new();
+    for bad in ["", "a\\0b", &long] {
+        for f in ["is_dir", "create_dir", "remove_file", "remove_dir"] {
+            calls.push(format!("{f}(\"{bad}\")"));
+        }
+        calls.push(format!("rename(\"{bad}\", \"z\")"));
+        calls.push(format!("rename(\"a\", \"{bad}\")"));
+    }
+    check_files(
+        &path_program(&calls),
+        |dir| must(std::fs::write(dir.join("a"), "a"), "write"),
+        &"err invalid path\n".repeat(calls.len()),
+        |dir, how| assert_eq!(read(dir, "a"), b"a", "{how}"),
+    );
+}
+
+#[test]
+fn path_functions_report_missing_permission() {
+    if permissions_are_ignored() {
+        return;
+    }
+    let calls = [
+        "create_dir(\"locked/new\")",
+        "remove_file(\"locked/f\")",
+        "remove_dir(\"locked/d\")",
+        "rename(\"locked/f\", \"out\")",
+    ]
+    .map(String::from);
+    check_files(
+        &path_program(&calls),
+        |dir| {
+            must(std::fs::create_dir_all(dir.join("locked/d")), "mkdir");
+            must(std::fs::write(dir.join("locked/f"), "f"), "write");
+            set_mode(&dir.join("locked"), 0o555);
+        },
+        &"err permission denied\n".repeat(4),
+        |dir, how| {
+            assert_eq!(read(dir, "locked/f"), b"f", "{how}");
+            assert!(dir.join("locked/d").is_dir(), "{how}");
+            set_mode(&dir.join("locked"), 0o755);
+        },
+    );
+}
+
+#[test]
+fn rename_reports_another_filesystem() {
+    use std::os::unix::fs::MetadataExt;
+    let here = TempDir::new();
+    let shm = Path::new("/dev/shm");
+    let other = std::fs::metadata(shm)
+        .is_ok_and(|m| m.dev() != must(std::fs::metadata(&here.0), "metadata").dev());
+    // โฟลเดอร์เทสต์มักอยู่ใน tmpfs อีกก้อน แต่บางเครื่องใช้ก้อนเดียวกันหรือไม่มี `/dev/shm`
+    if !other {
+        eprintln!("SKIP: /dev/shm is missing or shares a filesystem with the temp directory");
+        return;
+    }
+    let target = shm.join(format!("vex_fs_{}", std::process::id()));
+    let call = format!("rename(\"a.txt\", \"{}\")", target.display());
+    check_files(
+        &path_program(&[call]),
+        sample_tree,
+        "err different filesystem\n",
+        |dir, how| {
+            assert_eq!(read(dir, "a.txt"), b"a", "{how}");
+            assert!(!target.exists(), "{how}");
+        },
+    );
+}
