@@ -3864,7 +3864,18 @@ impl<'m> FnLowerer<'m> {
         Some(())
     }
 
+    /// ที่อยู่ของช่องหนึ่งใน payload ของ task
+    fn payload_field(&mut self, base: ValueId, offset: u32, span: &Span) -> ValueId {
+        if offset == 0 {
+            return base;
+        }
+        let kind = IrInstKind::PtrOffset { base, offset };
+        self.emit_val(IrType::Ptr, kind, span.clone())
+    }
+
     /// lower `spawn f(args...)` เป็น `StackAlloc` payload + thunk + `TaskSpawn` (`D-041`)
+    ///
+    /// ค่าชั่วคราวที่ task ยืมอ่านต้องอยู่นานกว่าคำสั่งนี้ จึงส่งไปให้ thunk คืนหลังฟังก์ชันจบ (`BUG-073`)
     fn lower_spawn(&mut self, inner: &Expr, span: &Span) -> Option<(ValueId, Type, IrType)> {
         let Some(&scope_handle) = self.scope_handles.last() else {
             self.module.emit(
@@ -3896,7 +3907,7 @@ impl<'m> FnLowerer<'m> {
         );
         let ret_ir = self.module.sema_to_ir(&sig.ret, span)?;
 
-        // คำนวณ layout ของ packed payload: [args..., result]
+        // คำนวณ layout ของ packed payload: [args..., kept..., result]
         let mut cursor = 0u32;
         let mut max_align = 8u32;
         let mut arg_layouts: Vec<(u32, IrType, Type, ParamMode, u32)> =
@@ -3926,6 +3937,53 @@ impl<'m> FnLowerer<'m> {
             arg_layouts.push((off, stored_ir, p_sema.clone(), mode, sz));
         }
 
+        let mut arg_vals = Vec::with_capacity(args.len());
+        let mut kept_ranges = Vec::new();
+        for (i, (arg, (_, _, p_sema, mode, sz))) in args.iter().zip(&arg_layouts).enumerate() {
+            if *sz == 0 {
+                arg_vals.push(None);
+            } else if *mode == ParamMode::Inout && !is_held(i) {
+                arg_vals.push(Some(self.lower_place_addr(&arg.expr)?.0));
+            } else {
+                let first = self.temps.len();
+                let (val, ty, _) = self.lower_expr(&arg.expr, Some(p_sema))?;
+                if *mode == ParamMode::Let && self.owns_container(p_sema) {
+                    // รวมเจ้าของของฟิลด์ เช่น `make()` ใน `f(make().v)`
+                    self.hold_temp(&arg.expr, val, &ty);
+                    kept_ranges.push(first..self.temps.len());
+                }
+                arg_vals.push(Some(val));
+            }
+        }
+        // โอนหลังคำนวณครบทุกอาร์กิวเมนต์ เพื่อให้ `?` ในตัวหลังยังคืนค่าก่อนหน้าได้
+        for ((arg, (_, _, p_sema, mode, _)), val) in args.iter().zip(&arg_layouts).zip(&arg_vals) {
+            if let Some(val) = *val
+                && *mode == ParamMode::Move
+                && self.owns_container(p_sema)
+            {
+                self.mark_moved(&arg.expr, &arg.span);
+                self.emit_live_transfer_value(val, p_sema, false, &arg.span);
+            }
+        }
+        let mut kept = Vec::new();
+        for range in kept_ranges.into_iter().rev() {
+            kept.extend(self.temps.drain(range));
+        }
+        let mut kept_layouts: Vec<(u32, IrType, Type)> = Vec::with_capacity(kept.len());
+        for (val, ty, at) in &kept {
+            self.emit_live_transfer_value(*val, ty, false, at);
+            let ir = self.module.sema_to_ir(ty, at)?;
+            let (sz, al) = ir.size_and_align_with(
+                &self.module.structs,
+                &self.module.results,
+                &self.module.enums,
+            );
+            max_align = max_align.max(al);
+            let off = align_up(cursor, al.max(1));
+            cursor = off.saturating_add(sz);
+            kept_layouts.push((off, ir, ty.clone()));
+        }
+
         let (res_sz, res_al) = ret_ir.size_and_align_with(
             &self.module.structs,
             &self.module.results,
@@ -3949,49 +4007,15 @@ impl<'m> FnLowerer<'m> {
             span.clone(),
         );
 
-        for (i, (arg, (off, stored_ir, p_sema, mode, sz))) in
-            args.iter().zip(arg_layouts.iter()).enumerate()
-        {
-            if *sz == 0 {
-                continue;
-            }
-            let field_ptr = if *off == 0 {
-                payload_ptr
-            } else {
-                self.emit_val(
-                    IrType::Ptr,
-                    IrInstKind::PtrOffset {
-                        base: payload_ptr,
-                        offset: *off,
-                    },
-                    arg.span.clone(),
-                )
-            };
-            if *mode == ParamMode::Inout && !is_held(i) {
-                let (addr, _, _) = self.lower_place_addr(&arg.expr)?;
-                self.emit_void(
-                    IrInstKind::Store {
-                        ptr: field_ptr,
-                        val: addr,
-                        ty: IrType::Ptr,
-                    },
-                    arg.span.clone(),
-                );
-            } else {
-                let (val, _, _) = self.lower_expr(&arg.expr, Some(p_sema))?;
-                if *mode == ParamMode::Move && self.owns_container(p_sema) {
-                    self.mark_moved(&arg.expr, &arg.span);
-                    self.emit_live_transfer_value(val, p_sema, false, &arg.span);
-                }
-                self.emit_void(
-                    IrInstKind::Store {
-                        ptr: field_ptr,
-                        val,
-                        ty: *stored_ir,
-                    },
-                    arg.span.clone(),
-                );
-            }
+        let args_in = args.iter().zip(&arg_layouts).zip(&arg_vals);
+        let args_in = args_in.filter_map(|((arg, (off, ir, ..)), val)| {
+            val.map(|val| (*off, *ir, val, arg.span.clone()))
+        });
+        let kept_in = kept.iter().zip(&kept_layouts);
+        let kept_in = kept_in.map(|((val, _, at), (off, ir, _))| (*off, *ir, *val, at.clone()));
+        for (offset, ty, val, at) in args_in.chain(kept_in) {
+            let ptr = self.payload_field(payload_ptr, offset, &at);
+            self.emit_void(IrInstKind::Store { ptr, val, ty }, at);
         }
 
         // สังเคราะห์ thunk `__vex_spawn_thunk_N(ctx: ptr) -> void`
@@ -4020,18 +4044,7 @@ impl<'m> FnLowerer<'m> {
             let ctx_val = ValueId(0);
             let mut call_args = Vec::with_capacity(arg_layouts.len());
             for (i, (off, stored_ir, p_sema, mode, sz)) in arg_layouts.iter().enumerate() {
-                let field_ptr = if *off == 0 {
-                    ctx_val
-                } else {
-                    tl.emit_val(
-                        IrType::Ptr,
-                        IrInstKind::PtrOffset {
-                            base: ctx_val,
-                            offset: *off,
-                        },
-                        span.clone(),
-                    )
-                };
+                let field_ptr = tl.payload_field(ctx_val, *off, span);
                 let loaded = if *sz == 0 {
                     continue;
                 } else if is_held(i) {
@@ -4072,18 +4085,7 @@ impl<'m> FnLowerer<'m> {
                     tl.emit_live_transfer_value(res, &sig.ret, false, span);
                 }
                 if res_sz > 0 {
-                    let res_ptr = if result_offset == 0 {
-                        ctx_val
-                    } else {
-                        tl.emit_val(
-                            IrType::Ptr,
-                            IrInstKind::PtrOffset {
-                                base: ctx_val,
-                                offset: result_offset,
-                            },
-                            span.clone(),
-                        )
-                    };
+                    let res_ptr = tl.payload_field(ctx_val, result_offset, span);
                     tl.emit_void(
                         IrInstKind::Store {
                             ptr: res_ptr,
@@ -4093,6 +4095,13 @@ impl<'m> FnLowerer<'m> {
                         span.clone(),
                     );
                 }
+            }
+            for (off, ir, ty) in &kept_layouts {
+                let ptr = tl.payload_field(ctx_val, *off, span);
+                let load = IrInstKind::Load { ptr, ty: *ir };
+                let val = tl.emit_val(*ir, load, span.clone());
+                tl.emit_live_transfer_value(val, ty, true, span);
+                tl.emit_drop_value(val, ty, span);
             }
             tl.terminate(IrTerminator::Ret {
                 value: None,
@@ -4127,18 +4136,7 @@ impl<'m> FnLowerer<'m> {
             let entry = dl.new_block();
             dl.cur_bb = entry;
             let ctx_val = ValueId(0);
-            let res_ptr = if result_offset == 0 {
-                ctx_val
-            } else {
-                dl.emit_val(
-                    IrType::Ptr,
-                    IrInstKind::PtrOffset {
-                        base: ctx_val,
-                        offset: result_offset,
-                    },
-                    span.clone(),
-                )
-            };
+            let res_ptr = dl.payload_field(ctx_val, result_offset, span);
             let res_val = dl.emit_val(
                 ret_ir,
                 IrInstKind::Load {
