@@ -1017,20 +1017,21 @@ impl Checker {
                 let owned = owned.display_name();
                 (format!("a `{owned}`"), format!(" `{owned}` ซึ่ง"))
             };
-            let edit = SuggestedEdit {
+            // ตำแหน่งของ generic อาจเป็นการเรียก ซึ่งแทนด้วยชื่อชนิดไม่ได้
+            let edit = (!from_generic).then(|| SuggestedEdit {
                 span: span.clone(),
                 replacement: "[]Row /* Row is a struct { start, len } */".to_string(),
                 description:
                     "รวมข้อมูลไว้ใน `Vec` ตัวเดียว แล้วให้ slice เก็บ struct `{ start, len }` ที่บอกช่วงของแต่ละแถว"
                         .to_string(),
-            };
+            });
             self.emit_with_edits(
                 "E0204",
                 "owned_container_element",
                 span,
-                format!("`[]{name}` is not allowed because `{name}` owns {owns_en}; `@arena` would never free it"),
-                format!("ใช้ `[]{name}` ไม่ได้ เพราะ `{name}` เป็นเจ้าของ{owns_th} `@arena` ไม่คืนให้"),
-                vec![edit],
+                format!("`[]{name}` is not allowed because `{name}` owns {owns_en}; `@arena` would never free it, so keep all data in one `Vec` and let the slice hold `{{ start, len }}` structs"),
+                format!("ใช้ `[]{name}` ไม่ได้ เพราะ `{name}` เป็นเจ้าของ{owns_th} `@arena` ไม่คืนให้ ให้รวมข้อมูลไว้ใน `Vec` ตัวเดียว แล้วให้ slice เก็บ struct `{{ start, len }}`"),
+                edit.into_iter().collect(),
             );
         }
     }

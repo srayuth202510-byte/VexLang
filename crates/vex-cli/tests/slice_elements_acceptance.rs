@@ -290,3 +290,20 @@ fn message_names_the_container() {
         }
     }
 }
+
+/// ข้อความต้องบอกทางแก้โดยไม่ต้องเปิด JSON และ edit ต้องไม่แทนที่การเรียกด้วยชื่อชนิด
+#[test]
+fn hint_is_in_the_message_and_edits_only_replace_types() {
+    let dir = TempDir::new("hint");
+    let written = format!("func f(a []S) {{ }}\n{NO_MAIN}");
+    let generic = "func g[T](x T, n usize) []T { return g(x, n) }\nfunc main() i32 {\n    io.println(g(mk(), 1).len)\n    return 0\n}\n";
+    for (code, has_edit) in [(written.as_str(), true), (generic, false)] {
+        let found = errors(&dir, code);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].2.contains("{ start, len }"), "{found:?}");
+        let json = text(&dir.vex(&["check", "--format=json", "main.vex"]).stdout);
+        assert_eq!(!json.contains("\"suggested_edits\":[]"), has_edit, "{json}");
+    }
+    let shown = text(&dir.vex(&["check", "--lang=th", "main.vex"]).stderr);
+    assert!(shown.contains("{ start, len }"), "{shown}");
+}
