@@ -391,6 +391,8 @@ pub enum StdOp {
     NetTcpConnect,
     /// `D-056`
     FsExists,
+    /// จองชื่อใน `@arena` ตัวแรก แล้วต่อเข้า `Vec[str]` ตัวที่สาม
+    FsReadDir,
     FsIsDir,
     FsCreateDir,
     FsRemoveFile,
@@ -410,6 +412,7 @@ impl StdOp {
         match self {
             Self::TextGraphemeNext => &[IrType::Str, IrType::Usize],
             Self::TextFromUtf8 => &[IrType::Ptr, IrType::Slice, IrType::Usize, IrType::Usize],
+            Self::FsReadDir => &[IrType::Ptr, IrType::Str, IrType::Ptr],
             Self::IoPrintInt { signed: true, .. } => &[IrType::I64],
             Self::IoPrintInt { signed: false, .. } => &[IrType::U64],
             Self::IoPrintBool { .. } => &[IrType::Bool],

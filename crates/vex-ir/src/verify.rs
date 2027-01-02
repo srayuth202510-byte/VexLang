@@ -1405,6 +1405,7 @@ impl<'a> Verifier<'a> {
                     | crate::StdOp::OsGetenv
                     | crate::StdOp::NetTcpConnect
                     | crate::StdOp::FsExists
+                    | crate::StdOp::FsReadDir
                     | crate::StdOp::FsIsDir
                     | crate::StdOp::FsCreateDir
                     | crate::StdOp::FsRemoveFile

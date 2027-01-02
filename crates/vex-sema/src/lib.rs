@@ -4710,18 +4710,23 @@ impl Checker {
                     err: Box::new(Type::Str),
                 })
             }
-            ("fs", "read_file") => {
-                if !check_arity(self, 2) {
+            ("fs", "read_file" | "read_dir") => {
+                let lists = func == "read_dir";
+                if lists && !self.require_arena("fs.read_dir", span) || !check_arity(self, 2) {
                     return None;
                 }
                 let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
-                let bytes = Type::Slice(Box::new(Type::U8));
+                let want = if lists {
+                    Type::Vec(Box::new(Type::Str))
+                } else {
+                    Type::Slice(Box::new(Type::U8))
+                };
                 let buf = &args[1];
                 if buf.mode == ParamMode::Inout
                     && let Some(found) = self.check_inout_arg(&buf.expr)
-                    && found != bytes
+                    && found != want
                 {
-                    self.emit_type_mismatch(&buf.expr, &bytes, &found);
+                    self.emit_type_mismatch(&buf.expr, &want, &found);
                 }
                 Some(Type::Result {
                     ok: Box::new(Type::Usize),

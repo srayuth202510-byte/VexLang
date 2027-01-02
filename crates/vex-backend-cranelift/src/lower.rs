@@ -339,6 +339,7 @@ struct RuntimeIds {
     clock_now_ms: ClFuncId,
     net_tcp_connect: ClFuncId,
     fs_exists: ClFuncId,
+    fs_read_dir: ClFuncId,
     fs_is_dir: ClFuncId,
     fs_create_dir: ClFuncId,
     fs_remove_file: ClFuncId,
@@ -879,6 +880,17 @@ fn declare_runtime_helpers<M: Module>(
     fs_path_sig.returns.push(AbiParam::new(types::I8));
 
     // `(path, len, data, data_len, out) -> tag`
+    let mut fs_read_dir_sig = module.make_signature();
+    fs_read_dir_sig.params.push(AbiParam::new(ptr_ty)); // arena handle
+    fs_read_dir_sig.params.push(AbiParam::new(ptr_ty)); // path ptr
+    fs_read_dir_sig.params.push(AbiParam::new(types::I64)); // path len
+    fs_read_dir_sig.params.push(AbiParam::new(ptr_ty)); // names
+    fs_read_dir_sig.params.push(AbiParam::new(ptr_ty)); // file_ptr
+    fs_read_dir_sig.params.push(AbiParam::new(types::I64)); // file_len
+    fs_read_dir_sig.params.push(AbiParam::new(types::I32)); // line
+    fs_read_dir_sig.params.push(AbiParam::new(types::I32)); // col
+    fs_read_dir_sig.params.push(AbiParam::new(ptr_ty)); // out
+    fs_read_dir_sig.returns.push(AbiParam::new(types::I8));
     let mut fs_data_sig = module.make_signature();
     fs_data_sig.params.push(AbiParam::new(ptr_ty));
     fs_data_sig.params.push(AbiParam::new(types::I64));
@@ -1081,6 +1093,7 @@ fn declare_runtime_helpers<M: Module>(
         os_exit: decl(module, "__vex_os_exit", &exit_sig)?,
         clock_now_ms: decl(module, "__vex_clock_now_ms", &clock_sig)?,
         net_tcp_connect: decl(module, "__vex_net_tcp_connect", &str_out_pair_i32_sig)?,
+        fs_read_dir: decl(module, "__vex_fs_read_dir", &fs_read_dir_sig)?,
         fs_exists: decl(module, "__vex_fs_exists", &fs_path_sig)?,
         fs_is_dir: decl(module, "__vex_fs_is_dir", &fs_path_sig)?,
         fs_create_dir: decl(module, "__vex_fs_create_dir", &fs_path_sig)?,
@@ -3711,6 +3724,56 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                             .declare_func_in_func(self.rt.clock_now_ms, self.builder.func);
                         let call = self.builder.ins().call(f, &[]);
                         LoweredVal::Scalar(self.builder.inst_results(call)[0])
+                    }
+                    StdOp::FsReadDir => {
+                        let rid = (*result_id).ok_or_else(|| {
+                            backend_err(
+                                &inst.span,
+                                "missing ResultId for fs.read_dir",
+                                "ขาด ResultId",
+                            )
+                        })?;
+                        let res = self.ir.results()[rid.0 as usize].clone();
+                        let arena = self.scalar(args[0], &inst.span)?;
+                        let (p, l) = self.str_pair(args[1], &inst.span)?;
+                        let l64 = to_u64(&mut self.builder, l, self.ptr_ty);
+                        let names = self.scalar(args[2], &inst.span)?;
+                        let (file_p, file_l) =
+                            self.rodata_ptr_and_len(inst.span.file.as_bytes(), &inst.span)?;
+                        let at = |v: u32| i64::from(v);
+                        let line = self.builder.ins().iconst(types::I32, at(inst.span.line));
+                        let col = self.builder.ins().iconst(types::I32, at(inst.span.col));
+                        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            res.size,
+                            align_shift(res.align),
+                        ));
+                        let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                        let payload = self
+                            .builder
+                            .ins()
+                            .iadd_imm(base, i64::from(res.payload_offset));
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.fs_read_dir, self.builder.func);
+                        let call = self.builder.ins().call(
+                            f,
+                            &[arena, p, l64, names, file_p, file_l, line, col, payload],
+                        );
+                        let tag = self.builder.inst_results(call)[0];
+                        for (code, en, th) in [
+                            (
+                                2,
+                                "arena capacity exceeded",
+                                "ขนาดหน่วยความจำใน @arena ไม่เพียงพอ",
+                            ),
+                            (3, "out of memory", "หน่วยความจำไม่พอ"),
+                        ] {
+                            let failed = self.builder.ins().icmp_imm(IntCC::Equal, tag, code);
+                            self.emit_check_or_continue(failed, en, th, &inst.span)?;
+                        }
+                        self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                        LoweredVal::Scalar(base)
                     }
                     StdOp::FsExists => {
                         self.lower_fs_call(self.rt.fs_exists, args, *result_id, &inst.span)?

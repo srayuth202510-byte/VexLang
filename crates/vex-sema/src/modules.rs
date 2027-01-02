@@ -33,7 +33,7 @@ pub fn is_builtin_std_module(path: &str) -> bool {
 #[must_use]
 pub fn std_param_modes(module: &str, func: &str) -> &'static [ParamMode] {
     match (module, func) {
-        ("fs", "read_file") => &[ParamMode::Let, ParamMode::Inout],
+        ("fs", "read_file" | "read_dir") => &[ParamMode::Let, ParamMode::Inout],
         _ => &[],
     }
 }

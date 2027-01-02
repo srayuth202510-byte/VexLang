@@ -999,3 +999,344 @@ fn rename_reports_another_filesystem() {
         },
     );
 }
+
+/// `body` อยู่ใน `@arena(1MB)` ที่มี `names` เป็น `Vec[str]` และ `list(names)` พิมพ์ชื่อทั้งหมดในบรรทัดเดียว
+fn names_program(body: &str) -> String {
+    format!(
+        "package main
+use std/collections
+use std/fs
+use std/io
+func show(r Result[usize, str]) {{
+    match r {{
+        Ok(n) {{ io.println(\"ok \", n) }}
+        Err(e) {{ io.println(\"err \", e) }}
+    }}
+}}
+func list(names Vec[str]) {{
+    for var i usize = 0; i < names.len(); i += 1 {{
+        match names.get(i) {{
+            Ok(n) {{ io.print(n, \"|\") }}
+            Err(e) {{ io.print(e) }}
+        }}
+    }}
+    io.println(\"\")
+}}
+func main() {{
+    @arena(1MB) {{
+        var names Vec[str] = collections.vec_new(1)
+{body}
+    }}
+}}
+"
+    )
+}
+
+#[test]
+fn read_dir_lists_names_in_byte_order() {
+    let src = names_program(
+        r#"
+        show(fs.read_dir("d", inout names))
+        list(names)
+        var linked Vec[str] = collections.vec_new(0)
+        show(fs.read_dir("link", inout linked))
+        list(linked)
+        var none Vec[str] = collections.vec_new(1)
+        show(fs.read_dir("d/sub", inout none))
+        list(none)"#,
+    );
+    check_all(
+        &src,
+        |dir| {
+            must(std::fs::create_dir_all(dir.join("d/sub")), "mkdir");
+            for name in ["b", "a", "B", "ab", "ไทย", ".hidden"] {
+                must(std::fs::write(dir.join("d").join(name), ""), "write");
+            }
+            must(symlink("d", dir.join("link")), "symlink");
+        },
+        "ok 7\n.hidden|B|a|ab|b|sub|ไทย|\nok 7\n.hidden|B|a|ab|b|sub|ไทย|\nok 0\n\n",
+    );
+}
+
+#[test]
+fn read_dir_keeps_earlier_names() {
+    let src = names_program(
+        r#"
+        names.push("z")
+        show(fs.read_dir("one", inout names))
+        show(fs.read_dir("two", inout names))
+        list(names)"#,
+    );
+    check_all(
+        &src,
+        |dir| {
+            for path in ["one/d", "one/c", "two/b", "two/a"] {
+                must(std::fs::create_dir_all(dir.join(path)), "mkdir");
+            }
+        },
+        "ok 2\nok 2\nz|c|d|a|b|\n",
+    );
+}
+
+#[test]
+fn read_dir_reports_why_it_failed() {
+    let src = names_program(
+        r#"
+        names.push("z")
+        show(fs.read_dir("none", inout names))
+        show(fs.read_dir("dang", inout names))
+        show(fs.read_dir("a.txt/b", inout names))
+        show(fs.read_dir("a.txt", inout names))
+        show(fs.read_dir("lf", inout names))
+        show(fs.read_dir("", inout names))
+        show(fs.read_dir("dir\0x", inout names))
+        list(names)"#,
+    );
+    check_all(
+        &src,
+        sample_tree,
+        "err not found\nerr not found\nerr not found\nerr not a directory\nerr not a directory\nerr invalid path\nerr invalid path\nz|\n",
+    );
+    if permissions_are_ignored() {
+        return;
+    }
+    check_all(
+        &names_program("show(fs.read_dir(\"dir\", inout names))\nlist(names)"),
+        |dir| {
+            sample_tree(dir);
+            set_mode(&dir.join("dir"), 0o000);
+        },
+        "err permission denied\n\n",
+    );
+}
+
+/// macOS ไม่ยอมสร้างชื่อแบบนี้
+#[test]
+#[cfg(target_os = "linux")]
+fn read_dir_rejects_names_that_are_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    check_all(
+        &names_program(
+            "names.push(\"z\")\nshow(fs.read_dir(\"d\", inout names))\nio.println(names.len())\nlist(names)",
+        ),
+        |dir| {
+            let d = dir.join("d");
+            must(std::fs::create_dir(&d), "mkdir");
+            for i in 0..20 {
+                must(std::fs::write(d.join(format!("f{i}")), ""), "write");
+            }
+            let bad = std::ffi::OsStr::from_bytes(b"bad\xff");
+            must(std::fs::write(d.join(bad), ""), "write");
+        },
+        "err invalid utf-8\n1\nz|\n",
+    );
+}
+
+#[test]
+fn read_dir_handles_ten_thousand_files() {
+    let src = names_program(
+        r#"
+        show(fs.read_dir("d", inout names))
+        var sorted bool = true
+        for var i usize = 0; i < names.len(); i += 1 {
+            match names.get(i) {
+                Ok(n) { if n != arena_str("f", 10000 + i) { sorted = false } }
+                Err(_) { sorted = false }
+            }
+        }
+        io.println(names.len(), " ", sorted)"#,
+    );
+    check_all(
+        &src,
+        |dir| {
+            must(std::fs::create_dir(dir.join("d")), "mkdir");
+            for i in (10_000..20_000).rev() {
+                must(std::fs::write(dir.join(format!("d/f{i}")), ""), "write");
+            }
+        },
+        "ok 10000\n10000 true\n",
+    );
+}
+
+#[test]
+fn read_dir_stops_when_the_arena_is_full() {
+    let dir = TempDir::new();
+    must(
+        std::fs::create_dir_all(dir.0.join("d/a_name_longer_than_the_arena")),
+        "mkdir",
+    );
+    dir.write(
+        "main.vex",
+        names_program("show(fs.read_dir(\"d\", inout names))").replace("1MB", "8"),
+    );
+    let line = text(&read(&dir.0, "main.vex"))
+        .lines()
+        .position(|l| l.contains("read_dir"))
+        .map_or(0, |i| i + 1);
+    let mut outs = vec![dir.vex(&["run", "--lang=en", "main.vex"])];
+    for release in [false, true] {
+        let mut args = vec!["build", "--lang=en", "main.vex", "-o", "main.bin"];
+        if release {
+            args.push("--release");
+        }
+        let built = dir.vex(&args);
+        assert!(built.status.success(), "{}", text(&built.stderr));
+        outs.push(run(Command::new(dir.0.join("main.bin")).current_dir(&dir.0)));
+    }
+    for out in outs {
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("E0910") && err.contains("arena capacity exceeded"),
+            "{err}"
+        );
+        assert!(err.contains(&format!("main.vex:{line}:")), "{err}");
+    }
+}
+
+#[test]
+fn names_must_be_a_mutable_vec_of_str() {
+    let call = "show(fs.read_dir(\"d\", inout v))";
+    let with = |decl: &str| names_program(&format!("{decl}\n{call}"));
+    check_rejected(
+        &with("var v Vec[u8] = collections.vec_new(1)"),
+        "E0202",
+        "`Vec[str]`",
+    );
+    check_rejected(&with("var v []str = arena_alloc(1)"), "E0202", "`Vec[str]`");
+    check_rejected(
+        &with("var w Vec[str] = collections.vec_new(1)\nv := w"),
+        "E0205",
+        "`v`",
+    );
+    check_rejected(
+        &names_program("show(fs.read_dir(\"d\", names))"),
+        "E0204",
+        "`inout`",
+    );
+    check_rejected(
+        "package main\nuse std/fs\nfunc f(v Vec[str]) bool {\n @arena(64) {\n return fs.read_dir(\"d\", inout v).is_ok\n }\n}\nfunc main() {}\n",
+        "E0205",
+        "`v`",
+    );
+    check_rejected(
+        &names_program(call).replace(
+            "    @arena(1MB) {\n        var names Vec[str] = collections.vec_new(1)",
+            "    var v Vec[str] = collections.vec_new(1)\n    if true {",
+        ),
+        "E0202",
+        "`fs.read_dir(...)` can only be called inside an `@arena",
+    );
+}
+
+/// `fs.read_dir` เขียน `names` จึงต้องได้ error รหัสเดียวกับ `names.push(..)` ในทุกที่
+#[test]
+fn read_dir_follows_the_rules_of_push() {
+    let codes = |write: &str, program: &str| {
+        let dir = TempDir::new();
+        dir.write("main.vex", program.replace("WRITE", write));
+        let out = dir.vex(&["check", "--lang=en", "main.vex"]);
+        assert_eq!(out.status.code(), Some(1), "accepted:\n{write}\n{program}");
+        text(&out.stderr)
+            .lines()
+            .filter_map(|l| l.strip_prefix("error[").and_then(|l| l.get(..5)))
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let head = "package main
+use std/collections
+use std/fs
+use std/io
+type H struct {
+    v Vec[str]
+}
+type E enum {
+    None
+    M(H)
+}
+func count(names Vec[str]) usize { return names.len() }
+";
+    for body in [
+        // task อ่านอยู่
+        "func main() {
+    @arena(1024) {
+        var names Vec[str] = collections.vec_new(1)
+        @scope {
+            t := spawn count(names)
+            WRITE
+            io.println(t.join())
+        }
+    }
+}
+",
+        // ผู้เรียกเป็นเจ้าของ
+        "func fill(inout names Vec[str]) {
+    @arena(1024) {
+        WRITE
+    }
+}
+func main() {}
+",
+        "func main() {
+    var names Vec[str] = collections.vec_new(1)
+    @arena(1024) {
+        WRITE
+    }
+}
+",
+        // ย้ายไปแล้ว
+        "func main() {
+    @arena(1024) {
+        var names Vec[str] = collections.vec_new(1)
+        var other = names
+        WRITE
+        io.println(other.len())
+    }
+}
+",
+    ] {
+        let program = format!("{head}{body}");
+        assert_eq!(
+            codes(
+                "match fs.read_dir(\"d\", inout names) { Ok(_) {} Err(_) {} }",
+                &program
+            ),
+            codes("names.push(arena_str(\"x\"))", &program),
+            "{body}"
+        );
+    }
+    let program = format!(
+        "{head}func main() {{
+    @arena(1024) {{
+        var e E = E.M(H {{ v: collections.vec_new(1) }})
+        match e {{
+            M(h) {{ WRITE }}
+            None {{ }}
+        }}
+    }}
+}}
+"
+    );
+    assert_eq!(
+        codes(
+            "match fs.read_dir(\"d\", inout h.v) { Ok(_) {} Err(_) {} }",
+            &program
+        ),
+        codes("h.v.push(arena_str(\"x\"))", &program),
+    );
+}
+
+#[test]
+fn names_from_a_zeroed_arena_are_secret() {
+    let show = "match names.get(0) { Ok(n) { _ = dbg(n) } Err(_) {} }";
+    let src = names_program(&format!("show(fs.read_dir(\"d\", inout names))\n{show}"));
+    let dir = TempDir::new();
+    dir.write("main.vex", &src);
+    let out = dir.vex(&["check", "--lang=en", "main.vex"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    check_rejected(
+        &src.replace("@arena(1MB)", "@arena(1MB, zero_on_free)"),
+        "E0221",
+        "zero_on_free",
+    );
+}

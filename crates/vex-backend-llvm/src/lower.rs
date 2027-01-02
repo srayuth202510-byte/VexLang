@@ -354,6 +354,7 @@ declare zeroext i8 @__vex_fs_rename(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_read_file(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_write_file(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_append_file(ptr, i64, ptr, i64, ptr)\n\
+declare zeroext i8 @__vex_fs_read_dir(ptr, ptr, i64, ptr, ptr, i64, i32, i32, ptr)\n\
 declare ptr @__vex_vec_new(i64, i64, i64)\n\
 declare zeroext i8 @__vex_vec_grow(ptr)\n\
 declare zeroext i8 @__vex_vec_append_text(ptr, ptr, i64)\n\
@@ -3816,6 +3817,43 @@ impl FnEmitter<'_, '_> {
                 let r = self.fresh();
                 let _ = writeln!(self.body, "  {r} = call i64 @__vex_clock_now_ms()");
                 Ok(LlvmVal::Scalar { ty: "i64", name: r })
+            }
+            StdOp::FsReadDir => {
+                let rid = result_id.ok_or_else(|| {
+                    backend_err(span, "missing ResultId for fs.read_dir", "ขาด ResultId")
+                })?;
+                let res = self.result_def(rid, span)?.clone();
+                let (_, arena) = self.scalar(args[0], span)?;
+                let (p, l) = self.pair(args[1], span)?;
+                let (_, names) = self.scalar(args[2], span)?;
+                let file = self.mod_emit.intern_rodata(span.file.as_bytes());
+                let base = self.alloc_raw(res.size, res.align);
+                let payload = self.gep_offset(&base, res.payload_offset);
+                let tag = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {tag} = call zeroext i8 @__vex_fs_read_dir(ptr {arena}, ptr {p}, i64 {l}, ptr {names}, ptr {file}, i64 {}, i32 {}, i32 {}, ptr {payload})",
+                    span.file.len(),
+                    span.line,
+                    span.col
+                );
+                for (code, en, th) in [
+                    (
+                        2,
+                        "arena capacity exceeded",
+                        "ขนาดหน่วยความจำใน @arena ไม่เพียงพอ",
+                    ),
+                    (3, "out of memory", "หน่วยความจำไม่พอ"),
+                ] {
+                    let failed = self.fresh();
+                    let _ = writeln!(self.body, "  {failed} = icmp eq i8 {tag}, {code}");
+                    self.emit_check_i1(&failed, en, th, span);
+                }
+                let _ = writeln!(self.body, "  store i8 {tag}, ptr {base}, align 1");
+                Ok(LlvmVal::Scalar {
+                    ty: "ptr",
+                    name: base,
+                })
             }
             StdOp::FsExists => self.lower_fs_call("__vex_fs_exists", args, result_id, span),
             StdOp::FsIsDir => self.lower_fs_call("__vex_fs_is_dir", args, result_id, span),

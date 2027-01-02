@@ -3778,8 +3778,12 @@ impl<'m> FnLowerer<'m> {
                 },
                 Some((IrType::Bool, IrType::Str)),
             ),
-            ("fs", "read_file") => (
-                StdOp::FsReadFile,
+            ("fs", "read_file" | "read_dir") => (
+                if func == "read_dir" {
+                    StdOp::FsReadDir
+                } else {
+                    StdOp::FsReadFile
+                },
                 Type::Result {
                     ok: Box::new(Type::Usize),
                     err: Box::new(Type::Str),
@@ -3801,7 +3805,7 @@ impl<'m> FnLowerer<'m> {
         };
         let mut arg_vals = Vec::with_capacity(args.len() + 1);
         let mut vecs = Vec::new();
-        if op == StdOp::TextFromUtf8 {
+        if matches!(op, StdOp::TextFromUtf8 | StdOp::FsReadDir) {
             arg_vals.push(*self.arena_handles.last()?);
         }
         for a in args {
@@ -3816,7 +3820,8 @@ impl<'m> FnLowerer<'m> {
                     _ => None,
                 });
             let (v, sema_ty, ty) = self.lower_moving(&a.expr, want.as_ref())?;
-            if matches!(sema_ty, Type::Vec(_)) {
+            // `read_dir` แก้ `Vec` เอง จึงต้องได้ตัวมัน ไม่ใช่ไบต์ข้างใน
+            if op != StdOp::FsReadDir && matches!(sema_ty, Type::Vec(_)) {
                 vecs.push((arg_vals.len(), &a.expr, sema_ty));
             }
             if let StdOp::FsWriteFile { text, .. } = &mut op

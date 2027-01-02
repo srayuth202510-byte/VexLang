@@ -2497,12 +2497,23 @@ impl OwnershipVerifier {
                     self.consume_temporary(&arg.expr);
                 }
                 self.touch_opaque_args(args, None);
-                // std เขียนเฉพาะข้อมูลลงพารามิเตอร์ `inout` ไม่เก็บอาร์กิวเมนต์อื่นไว้ในนั้น
+                // std ไม่เก็บอาร์กิวเมนต์อื่นไว้ในพารามิเตอร์ `inout`
                 // จึงไม่ต้องตรวจว่ามีอะไรหลุดออกทางนี้แบบฟังก์ชันของผู้ใช้
                 if args.iter().any(|a| a.mode == ParamMode::Inout)
                     && let ExprKind::Ident(module) = &base.kind
                 {
                     self.check_call_exclusivity(&format!("{module}.{name}"), args, is_spawned);
+                }
+                // แต่ `read_dir` ใส่ชื่อที่จองใน `@arena` ชั้นในสุด เหมือน `names.push(arena_str(..))` (`D-059`)
+                if self.std_module_alias(base) == Some("fs")
+                    && name == "read_dir"
+                    && let Some(names) = args.get(1).map(|a| &a.expr)
+                    && let Some(root) = Self::extract_place_path(names).map(|p| p.root)
+                {
+                    self.note_rebind(names);
+                    let text = self.allocation(callee, Some(Type::Str));
+                    let tainted = self.region_stack.last().is_some_and(|r| r.zero_on_free);
+                    self.store_in_container(names, &root, &text, tainted, &callee.span);
                 }
                 return;
             }
@@ -2780,46 +2791,8 @@ impl OwnershipVerifier {
             if matches!(name.as_str(), "Insert" | "push" | "insert")
                 && let Some(root) = Self::extract_place_path(base).map(|p| p.root)
             {
-                let target_reach = self.write_reach(base);
                 let values = self.args_sources(args);
-                let escaped =
-                    self.check_ref_store(&root, values.escaping(target_reach), &callee.span);
-                self.diagnostics.extend(escaped);
-                if let Some(region) = self.escaping_region(&values, target_reach) {
-                    self.emit_with_edit(
-                            "E0209",
-                            "arena_escape",
-                            callee.span.clone(),
-                            format!(
-                                "value allocated in `@arena`{region} cannot be inserted into outer container `{root}`"
-                            ),
-                            format!(
-                                "ห้ามแทรกค่าที่จองใน `@arena`{region} ลงใน container `{root}` ที่อยู่ขอบเขตชั้นนอก"
-                            ),
-                            SuggestedEdit {
-                                span: callee.span.clone(),
-                                replacement: format!("/* move @arena outside `{root}` */"),
-                                description:
-                                    "ย้าย `@arena` ออกไปยังขอบเขตชั้นนอก หรือคัดลอกเป็นค่า Copy scalar ก่อนเรียก `Insert`"
-                                        .to_string(),
-                            },
-                        );
-                }
-                if any_arg_zero_tainted {
-                    self.taint_stored_memory(&root);
-                }
-                let memory = self
-                    .target_memory(base)
-                    .map(|b| self.raw_sources(b).memory(false));
-                if let Some(memory) = &memory {
-                    self.check_param_store(memory, &values, &callee.span);
-                }
-                self.store_sources(
-                    Some(&root),
-                    memory.as_ref(),
-                    &values.nested(1),
-                    any_arg_zero_tainted,
-                );
+                self.store_in_container(base, &root, &values, any_arg_zero_tainted, &callee.span);
             }
             return;
         }
@@ -3338,7 +3311,9 @@ impl OwnershipVerifier {
                 Some(str_result(Type::Bool))
             }
             ("fs", "rename") => Some(str_result(Type::Void)),
-            ("fs", "read_file" | "write_file" | "append_file") => Some(str_result(Type::Usize)),
+            ("fs", "read_file" | "read_dir" | "write_file" | "append_file") => {
+                Some(str_result(Type::Usize))
+            }
             _ => None,
         }
     }
@@ -4285,6 +4260,55 @@ impl OwnershipVerifier {
                 .map_or_else(Sources::unknown, |(sources, _)| sources.clone()),
             _ => Sources::default(),
         }
+    }
+
+    /// ใส่ `values` ลงใน container ที่ `base` ซึ่งมีตัวแปรต้นทางคือ `root`: ตรวจอายุ แล้วจำไว้ว่าอ่านเจอได้จากที่ใด
+    fn store_in_container(
+        &mut self,
+        base: &Expr,
+        root: &str,
+        values: &Sources,
+        tainted: bool,
+        span: &Span,
+    ) {
+        let target_reach = self.write_reach(base);
+        let escaped = self.check_ref_store(root, values.escaping(target_reach), span);
+        self.diagnostics.extend(escaped);
+        if let Some(region) = self.escaping_region(values, target_reach) {
+            self.emit_with_edit(
+                            "E0209",
+                            "arena_escape",
+                            span.clone(),
+                            format!(
+                                "value allocated in `@arena`{region} cannot be inserted into outer container `{root}`"
+                            ),
+                            format!(
+                                "ห้ามแทรกค่าที่จองใน `@arena`{region} ลงใน container `{root}` ที่อยู่ขอบเขตชั้นนอก"
+                            ),
+                            SuggestedEdit {
+                                span: span.clone(),
+                                replacement: format!("/* move @arena outside `{root}` */"),
+                                description:
+                                    "ย้าย `@arena` ออกไปยังขอบเขตชั้นนอก หรือคัดลอกเป็นค่า Copy scalar ก่อนเรียก `Insert`"
+                                        .to_string(),
+                            },
+                        );
+        }
+        if tainted {
+            self.taint_stored_memory(root);
+        }
+        let memory = self
+            .target_memory(base)
+            .map(|b| self.raw_sources(b).memory(false));
+        if let Some(memory) = &memory {
+            self.check_param_store(memory, values, span);
+        }
+        self.store_sources(
+            Some(root),
+            memory.as_ref(),
+            &values.clone().nested(1),
+            tainted,
+        );
     }
 
     /// คำนวณที่มา (`Sources`) ของผลลัพธ์จากจุดเรียก built-in, std และฟังก์ชันผู้ใช้

@@ -951,6 +951,18 @@ const SYSTEM: &[Case] = &[
         match fs.is_dir("") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }"#,
     ),
     case(
+        "directory_list",
+        &["fs_read_dir"],
+        r#"
+        var names Vec[str] = collections.vec_new(1)
+        _ = fs.create_dir("list")
+        _ = fs.write_file("list/b", "")
+        _ = fs.write_file("list/a", "")
+        match fs.read_dir("list", inout names) { Ok(v) { io.println(v) } Err(e) { io.println(e) } }
+        match names.get(0) { Ok(v) { io.println(v) } Err(e) { io.println(e) } }
+        match fs.read_dir("none", inout names) { Ok(v) { io.println(v) } Err(e) { io.println(e) } }"#,
+    ),
+    case(
         "file_rename",
         &["fs_rename"],
         r#"

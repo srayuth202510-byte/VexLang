@@ -385,6 +385,17 @@ unsafe extern "C" {
         data_len: u64,
         out: *mut u8,
     ) -> u8;
+    pub(crate) fn __vex_fs_read_dir(
+        arena: *mut u8,
+        path: *const u8,
+        path_len: u64,
+        names: *mut u8,
+        file: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+        out: *mut u8,
+    ) -> u8;
     pub(crate) fn __vex_vec_new(cap: u64, size: u64, align: u64) -> *mut u8;
     pub(crate) fn __vex_vec_push(vec: *mut u8, val: *const u8) -> u8;
     pub(crate) fn __vex_vec_append_text(vec: *mut u8, parts: *const [u64; 3], count: u64) -> u8;

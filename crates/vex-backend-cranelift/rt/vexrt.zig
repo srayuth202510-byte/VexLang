@@ -17,6 +17,11 @@ extern fn unlink(path: [*:0]const u8) c_int;
 extern fn rmdir(path: [*:0]const u8) c_int;
 extern fn rename(from: [*:0]const u8, to: [*:0]const u8) c_int;
 extern fn readlink(path: [*:0]const u8, buf: [*]u8, len: usize) isize;
+extern fn closedir(dir: *std.c.DIR) c_int;
+// บน macOS รุ่น x86_64 ชื่อเดิมของสองตัวนี้คืน `dirent` แบบเก่า
+const inode64 = if (is_mac and builtin.cpu.arch == .x86_64) "$INODE64" else "";
+const opendir = @extern(*const fn ([*:0]const u8) callconv(.c) ?*std.c.DIR, .{ .name = "opendir" ++ inode64 });
+const readdir = @extern(*const fn (*std.c.DIR) callconv(.c) ?*std.c.dirent, .{ .name = "readdir" ++ inode64 });
 extern fn exit(code: c_int) noreturn;
 extern fn getentropy(out: *anyopaque, len: usize) c_int;
 extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
@@ -2003,6 +2008,61 @@ fn storeFile(path_p: ?[*]const u8, path_l: u64, data_p: ?[*]const u8, data_l: u6
     if (close(fd) != 0 and !interrupted()) return out.fail();
     out.* = .{ .count = data.len };
     return 0;
+}
+
+/// 0 = `Ok`, 1 = `Err`, 2 = arena เต็ม, 3 = หน่วยความจำไม่พอ; `names` ยาวขึ้นเฉพาะเมื่อ `Ok`
+export fn __vex_fs_read_dir(
+    arena: ?*Bump,
+    path_p: ?[*]const u8,
+    path_l: u64,
+    names: ?*Vec,
+    file: ?[*]const u8,
+    file_len: u64,
+    line: u32,
+    col: u32,
+    out: *FsResult,
+) u8 {
+    var cpath: CPath = undefined;
+    const path = cpath.set(path_p, path_l) orelse return out.err("invalid path");
+    const dir = opendir(path) orelse return switch (lastError()) {
+        .NOTDIR => if (present(path)) out.err("not a directory") else out.err("not found"),
+        else => |code| out.failWith(code),
+    };
+    defer _ = closedir(dir);
+    // `Vec` ที่ยังไม่ถูกสร้างไม่รับสมาชิก เหมือน `push`
+    const v = names orelse {
+        out.* = .{ .count = 0 };
+        return 0;
+    };
+    std.debug.assert(v.size == @sizeOf(Str));
+    const before = v.len;
+    const tag = listNames(arena, dir, v, .{ .file = view(file, file_len), .line = line, .col = col }, out);
+    if (tag != 0) {
+        v.len = before;
+        return tag;
+    }
+    const items = @as([*]Str, @ptrCast(@alignCast(v.data)))[before..v.len];
+    std.mem.sortUnstable(Str, items, {}, struct {
+        fn less(_: void, a: Str, b: Str) bool {
+            return std.mem.lessThan(u8, a.get(), b.get());
+        }
+    }.less);
+    out.* = .{ .count = items.len };
+    return 0;
+}
+
+fn listNames(arena: ?*Bump, dir: *std.c.DIR, v: *Vec, at: Origin, out: *FsResult) u8 {
+    while (true) {
+        // `null` แปลว่าจบหรือล้มก็ได้ ต่างกันที่ `errno`
+        errno().* = 0;
+        const entry = readdir(dir) orelse return if (errno().* == 0) 0 else out.fail();
+        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry.name)));
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        if (!std.unicode.utf8ValidateSlice(name)) return out.err("invalid utf-8");
+        const copy = __vex_arena_copy_str(arena, name.ptr, name.len, at.file.ptr, at.file.len, at.line, at.col) orelse return 2;
+        const item: Str = .{ .ptr = copy, .len = name.len };
+        if (__vex_vec_push(v, std.mem.asBytes(&item)) != 0) return 3;
+    }
 }
 
 // --- Phase 4 Structured Concurrency M1 (`@scope`, `spawn`, `Task[T]`, `D-041`) ---

@@ -884,3 +884,48 @@ fn concurrency_scope_and_task_join_lifetimes() {
         );
     }
 }
+
+/// `fs.read_dir` เก็บชื่อที่จองใน `@arena` ลงใน `names` จึงต้องใช้กฎเดียวกับ `names.push(arena_str(..))` (`D-059`)
+#[test]
+fn read_dir_stores_arena_text() {
+    const LIST: &str = "match fs.read_dir(s, inout %N) {\n Ok(_) { }\n Err(_) { }\n }";
+    let mut failures = Vec::new();
+    let program = |body: &str, path: &str| {
+        SPECIAL
+            .replace("use std/text", "use std/fs\nuse std/text")
+            .replace("%BODY", body)
+            .replace("%X", path)
+    };
+    let local = "var t Vec[str] = collections.vec_new(1)\n";
+    let field = "var t = V { v: collections.vec_new(1) }\n";
+    let get = |names: &str, exit: &str| {
+        format!("match {names}.get(0) {{\n Ok(q) {{ {exit} }}\n Err(e) {{ }}\n }}")
+    };
+    for (setup, names, exit, escapes) in [
+        // ที่เก็บอยู่ชั้นนอก
+        ("", "c", String::new(), true),
+        ("", "v.v", String::new(), true),
+        // ที่เก็บอยู่ชั้นเดียวกัน แต่ชื่อหลุดออกไปทีหลัง
+        (local, "t", get("t", "ov = q"), true),
+        (field, "t.v", get("t.v", "ov = q"), true),
+        (local, "t", get("t", "o[0] = q"), true),
+        (local, "t", get("t", "c.push(q)"), true),
+        (local, "t", "c = t".to_string(), true),
+        // คู่ที่ปลอดภัย
+        (local, "t", String::new(), false),
+        (field, "t.v", String::new(), false),
+        (local, "t", get("t", "x := q.len\n _ = x"), false),
+        (local, "t", get("t", "t.push(q)"), false),
+        (local, "t", "ov = \"lit\"".to_string(), false),
+    ] {
+        // อายุของ path ไม่เกี่ยว เพราะไม่ได้ถูกเก็บ
+        for path in ["arena_str(\"in\")", "\"lit\""] {
+            let body = format!("{setup}{}\n {exit}", LIST.replace("%N", names));
+            let got = codes(&program(&body, path));
+            if escapes != is_escape(&got) || !escapes && !got.is_empty() {
+                failures.push(format!("s := {path}: {body}: {got:?}"));
+            }
+        }
+    }
+    assert_none(&failures);
+}
