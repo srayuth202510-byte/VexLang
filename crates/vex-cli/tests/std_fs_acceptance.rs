@@ -1340,3 +1340,40 @@ fn names_from_a_zeroed_arena_are_secret() {
         "zero_on_free",
     );
 }
+
+/// path ที่ยาวที่สุดที่ระบบรับไม่เหลือที่ให้ต่อ `/` ตอนถามว่าเป็นโฟลเดอร์หรือไม่
+#[test]
+#[cfg(target_os = "linux")]
+fn longest_path_gives_the_same_answers() {
+    let long = |name: &str| format!("{}{name}", "./".repeat((4095 - name.len()) / 2));
+    let (dir, file, missing) = (long("dir"), long("a.b"), long("gon"));
+    assert_eq!(dir.len(), 4095);
+    let calls = [
+        format!("exists(\"{dir}\")"),
+        format!("is_dir(\"{dir}\")"),
+        format!("is_dir(\"{file}\")"),
+        format!("is_dir(\"{missing}\")"),
+        format!("create_dir(\"{dir}\")"),
+        format!("create_dir(\"{file}\")"),
+        format!("remove_file(\"{dir}\")"),
+        format!("rename(\"{dir}\", \"{file}\")"),
+        format!("is_dir(\"{}\")", "a".repeat(300)),
+    ];
+    let expected = "ok true\nok true\nok false\nok false\nok false\nerr already exists\nerr is a directory\nerr not a directory\nerr invalid path\n";
+    let setup = |root: &Path| {
+        must(std::fs::create_dir(root.join("dir")), "mkdir");
+        must(std::fs::write(root.join("a.b"), "a"), "write");
+    };
+    check_all(&path_program(&calls), setup, expected);
+    if permissions_are_ignored() {
+        return;
+    }
+    check_all(
+        &path_program(&calls[1..2]),
+        |root| {
+            setup(root);
+            set_mode(&root.join("dir"), 0o000);
+        },
+        "ok true\n",
+    );
+}

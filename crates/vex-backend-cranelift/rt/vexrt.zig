@@ -1858,7 +1858,14 @@ fn isDir(path: [*:0]const u8) bool {
     var buf: [@sizeOf(CPath) + 1]u8 = undefined;
     @memcpy(buf[0..name.len], name);
     buf[name.len..][0..2].* = .{ '/', 0 };
-    return access(buf[0 .. name.len + 1 :0], 0) == 0;
+    if (access(buf[0 .. name.len + 1 :0], 0) == 0) return true;
+    if (lastError() != .NAMETOOLONG) return false;
+    // path ยาวสุดที่ระบบรับไม่เหลือที่ให้ `/` จึงเปิดดูแทน; บน Linux `O_PATH` ไม่ต้องมีสิทธิ์อ่านเช่นกัน
+    var flags: std.c.O = .{ .DIRECTORY = true, .CLOEXEC = true };
+    if (@hasField(std.c.O, "PATH")) flags.PATH = true;
+    const fd = openFile(path, flags) orelse return false;
+    _ = close(fd);
+    return true;
 }
 
 /// มี path นี้จริง รวม symlink ที่ปลายทางหาย; ใช้แยกว่า `ENOTDIR` มาจากตัว path เองหรือมีไฟล์อยู่กลางทาง
