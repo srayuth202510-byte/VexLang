@@ -190,6 +190,13 @@ struct MatchSource {
     scope_depth: usize,
 }
 
+/// container ที่ส่วนหน้าของนิพจน์ถือไว้ พร้อมนิพจน์เดิมสำหรับเทียบช่วงของ slice
+#[derive(Debug, Clone)]
+struct HeldPlace {
+    source: MatchSource,
+    expr: Expr,
+}
+
 impl OwnVar {
     /// รวมที่มาของผลลัพธ์ `join` จากอีกเส้นทางหนึ่ง; เส้นทางที่ไม่รู้ที่มาทำให้ผลรวมไม่รู้ด้วย
     fn absorb_task_meta(&mut self, other: &Self) -> bool {
@@ -248,6 +255,7 @@ pub(crate) fn verify_ownership(mut checked: TypeCheckedAst) -> Result<TypedAst, 
         block_values: BTreeMap::new(),
         match_sources: Vec::new(),
         held_places: Vec::new(),
+        assigned_owners: Vec::new(),
         params: BTreeMap::new(),
         is_dev: checked.program.profile() == BuildProfile::Dev,
         ensures: Vec::new(),
@@ -316,7 +324,9 @@ pub(crate) struct OwnershipVerifier {
     block_values: BTreeMap<(usize, usize), (Sources, bool)>,
     match_sources: Vec<MatchSource>,
     /// container ที่ส่วนหน้าของนิพจน์ (receiver, อาร์กิวเมนต์, ฟิลด์ของ literal) ถือไว้ระหว่างคำนวณส่วนหลัง (`BUG-071`)
-    held_places: Vec<MatchSource>,
+    held_places: Vec<HeldPlace>,
+    /// ตัวแปรหรือ struct ที่ `=` จะเขียนฟิลด์ของมันหลังคำนวณค่าเสร็จ จึงห้ามย้ายระหว่างนั้น (`BUG-072`)
+    assigned_owners: Vec<MatchSource>,
     params: BTreeMap<String, ParamInfo>,
     is_dev: bool,
     /// เงื่อนไข `ensures` ของฟังก์ชันปัจจุบัน ซึ่ง `?` ต้องตรวจด้วย (ว่างเสมอใน `--release`)
@@ -447,6 +457,7 @@ impl OwnershipVerifier {
         self.block_values.clear();
         self.match_sources.clear();
         self.held_places.clear();
+        self.assigned_owners.clear();
         self.params.clear();
         self.ensures.clear();
         self.races.start_function();
@@ -580,7 +591,7 @@ impl OwnershipVerifier {
                     self.consume_into_binding("_", value);
                     return false;
                 }
-                self.check_place_unchanged(target, span);
+                self.check_place_unchanged(target, span, false);
                 if let ExprKind::Ident(name) = &target.kind {
                     // ตรวจ RHS ก่อนเสมอเพื่อให้ `x = use(x)` หลัง `move` ยังถูกจับ E0208
                     self.check_expr(value);
@@ -632,6 +643,8 @@ impl OwnershipVerifier {
                     .replace((target.span.byte_start, target.span.byte_end));
                 self.check_place_read(target);
                 self.races.assign_target = outer_target;
+                let owners = self.assigned_owners.len();
+                self.assigned_owners.extend(self.owner_of_field(target));
                 match &value.kind {
                     // ตำแหน่งของ `op=` ถูกหาครั้งเดียวและตรวจไปแล้วข้างบน (`D-038`)
                     ExprKind::Binary { rhs, .. } if *compound => self.check_expr(rhs),
@@ -658,6 +671,7 @@ impl OwnershipVerifier {
                 } else {
                     self.consume_owned(value);
                 }
+                self.assigned_owners.truncate(owners);
                 self.check_assign_race(target, span);
                 self.touch_assign(target, value, span);
                 let root = Self::extract_place_path(target).map(|p| p.root);
@@ -988,7 +1002,7 @@ impl OwnershipVerifier {
                     self.emit_move_out_of_match_payload(name, &expr.span);
                     return;
                 }
-                self.check_place_unchanged(expr, &expr.span);
+                self.check_place_unchanged(expr, &expr.span, true);
                 self.check_place_race(expr);
                 // จับการโอนตัวแปรเดียวกันซ้ำในนิพจน์เดียว เช่น `Pair { a: v, b: v }`
                 self.check_var_live(name, &expr.span);
@@ -1011,7 +1025,7 @@ impl OwnershipVerifier {
                     self.emit_move_out_of_match_payload(&root, &expr.span);
                     return;
                 }
-                self.check_place_unchanged(expr, &expr.span);
+                self.check_place_unchanged(expr, &expr.span, true);
                 let Some(root) = self.movable_field_root(expr).map(str::to_string) else {
                     self.emit_partial_move(expr);
                     return;
@@ -1602,6 +1616,19 @@ impl OwnershipVerifier {
         )
     }
 
+    /// เจ้าของของฟิลด์ `target` เมื่อฟิลด์นั้นถือ container ซึ่ง `=` ต้องคืนค่าเดิมก่อนเขียน
+    fn owner_of_field(&self, target: &Expr) -> Option<MatchSource> {
+        let ExprKind::Field { base, .. } = &target.kind else {
+            return None;
+        };
+        if !self.expr_owns_container(target) {
+            return None;
+        }
+        let path = Self::extract_place_path(base)?;
+        let scope_depth = self.lookup_var(&path.root)?.declared_scope_depth;
+        Some(MatchSource { path, scope_depth })
+    }
+
     /// จำว่า container ใน `expr` ถูกถือไว้แล้ว ส่วนหลังของนิพจน์เดียวกันจึงห้ามย้ายหรือแทนที่ (`BUG-071`)
     ///
     /// ผู้เรียกต้องตัด `held_places` กลับเท่าเดิมเมื่อจบนิพจน์ แก้ด้วย `push`/`pop` ยังได้เพราะหัวของ container ไม่ย้าย
@@ -1635,27 +1662,63 @@ impl OwnershipVerifier {
                     .infer_expr_type(expr)
                     .is_some_and(|t| self.type_is_owned_or_task(&t))
                 {
-                    self.held_places.push(MatchSource { path, scope_depth });
+                    self.held_places.push(HeldPlace {
+                        source: MatchSource { path, scope_depth },
+                        expr: expr.clone(),
+                    });
                 }
             }
         }
     }
 
     /// ห้ามแก้หรือย้าย container ที่แขนของ `match` (`D-028` ข้อ 6) หรือส่วนหน้าของนิพจน์เดียวกัน (`BUG-071`) ยังใช้อยู่
-    fn check_place_unchanged(&mut self, place: &Expr, span: &Span) {
+    fn check_place_unchanged(&mut self, place: &Expr, span: &Span, moves: bool) {
         let Some(path) = Self::extract_place_path(place) else {
             return;
         };
         let Some(depth) = self.lookup_var(&path.root).map(|v| v.declared_scope_depth) else {
             return;
         };
-        let in_use = |places: &[MatchSource]| {
-            places
-                .iter()
-                .any(|s| s.scope_depth == depth && s.path.overlaps(&path))
-        };
+        let is_same = |s: &MatchSource| s.scope_depth == depth && s.path.overlaps(&path);
         let name = path.display();
-        if in_use(&self.held_places) {
+        if moves
+            && let Some(owner) = self.assigned_owners.iter().find(|s| {
+                // ย้ายเฉพาะฟิลด์ เช่น `s.v = f(move s.v)` ยังเหลือ `s` ให้เขียน
+                is_same(s) && path.fields.len() <= s.path.fields.len()
+            })
+        {
+            let owner = owner.path.display();
+            self.emit_with_edit(
+                "E0208",
+                "use_after_move",
+                span.clone(),
+                format!("cannot move `{name}` here: this assignment stores into a field of `{owner}` afterwards"),
+                format!("ห้ามย้าย `{name}` ตรงนี้ เพราะคำสั่งนี้จะเขียนลงฟิลด์ของ `{owner}` หลังคำนวณค่าเสร็จ"),
+                SuggestedEdit {
+                    span: span.clone(),
+                    replacement: name.clone(),
+                    description: format!("เก็บผลลัพธ์ในตัวแปรใหม่ แล้วสร้าง `{owner}` ใหม่ทั้งตัว"),
+                },
+            );
+            return;
+        }
+        let held: Vec<Expr> = self
+            .held_places
+            .iter()
+            .filter(|h| is_same(&h.source))
+            .map(|h| h.expr.clone())
+            .collect();
+        // แก้ตัวเลขหรือข้อความข้าง container ไม่ทำให้ container ถูกคืน
+        let reaches = !held.is_empty()
+            && self
+                .infer_expr_type(place)
+                .is_none_or(|t| t.reaches_container(&self.structs, &self.enums));
+        if reaches
+            && held.iter().any(|h| {
+                let region = (h.span.byte_start, span.byte_end);
+                moves || self.compare_places(h, place, region).is_err()
+            })
+        {
             self.emit_with_edit(
                 "E0204",
                 "exclusivity_violation",
@@ -1672,7 +1735,7 @@ impl OwnershipVerifier {
             );
             return;
         }
-        if !in_use(&self.match_sources) {
+        if !self.match_sources.iter().any(is_same) {
             return;
         }
         self.emit_with_edit(
@@ -2488,7 +2551,7 @@ impl OwnershipVerifier {
                             },
                         );
                     }
-                    self.check_place_unchanged(&arg.expr, &arg.span);
+                    self.check_place_unchanged(&arg.expr, &arg.span, arg.mode == ParamMode::Move);
                     if let ExprKind::Ident(var_name) = &arg.expr.kind {
                         if self.lookup_var(var_name).is_some_and(|v| v.is_inout_param) {
                             self.emit_with_edit(
@@ -2854,7 +2917,7 @@ impl OwnershipVerifier {
             }
 
             if arg.mode != ParamMode::Let {
-                self.check_place_unchanged(&arg.expr, &arg.span);
+                self.check_place_unchanged(&arg.expr, &arg.span, arg.mode == ParamMode::Move);
             }
             if arg.mode == ParamMode::Move {
                 if let ExprKind::Ident(var_name) = &arg.expr.kind {

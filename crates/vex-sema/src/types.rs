@@ -411,6 +411,47 @@ impl Type {
         }
     }
 
+    /// ตรวจว่าผู้ที่แก้ค่าชนิดนี้ได้เข้าถึง container ได้ ไม่ว่าเป็นเจ้าของเองหรือผ่าน slice และ pointer (`BUG-071`)
+    #[must_use]
+    pub fn reaches_container(
+        &self,
+        structs: &BTreeMap<String, StructInfo>,
+        enums: &BTreeMap<String, EnumInfo>,
+    ) -> bool {
+        self.reaches_container_inner(structs, enums, &mut BTreeSet::new())
+    }
+
+    fn reaches_container_inner(
+        &self,
+        structs: &BTreeMap<String, StructInfo>,
+        enums: &BTreeMap<String, EnumInfo>,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        let mut reaches = |ty: &Self| ty.reaches_container_inner(structs, enums, visited);
+        match self {
+            Self::Slice(inner) | Self::ConstPtr(inner) | Self::MutPtr(inner) => reaches(inner),
+            Self::Result { ok, err } => reaches(ok) || reaches(err),
+            Self::Struct(name) => {
+                visited.insert(name.clone())
+                    && structs.get(name).is_none_or(|info| {
+                        info.fields
+                            .iter()
+                            .any(|f| f.ty.reaches_container_inner(structs, enums, visited))
+                    })
+            }
+            Self::Enum(name) => {
+                visited.insert(name.clone())
+                    && enums.get(name).is_none_or(|info| {
+                        info.variants
+                            .iter()
+                            .flat_map(|v| v.fields.iter())
+                            .any(|t| t.reaches_container_inner(structs, enums, visited))
+                    })
+            }
+            _ => self.owns_container(structs, enums),
+        }
+    }
+
     /// ตรวจว่าค่าชนิดนี้เป็นเจ้าของ container บน heap (`Vec`/`Map`/`SlotMap`) โดยตรงหรือซ้อนอยู่ภายใน (`D-025`)
     ///
     /// ใช้ร่วมกันทั้ง `vex-sema` (ติดตาม move) และ `vex-ir` (สร้าง drop) เพื่อให้สองชั้นตัดสินตรงกันเสมอ
