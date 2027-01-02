@@ -128,6 +128,7 @@ Ast<Unchecked> ──vex_sema::typecheck() (private)──► TypeCheckedAst (pr
 - **เงื่อนไขการซ้อนทับ (`overlap`):** สอง path ซ้อนทับกันเมื่อ path หนึ่งเป็น prefix ของอีก path หนึ่ง (เช่น `a` กับ `a.x` ซ้อนทับ; `a.x` กับ `a.y` **ไม่**ซ้อนทับ)
 - **กฎในจุดเรียกฟังก์ชันเดียว (`f(arg_1, ..., arg_k)`):**
   - ห้ามมี `inout` สองตัวที่ path ซ้อนทับกัน → **`E0204`** (`exclusivity_violation`)
+  - ส่วนหลังของนิพจน์ห้าม `move`, ส่งเป็น `inout` หรือกำหนดค่าใหม่ให้ container ที่ receiver, อาร์กิวเมนต์ หรือฟิลด์ของ literal ตัวหน้าถืออยู่ เช่น `f(v, g(move v))` → **`E0204`** (`BUG-071`); `v.push(v.pop()?)` ยังใช้ได้
   - ห้ามมี `inout` ซ้อนทับกับ `let` หรือ `move` บน path เดียวกัน → **`E0204`**
   - ห้ามมี `move` ซ้อนทับกับ `let`/`move`/`inout` บน path เดียวกัน → **`E0204`**
   - อนุญาตให้ส่ง `let` หลายตัวที่ path เดียวกันได้ (shared immutable read)

@@ -440,3 +440,10 @@
 - **การแก้ไข:** เทียบกับ `tests/data/math_reference.txt` ที่คำนวณด้วยเลขจำนวนเต็ม 260 บิต
 - **ทดสอบ:** `transcendental_math_is_within_one_ulp_and_same_in_release`
 - **ระวัง:** ใช้ผลของ Rust เป็นค่าอ้างอิงได้เฉพาะที่ IEEE 754 กำหนดทุก bit เช่น `sqrt`, `floor` ห้ามใช้กับ `sin`, `cos`, `exp`, `ln`
+
+## BUG-071 — อาร์กิวเมนต์ตัวหลังคืน container ที่ตัวหน้ายังถืออยู่
+- **อาการ:** `two(v, eat(move v))` ผ่าน `vex check` โดยไม่มี `unsafe` แต่ได้ค่าขยะ ส่วน `v.push(u8(eat(move v)))` ทำให้โปรแกรมล่ม; เป็นกับ `inout` ที่แทนที่ `v`, `Map`, `SlotMap`, struct ที่ถือ container, struct literal, enum variant และ `spawn` ด้วย
+- **สาเหตุ:** ค่าของอาร์กิวเมนต์คำนวณจากซ้ายไปขวา ตัวหน้าจึงถือที่อยู่ไว้แล้วตอนที่ตัวหลังคืนหน่วยความจำ แต่ตัวตรวจ exclusivity นับการใช้ที่ซ้อนอยู่ในอาร์กิวเมนต์เป็นการอ่านทั้งหมด และไม่ดู receiver
+- **การแก้ไข:** `hold_containers` จำ container ที่ส่วนหน้าถือไว้ใน `held_places` แล้ว `check_place_unchanged` ซึ่งทุกการย้ายและแทนที่ต้องผ่าน (จุดเดียวกับที่กัน `match`) รายงาน `E0204`
+- **ทดสอบ:** `crates/vex-cli/tests/bug071_acceptance.rs`
+- **ระวัง:** นิพจน์ชนิดใหม่ที่คำนวณหลายส่วนและรับ container ได้ต้องเรียก `hold_containers` หลังแต่ละส่วน; `f(v, g(inout v))` ถูกปฏิเสธแม้ `g` ไม่แทนที่ `v` เพราะดูเฉพาะหัวฟังก์ชัน
