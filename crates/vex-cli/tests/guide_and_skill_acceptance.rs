@@ -390,3 +390,35 @@ fn guide_and_skill_teach_std_fs() {
         }
     }
 }
+
+#[test]
+fn guide_and_skill_teach_append_str() {
+    let guide = |lang: &str| {
+        let out =
+            run_cmd(Command::new(vex_bin()).args(["guide", "std", &format!("--lang={lang}")]));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let places = [
+        ("skill", read(&repo_root().join("skills/vex/SKILL.md"))),
+        ("guide en", guide("en")),
+        ("guide th", guide("th")),
+    ];
+    for (place, text) in &places {
+        let Some(line) = text.lines().find(|l| l.contains("`v.append_str(")) else {
+            panic!("{place} has no line for `append_str`");
+        };
+        for need in ["Vec[u8]", "arena_str", "append_str(65)", "push(65)"] {
+            assert!(line.contains(need), "{place} does not mention {need}");
+        }
+        for module in ["`std/fs`:", "from_utf8("] {
+            let takes_vec = text
+                .lines()
+                .any(|l| l.contains(module) && l.contains("Vec[u8]"));
+            assert!(takes_vec, "{place}: {module} does not mention Vec[u8]");
+        }
+        assert!(
+            !text.contains("growable string builders"),
+            "{place} still says there is no string builder"
+        );
+    }
+}

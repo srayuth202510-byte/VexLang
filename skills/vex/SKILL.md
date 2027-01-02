@@ -72,7 +72,8 @@ Use the standard library before writing your own version. It is tested and alrea
 - `std/slices`: `sort(inout a)`, `binary_search(a, x)`, `min(a)`, `max(a)`, `contains(a, x)`, `reverse(inout a)`. `sort` works in place, smallest first, and does not keep the order of equal values. `sort`, `binary_search`, `min` and `max` take numbers only. One NaN can leave a whole float slice unsorted, without an error: remove NaN (`x != x`) first.
 - `std/math`: `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)`, `abs(x)` (one number type, `abs` signed only); `gcd(a, b)`, `isqrt(n)` on `u64`; `pow(base i64, exp u32)` returns a `Result`; `sqrt`, `floor`, `ceil`, `trunc`, `round` (halves away from zero), `is_nan`, `is_inf`, `pi()` on `f64`. `sin`, `cos` (radians), `exp`, `log` (natural) on `f64`, same digits on every machine. Do not call C `sqrt`: `vex` does not link libm.
 - `std/strings`: `find(s, part)`, `contains(s, part)`, `starts_with(s, part)`, `ends_with(s, part)`, `trim(s)`, `split(s, sep, inout out)`, `parse_i64(s)`. Offsets are bytes and nothing is copied. `split` appends to a `Vec[str]` and returns the number of pieces. `parse_i64` rejects spaces, so `trim` first.
-- `std/fs`: `read_file(path, inout buf)` fills a `[]u8` with the whole file and returns the byte count; `Err("file too large")` when it does not fit, so `buf` sets the limit. `write_file(path, data)` takes `str` or `[]u8` and replaces the file; it is not atomic, so a failed write can leave part of it. `exists(path)` returns `Result[bool, str]`: an `Err` means it could not check. A project needs the capability `fs`, not `ffi` or `unsafe`.
+- `std/fs`: `read_file(path, inout buf)` fills a `[]u8` with the whole file and returns the byte count; `Err("file too large")` when it does not fit, so `buf` sets the limit. `write_file(path, data)` takes `str`, `[]u8` or `Vec[u8]` and replaces the file; it is not atomic, so a failed write can leave part of it. `exists(path)` returns `Result[bool, str]`: an `Err` means it could not check. A project needs the capability `fs`, not `ffi` or `unsafe`.
+- Build long text with `v.append_str(a, b, ...)` on a `Vec[u8]`: it takes the same values as `arena_str` and grows by itself. In a loop, `s = arena_str(s, x)` copies everything again each round and fills the arena. `append_str(65)` adds the text `65`; `push(65)` adds one byte, `A`. Then pass `v` to `fs.write_file(path, v)` or `text.from_utf8(v, 0, v.len())`. `append_str` needs no `@arena`.
 - `find`, `binary_search`, `min`, `max`, `split` and `parse_i64` return a `Result` with a fixed message. There is no `-1`.
 
 When speed matters (times measured with `--release`; your program will differ):
@@ -106,6 +107,31 @@ func median(line str) Result[i64, str] {
 func main() Result[void, str] {
     io.println("median = ", median("30, 4, 12")?)
     return Ok()
+}
+```
+
+Build a report and write it to a file:
+
+```vex
+package main
+
+use std/collections
+use std/fs
+use std/io
+
+func main() i32 {
+    var out Vec[u8] = collections.vec_new(1024)
+    for var i i64 = 1; i <= 1000; i += 1 {
+        out.append_str("row ", i, "\n")
+    }
+    match fs.write_file("/tmp/report.txt", out) {
+        Ok(n) { io.println("wrote ", n, " bytes") }
+        Err(e) {
+            io.eprint("cannot write: ", e, "\n")
+            return 1
+        }
+    }
+    return 0
 }
 ```
 
@@ -154,7 +180,7 @@ func main() Result[void, str] {
 - `interface`, `switch`, `case`, `default`, `range`: reserved words (`E0106`). Use `match` and `for`.
 - `import "path"`: replaced by `use path` (`E0151`).
 - `match` on numbers, `str` or `bool`, guards, nested patterns, or `match` as a value.
-- `str` concatenation with `+` (use `arena_str(a, b)`), growable string builders, replacing text, format strings, choosing the number of decimals, exponent literals such as `1e9` (`E0104`).
+- `str` concatenation with `+` (use `arena_str(a, b)`), replacing text, format strings, choosing the number of decimals, exponent literals such as `1e9` (`E0104`).
 - Sorting `str` or structs (`<` takes numbers only), and passing a function as a value.
 - Reading a file in pieces, appending to, deleting or renaming one, and making or listing directories.
 - Global variables and network access (`net.tcp_connect` always returns `Err`).
