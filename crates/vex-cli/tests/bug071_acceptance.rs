@@ -194,20 +194,12 @@ fn safe_argument_orders_still_work() {
     }
 }
 
-/// สิ่งที่แก้ไม่ใช่ container หรือเป็นคนละสมาชิกของ slice จึงไม่มีอะไรถูกคืน
+/// สิ่งที่แก้ไม่ใช่ container จึงไม่มีอะไรถูกคืน
 #[test]
 fn changing_something_else_is_still_allowed() {
     let dir = TempDir::new("apart");
     let body = r#"io.println(twos(s, bumpn(inout s.n)))
     io.println(twos(s, unsafe { s.n = 5; s.n }))
-    @arena(1KB) {
-        var hs []S = arena_alloc(2)
-        hs[0].v = mk()
-        hs[1].v = mk()
-        io.println(two(hs[0].v, rep(inout hs[1].v)))
-        i := v.len()
-        io.println(two(hs[i].v, rep(inout hs[i - 1].v)))
-    }
     s.v = fv(move s.v)"#;
     must(
         std::fs::write(dir.0.join("main.vex"), program(body)),
@@ -217,24 +209,9 @@ fn changing_something_else_is_still_allowed() {
         let out = dir.vex(args);
         assert_eq!(
             text(&out.stdout),
-            "3\n6\n13\n13\n",
+            "3\n6\n",
             "{args:?}: {}",
             text(&out.stderr)
-        );
-    }
-    for index in ["0", "j"] {
-        let body = format!(
-            "@arena(1KB) {{\n        var j usize = 0\n        var hs []S = arena_alloc(2)\n        hs[0].v = mk()\n        io.println(two(hs[0].v, rep(inout hs[{index}].v)))\n    }}"
-        );
-        must(
-            std::fs::write(dir.0.join("main.vex"), program(&body)),
-            "write",
-        );
-        let out = dir.vex(&["check", "main.vex", "--format=json"]);
-        assert!(
-            text(&out.stdout).contains("exclusivity_violation"),
-            "{index}: {}",
-            text(&out.stdout)
         );
     }
 }

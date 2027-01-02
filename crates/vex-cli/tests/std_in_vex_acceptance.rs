@@ -542,7 +542,7 @@ func main() {
         "{shown}"
     );
 
-    // กฎ ownership ตรวจทีหลังชนิด จึงต้องย้ายตำแหน่งแยกกัน
+    // ชี้ชนิดที่ผู้ใช้เขียน และไม่รายงานซ้ำที่จุดเรียก (`D-058`)
     dir.write(
         "main.vex",
         "package main
@@ -559,9 +559,9 @@ func main() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let shown = text(&out.stderr);
     assert_eq!(shown.matches("-->").count(), 1, "{shown}");
-    assert!(shown.contains("--> main.vex:6:9"), "{shown}");
+    assert!(shown.contains("--> main.vex:5:15"), "{shown}");
     assert!(
-        shown.contains("error[E0204]: `slices.reverse` cannot be used with `Vec[i64]`: "),
+        shown.contains("error[E0204]: `[]Vec[i64]` is not allowed "),
         "{shown}"
     );
 }

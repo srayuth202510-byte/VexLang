@@ -461,40 +461,45 @@ impl Type {
         structs: &BTreeMap<String, StructInfo>,
         enums: &BTreeMap<String, EnumInfo>,
     ) -> bool {
-        self.owns_container_inner(structs, enums, &mut BTreeSet::new())
+        self.owned_container(structs, enums).is_some()
     }
 
-    /// ตัวช่วย recursive ของ `owns_container` ที่จำชื่อชนิดซึ่งเคยเข้าแล้วกันวงจร
-    fn owns_container_inner(
+    /// container ตัวแรกที่ค่าชนิดนี้เป็นเจ้าของ อาจเป็นตัวมันเองหรืออยู่ข้างใน
+    #[must_use]
+    pub fn owned_container(
+        &self,
+        structs: &BTreeMap<String, StructInfo>,
+        enums: &BTreeMap<String, EnumInfo>,
+    ) -> Option<Self> {
+        self.owned_container_inner(structs, enums, &mut BTreeSet::new())
+    }
+
+    /// ตัวช่วย recursive ของ `owned_container` ที่จำชื่อชนิดซึ่งเคยเข้าแล้วกันวงจร
+    fn owned_container_inner(
         &self,
         structs: &BTreeMap<String, StructInfo>,
         enums: &BTreeMap<String, EnumInfo>,
         visited: &mut BTreeSet<String>,
-    ) -> bool {
+    ) -> Option<Self> {
         match self {
-            Self::Vec(_) | Self::Map { .. } | Self::SlotMap(_) | Self::Channel(_) => true,
-            Self::Result { ok, err } => {
-                ok.owns_container_inner(structs, enums, visited)
-                    || err.owns_container_inner(structs, enums, visited)
+            Self::Vec(_) | Self::Map { .. } | Self::SlotMap(_) | Self::Channel(_) => {
+                Some(self.clone())
             }
-            Self::Struct(name) => {
-                visited.insert(name.clone())
-                    && structs.get(name).is_some_and(|info| {
-                        info.fields
-                            .iter()
-                            .any(|f| f.ty.owns_container_inner(structs, enums, visited))
-                    })
-            }
-            Self::Enum(name) => {
-                visited.insert(name.clone())
-                    && enums.get(name).is_some_and(|info| {
-                        info.variants
-                            .iter()
-                            .flat_map(|v| v.fields.iter())
-                            .any(|t| t.owns_container_inner(structs, enums, visited))
-                    })
-            }
-            _ => false,
+            Self::Result { ok, err } => ok
+                .owned_container_inner(structs, enums, visited)
+                .or_else(|| err.owned_container_inner(structs, enums, visited)),
+            Self::Struct(name) if visited.insert(name.clone()) => structs
+                .get(name)?
+                .fields
+                .iter()
+                .find_map(|f| f.ty.owned_container_inner(structs, enums, visited)),
+            Self::Enum(name) if visited.insert(name.clone()) => enums
+                .get(name)?
+                .variants
+                .iter()
+                .flat_map(|v| v.fields.iter())
+                .find_map(|t| t.owned_container_inner(structs, enums, visited)),
+            _ => None,
         }
     }
 

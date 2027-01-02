@@ -69,10 +69,6 @@ type One struct {
     v i64
 }
 type Bare struct { }
-type Holder struct {
-    v Vec[i64]
-    n i64
-}
 type P struct {
     n i32
     s str
@@ -549,16 +545,6 @@ const COLLECTIONS: &[Case] = &[
         w.push(8)
         match w.pop() {
             Ok(v) { io.println(v, w.len()) }
-            Err(m) { io.println(m) }
-        }
-        var none []Holder = arena_alloc(1)
-        io.println(none[0].v.len())
-        match none[0].v.get(0) {
-            Ok(_) { io.println("made") }
-            Err(m) { io.println(m) }
-        }
-        match none[0].v.pop() {
-            Ok(_) { io.println("made") }
             Err(m) { io.println(m) }
         }
 "#,

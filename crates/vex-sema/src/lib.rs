@@ -164,6 +164,7 @@ fn typecheck(
     checker.check_imports(&imports);
     checker.pass1_collect_decls(ast.decls());
     checker.check_recursive_types();
+    checker.check_slice_uses();
     let concrete_decls = checker.pass2_check_bodies(ast.decls());
 
     if checker.diagnostics.is_empty() {
@@ -199,6 +200,14 @@ struct VarBinding {
     param_span: Option<Span>,
 }
 
+/// ชนิด slice หนึ่งตำแหน่งที่รอตรวจว่าสมาชิกเป็นเจ้าของ container หรือไม่ (`D-058`)
+struct SliceUse {
+    elem: Type,
+    span: Span,
+    /// มาจากการแทนชนิดใน generic ไม่ใช่ชนิดที่ผู้ใช้เขียนตรงๆ
+    from_generic: bool,
+}
+
 /// สถานะภายในของตัวตรวจ semantic แบบ 2-pass
 struct Checker {
     options: CheckOptions,
@@ -232,6 +241,14 @@ struct Checker {
     exits_seen: usize,
     /// ลูปที่ปิดเส้นทางแต่ไม่มีจุดคืนค่า และยังไม่มี `return` อื่นมารับแทน (`D-050`)
     stuck_loops: Vec<Span>,
+    /// ตรวจทันทีไม่ได้เพราะฟิลด์ของชนิดที่ประกาศทีหลังยังไม่รู้
+    slice_uses: Vec<SliceUse>,
+    /// ชนิดสมาชิกที่รายงานแล้ว ใช้กันการรายงานซ้ำจาก generic
+    reported_elems: BTreeSet<String>,
+    /// ตำแหน่งที่รายงานแทนตำแหน่งใน template ระหว่างแทนชนิดของ generic
+    generic_site: Option<Span>,
+    /// กำลังตรวจ body ของ specialization
+    in_specialization: bool,
     imported_std: BTreeSet<String>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -264,6 +281,10 @@ impl Checker {
             current_fn_name: String::new(),
             exits_seen: 0,
             stuck_loops: Vec::new(),
+            slice_uses: Vec::new(),
+            reported_elems: BTreeSet::new(),
+            generic_site: None,
+            in_specialization: false,
             imported_std: BTreeSet::new(),
             diagnostics: Vec::new(),
         }
@@ -961,6 +982,59 @@ impl Checker {
         }
     }
 
+    /// แปลงชนิดที่มาจาก template โดยให้กฎของ slice ชี้ที่ `site` ซึ่งเป็นจุดที่ผู้ใช้ระบุชนิดจริง
+    fn resolve_from_template(&mut self, ty: &TypeExpr, site: &Span) -> Option<Type> {
+        let outer = self.generic_site.clone();
+        // ซ้อนกันหลายชั้นให้ชี้ชั้นนอกสุด ชั้นในอยู่ใน template เหมือนกัน
+        self.generic_site.get_or_insert_with(|| site.clone());
+        let found = self.resolve_type_expr(ty);
+        self.generic_site = outer;
+        found
+    }
+
+    /// รายงานชนิด slice ที่สมาชิกเป็นเจ้าของ container (`D-058`)
+    fn check_slice_uses(&mut self) {
+        let (generic, written): (Vec<_>, Vec<_>) = std::mem::take(&mut self.slice_uses)
+            .into_iter()
+            .partition(|u| u.from_generic);
+        for SliceUse {
+            elem,
+            span,
+            from_generic,
+        } in written.into_iter().chain(generic)
+        {
+            let Some(owned) = elem.owned_container(&self.structs, &self.enums) else {
+                continue;
+            };
+            let name = elem.display_name();
+            // ค่าชนิดนี้มาจากชนิดที่เขียนไว้ที่อื่น ซึ่งรายงานไปแล้ว
+            if !self.reported_elems.insert(name.clone()) && from_generic {
+                continue;
+            }
+            let (owns_en, owns_th) = if owned == elem {
+                ("memory".to_string(), "หน่วยความจำซึ่ง".to_string())
+            } else {
+                let owned = owned.display_name();
+                (format!("a `{owned}`"), format!(" `{owned}` ซึ่ง"))
+            };
+            let edit = SuggestedEdit {
+                span: span.clone(),
+                replacement: "[]Row /* Row is a struct { start, len } */".to_string(),
+                description:
+                    "รวมข้อมูลไว้ใน `Vec` ตัวเดียว แล้วให้ slice เก็บ struct `{ start, len }` ที่บอกช่วงของแต่ละแถว"
+                        .to_string(),
+            };
+            self.emit_with_edits(
+                "E0204",
+                "owned_container_element",
+                span,
+                format!("`[]{name}` is not allowed because `{name}` owns {owns_en}; `@arena` would never free it"),
+                format!("ใช้ `[]{name}` ไม่ได้ เพราะ `{name}` เป็นเจ้าของ{owns_th} `@arena` ไม่คืนให้"),
+                vec![edit],
+            );
+        }
+    }
+
     /// แปลง `TypeExpr` เป็น `Type` พร้อม instantiate `Vec`/`Map` และ user generics เมื่อจำเป็น
     fn resolve_type_expr(&mut self, ty_expr: &TypeExpr) -> Option<Type> {
         match &ty_expr.kind {
@@ -990,9 +1064,16 @@ impl Checker {
             TypeKind::MutPtr(inner) => self
                 .resolve_type_expr(inner)
                 .map(|t| Type::MutPtr(Box::new(t))),
-            TypeKind::Slice(elem) => self
-                .resolve_type_expr(elem)
-                .map(|t| Type::Slice(Box::new(t))),
+            TypeKind::Slice(elem) => {
+                let elem = self.resolve_type_expr(elem)?;
+                let site = self.generic_site.clone();
+                self.slice_uses.push(SliceUse {
+                    elem: elem.clone(),
+                    from_generic: site.is_some() || self.in_specialization,
+                    span: site.unwrap_or_else(|| ty_expr.span.clone()),
+                });
+                Some(Type::Slice(Box::new(elem)))
+            }
             TypeKind::Result { ok, err } => {
                 let ok_ty = self.resolve_type_expr(ok)?;
                 let err_ty = self.resolve_type_expr(err)?;
@@ -1264,7 +1345,7 @@ impl Checker {
             let mut fields = Vec::new();
             for f in &template.fields {
                 let sub = transform::substitute_type_expr(&f.ty, &subst);
-                if let Some(t) = self.resolve_type_expr(&sub) {
+                if let Some(t) = self.resolve_from_template(&sub, span) {
                     fields.push(FieldInfo {
                         name: f.name.clone(),
                         ty: t,
@@ -1296,7 +1377,7 @@ impl Checker {
                 let mut fields = Vec::new();
                 for f in &v.fields {
                     let sub = transform::substitute_type_expr(f, &subst);
-                    if let Some(t) = self.resolve_type_expr(&sub) {
+                    if let Some(t) = self.resolve_from_template(&sub, span) {
                         fields.push(t);
                     }
                 }
@@ -1410,6 +1491,7 @@ impl Checker {
                 TopDecl::Func(func) => {
                     self.rewrites.clear();
                     self.check_func_body(func);
+                    self.check_slice_uses();
                     let rewritten = transform::apply_rewrites(func.clone(), &self.rewrites);
                     let final_func = if self.options.profile == BuildProfile::Dev {
                         transform::inject_contracts(&rewritten)
@@ -1428,7 +1510,10 @@ impl Checker {
                 self.rewrites.clear();
                 let reported = self.diagnostics.len();
                 self.std_errors.enter(&func);
+                self.in_specialization = true;
                 self.check_func_body(&func);
+                self.in_specialization = false;
+                self.check_slice_uses();
                 self.std_errors.leave(&mut self.diagnostics, reported);
                 let rewritten = transform::apply_rewrites(func, &self.rewrites);
                 let final_func = if self.options.profile == BuildProfile::Dev {
@@ -3361,13 +3446,13 @@ impl Checker {
                 let concrete_field = Self::type_expr_fully_concrete(field_ty, &param_names);
                 let mut expected_concrete = None;
                 if concrete_field {
-                    expected_concrete = self.resolve_type_expr(field_ty);
+                    expected_concrete = self.resolve_from_template(field_ty, span);
                 } else {
                     let sub = transform::substitute_type_expr(field_ty, &subst);
                     if Self::is_literal_like(&arg.expr)
                         && Self::type_expr_fully_concrete(&sub, &param_names)
                     {
-                        expected_concrete = self.resolve_type_expr(&sub);
+                        expected_concrete = self.resolve_from_template(&sub, span);
                     }
                 }
                 let actual = self.check_expr(&arg.expr, expected_concrete.as_ref());
@@ -3419,7 +3504,7 @@ impl Checker {
                     );
                     return None;
                 };
-                let ty = self.resolve_type_expr(&te)?;
+                let ty = self.resolve_from_template(&te, span)?;
                 arg_types.push(ty);
                 arg_exprs.push(te);
             }
@@ -3821,13 +3906,13 @@ impl Checker {
             let concrete_param = Self::type_expr_fully_concrete(&p.ty, &param_names);
             let mut expected_concrete = None;
             if concrete_param {
-                expected_concrete = self.resolve_type_expr(&p.ty);
+                expected_concrete = self.resolve_from_template(&p.ty, span);
             } else {
                 let sub = transform::substitute_type_expr(&p.ty, &subst);
                 if Self::is_literal_like(&arg.expr)
                     && Self::type_expr_fully_concrete(&sub, &param_names)
                 {
-                    expected_concrete = self.resolve_type_expr(&sub);
+                    expected_concrete = self.resolve_from_template(&sub, span);
                 }
             }
             let actual = if p.mode == ParamMode::Inout && arg.mode == ParamMode::Inout {
@@ -3890,7 +3975,7 @@ impl Checker {
                 );
                 return None;
             };
-            let ty = self.resolve_type_expr(&te)?;
+            let ty = self.resolve_from_template(&te, span)?;
             arg_type_names.push(ty.display_name());
             ordered_exprs.push(te);
         }
@@ -3903,7 +3988,7 @@ impl Checker {
             let mut params = Vec::new();
             let mut param_modes = Vec::new();
             for p in &spec.params {
-                if let Some(t) = self.resolve_type_expr(&p.ty) {
+                if let Some(t) = self.resolve_from_template(&p.ty, span) {
                     params.push(t);
                     param_modes.push(p.mode);
                 }
@@ -3911,7 +3996,7 @@ impl Checker {
             let ret = spec
                 .return_type
                 .as_ref()
-                .and_then(|rt| self.resolve_type_expr(rt))
+                .and_then(|rt| self.resolve_from_template(rt, span))
                 .unwrap_or(Type::Void);
             self.functions.insert(
                 mangled.clone(),

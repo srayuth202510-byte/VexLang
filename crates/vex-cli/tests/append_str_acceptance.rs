@@ -64,9 +64,6 @@ func show_err(r Result[str, str]) {
         Err(e) { io.println(e) }
     }
 }
-type Holder struct {
-    v Vec[u8]
-}
 func read(v Vec[u8]) usize { return v.len() }
 func eat(move v Vec[u8]) usize { return v.len() }
 func takes_slice(b []u8) usize { return b.len }
@@ -310,8 +307,6 @@ fn vec_bytes_reach_files_and_text() {
     var t Vec[u8] = collections.vec_new(1)
     t.append_str("สวัสดี")
     @arena(256) {
-        var unmade []Holder = arena_alloc(1)
-        io.println(fs.write_file("unmade", unmade[0].v)?)
         io.println(text.from_utf8(t, 0, t.len())?)
         io.println(text.from_utf8(t, 3, 6)?)
         var b []u8 = arena_alloc(1)
@@ -324,7 +319,7 @@ fn vec_bytes_reach_files_and_text() {
     }"#;
     let rows: String = (0..2000).map(|i| format!("row {i}\n")).collect();
     let more = format!("{rows}end");
-    let expected = "0\ntrue\ntrue\n0\nสวัสดี\nว\nbyte range out of bounds\nbyte range out of bounds\ninvalid utf-8\ninvalid utf-8\n";
+    let expected = "0\ntrue\ntrue\nสวัสดี\nว\nbyte range out of bounds\nbyte range out of bounds\ninvalid utf-8\ninvalid utf-8\n";
     check_all_with("bytes", body, expected, |dir| {
         assert!(file(dir, "empty").is_empty());
         assert_eq!(file(dir, "report.txt"), rows.as_bytes());

@@ -200,7 +200,7 @@ func main() i32 {
             "Using a variable after `move`, from a `MaybeMoved` branch, or moved inside a `for` loop without re-init fails E0208.",
             "Storing a `str`, slice or pointer from one parameter in another (`b[0] = s`) requires `inout b` (E0209), also through `*mut T`. Numbers, literals and moves inside `b` do not. Call it with the whole slice or a range: `put(inout words[0:2], s)`.",
             "Returning `&local` / `&inout` or storing `&inout` in a struct field fails E0209.",
-            "`Vec`, `Map`, `SlotMap` and values holding them move on `:=`, `=`, `return` and `?` without writing `move`; using the old variable is E0208. They cannot be stored inside another container (E0204).",
+            "`Vec`, `Map`, `SlotMap` and values holding them move on `:=`, `=`, `return` and `?` without writing `move`; using the old variable is E0208. They cannot be stored inside another container or be slice elements (`[]Vec[i64]` is E0204): keep all data in one `Vec` and store `{ start, len }` structs.",
         ],
         rules_th: &[
             "จุดเรียกฟังก์ชันต้องระบุ `inout` หรือ `move` ให้ตรงกับหัวฟังก์ชัน (`E0204`)",
@@ -211,7 +211,7 @@ func main() i32 {
             "ห้ามใช้ตัวแปรหลัง `move`, หลังแขนง `MaybeMoved`, หรือ `move` นอกลูปใน `for` โดยไม่กำหนดค่าใหม่ (`E0208`)",
             "เก็บ `str`, slice หรือ pointer จากพารามิเตอร์หนึ่งลงในอีกตัว (`b[0] = s`) ต้องประกาศ `inout b` (`E0209`) รวมถึงเก็บผ่าน `*mut T` ส่วนตัวเลข ข้อความคงที่ และการย้ายภายใน `b` ไม่ต้อง เรียกด้วยทั้งตัวหรือช่วงก็ได้: `put(inout words[0:2], s)`",
             "ห้าม `return &local` / `&inout` และห้ามเก็บ `&inout` ในฟิลด์ `struct` (`E0209`)",
-            "`Vec`, `Map`, `SlotMap` และค่าที่ถือชนิดเหล่านี้ถูกย้ายเมื่อใช้ `:=`, `=`, `return` และ `?` โดยไม่ต้องเขียน `move` ใช้ตัวแปรเดิมต่อคือ `E0208` และเก็บซ้อนใน container อื่นไม่ได้ (`E0204`)",
+            "`Vec`, `Map`, `SlotMap` และค่าที่ถือชนิดเหล่านี้ถูกย้ายเมื่อใช้ `:=`, `=`, `return` และ `?` โดยไม่ต้องเขียน `move` ใช้ตัวแปรเดิมต่อคือ `E0208` เก็บซ้อนใน container อื่นหรือเป็นสมาชิกของ slice ไม่ได้ (`[]Vec[i64]` เป็น `E0204`) ให้รวมข้อมูลไว้ใน `Vec` ตัวเดียวแล้วเก็บ struct `{ start, len }`",
         ],
         example: r#"package main
 

@@ -116,6 +116,7 @@ Ast<Unchecked> ──vex_sema::typecheck() (private)──► TypeCheckedAst (pr
 - **Owned / Move Types:** `SlotMap[T]`, `[]T` ที่เป็นเจ้าของโดยตรง, และ `struct` ที่เก็บฟิลด์ non-Copy
 - **กฎการส่งและโอนค่า (`D-004`):**
   - ค่าที่เป็นเจ้าของ container (`Vec`/`Map`/`SlotMap` หรือ `Result`/`struct`/`enum` ที่บรรจุชนิดเหล่านี้) ถูกโอนโดยปริยายเมื่อใช้กับ `:=`, `var`, `=`, `return`, literal/wrapper และ `?` และถูกคืนแบบ recursive เมื่อออก scope (`D-025`)
+  - `[]T` ที่ `T` เป็นเจ้าของ container (รวม `Channel`) เป็น **`E0204`** (`owned_container_element`) ตรงชนิดที่เขียน เพราะ `@arena` ไม่คืน container ในสมาชิก; ให้ใช้ `Vec` ตัวเดียวคู่กับ slice ของ struct `{ start, len }` (`D-058`)
   - พารามิเตอร์เริ่มต้นเป็น `let` (immutable view) — ไม่ invalidate ตัวต้นทาง (ทำให้โค้ด Phase 1 เดิมทั้งหมดผ่านได้โดยไม่โดน false use-after-move)
   - การแก้ไขค่าต้นทางต้องประกาศ **`inout x T`** ทั้งหัวฟังก์ชันและจุดเรียก (`f(inout x)`) และ `x` ต้องเป็น mutable (`var`) มิฉะนั้นคืน **`E0205`**
   - การโอนความเป็นเจ้าของต้องเขียน **`move x T`** ทั้งหัวฟังก์ชันและจุดเรียก (`f(move x)`) หลัง `move x` สถานะของ `x` เปลี่ยนเป็น `Moved` ทันที
