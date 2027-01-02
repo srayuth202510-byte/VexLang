@@ -4716,7 +4716,7 @@ impl Checker {
                     err: Box::new(Type::Str),
                 })
             }
-            ("fs", "write_file") => {
+            ("fs", "write_file" | "append_file") => {
                 if !check_arity(self, 2) {
                     return None;
                 }
@@ -4732,11 +4732,9 @@ impl Checker {
                         "E0202",
                         "type_mismatch",
                         data.span.clone(),
+                        format!("`fs.{func}` writes `Vec[u8]`, `str` or `[]u8`, found `{found}`"),
                         format!(
-                            "`fs.write_file` writes `Vec[u8]`, `str` or `[]u8`, found `{found}`"
-                        ),
-                        format!(
-                            "`fs.write_file` เขียนได้เฉพาะ `Vec[u8]`, `str` หรือ `[]u8` แต่พบ `{found}`"
+                            "`fs.{func}` เขียนได้เฉพาะ `Vec[u8]`, `str` หรือ `[]u8` แต่พบ `{found}`"
                         ),
                     );
                     return None;

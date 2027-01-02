@@ -3335,7 +3335,7 @@ impl OwnershipVerifier {
             ("clock", "now_ms") => Some(Type::U64),
             ("net", "tcp_connect") => Some(str_result(Type::I32)),
             ("fs", "exists") => Some(str_result(Type::Bool)),
-            ("fs", "read_file" | "write_file") => Some(str_result(Type::Usize)),
+            ("fs", "read_file" | "write_file" | "append_file") => Some(str_result(Type::Usize)),
             _ => None,
         }
     }

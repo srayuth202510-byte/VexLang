@@ -1781,7 +1781,7 @@ export fn __vex_net_tcp_connect(_: ?[*]const u8, _: u64, out_p: *[*]const u8, ou
     return -1;
 }
 
-// --- std/fs (`D-056`) ---
+// --- std/fs (`D-056`, `D-059`) ---
 
 /// payload ของ `Result` ทั้งสามแบบเริ่มที่ offset เดียวกัน เพราะ `Err` เป็น `str` เสมอ
 const FsResult = extern union {
@@ -1881,12 +1881,23 @@ export fn __vex_fs_read_file(path_p: ?[*]const u8, path_l: u64, buf_p: ?[*]u8, b
     return 0;
 }
 
-/// ถ้าล้มกลางทาง ไฟล์อาจเหลือแค่บางส่วน (`D-056` ข้อ 3)
 export fn __vex_fs_write_file(path_p: ?[*]const u8, path_l: u64, data_p: ?[*]const u8, data_l: u64, out: *FsResult) u8 {
+    return storeFile(path_p, path_l, data_p, data_l, .{ .TRUNC = true }, out);
+}
+
+export fn __vex_fs_append_file(path_p: ?[*]const u8, path_l: u64, data_p: ?[*]const u8, data_l: u64, out: *FsResult) u8 {
+    return storeFile(path_p, path_l, data_p, data_l, .{ .APPEND = true }, out);
+}
+
+/// ถ้าล้มกลางทาง ข้อมูลอาจลงไปแค่บางส่วน (`D-056` ข้อ 3, `D-059` ข้อ 6)
+fn storeFile(path_p: ?[*]const u8, path_l: u64, data_p: ?[*]const u8, data_l: u64, how: std.c.O, out: *FsResult) u8 {
     var cpath: CPath = undefined;
     const path = cpath.set(path_p, path_l) orelse return out.err("invalid path");
-    const fd = openFile(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }) orelse
-        return out.fail();
+    var flags = how;
+    flags.ACCMODE = .WRONLY;
+    flags.CREAT = true;
+    flags.CLOEXEC = true;
+    const fd = openFile(path, flags) orelse return out.fail();
     const data = view(data_p, data_l);
     var done: usize = 0;
     while (done < data.len) {

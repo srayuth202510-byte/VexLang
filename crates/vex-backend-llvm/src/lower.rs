@@ -348,6 +348,7 @@ declare i32 @__vex_net_tcp_connect(ptr, i64, ptr, ptr)\n\
 declare zeroext i8 @__vex_fs_exists(ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_read_file(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_write_file(ptr, i64, ptr, i64, ptr)\n\
+declare zeroext i8 @__vex_fs_append_file(ptr, i64, ptr, i64, ptr)\n\
 declare ptr @__vex_vec_new(i64, i64, i64)\n\
 declare zeroext i8 @__vex_vec_grow(ptr)\n\
 declare zeroext i8 @__vex_vec_append_text(ptr, ptr, i64)\n\
@@ -3813,8 +3814,13 @@ impl FnEmitter<'_, '_> {
             }
             StdOp::FsExists => self.lower_fs_call("__vex_fs_exists", args, result_id, span),
             StdOp::FsReadFile => self.lower_fs_call("__vex_fs_read_file", args, result_id, span),
-            StdOp::FsWriteFile { .. } => {
-                self.lower_fs_call("__vex_fs_write_file", args, result_id, span)
+            StdOp::FsWriteFile { append, .. } => {
+                let func = if append {
+                    "__vex_fs_append_file"
+                } else {
+                    "__vex_fs_write_file"
+                };
+                self.lower_fs_call(func, args, result_id, span)
             }
             StdOp::NetTcpConnect => {
                 let rid = result_id.ok_or_else(|| {

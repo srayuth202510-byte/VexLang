@@ -395,6 +395,7 @@ pub enum StdOp {
     /// เนื้อหาเป็น `str` เมื่อ `text` ไม่งั้นเป็น `[]u8`
     FsWriteFile {
         text: bool,
+        append: bool,
     },
 }
 
@@ -410,8 +411,10 @@ impl StdOp {
             Self::IoPrintFloat { single: true, .. } => &[IrType::F32],
             Self::IoPrintFloat { single: false, .. } => &[IrType::F64],
             Self::OsExit => &[IrType::I32],
-            Self::FsWriteFile { text: true } => &[IrType::Str, IrType::Str],
-            Self::FsReadFile | Self::FsWriteFile { text: false } => &[IrType::Str, IrType::Slice],
+            Self::FsWriteFile { text: true, .. } => &[IrType::Str, IrType::Str],
+            Self::FsReadFile | Self::FsWriteFile { text: false, .. } => {
+                &[IrType::Str, IrType::Slice]
+            }
             Self::IoReadLine | Self::OsArgs | Self::ClockNowMs => &[],
             Self::TextUtf8ByteLen
             | Self::TextUtf8CodepointCount

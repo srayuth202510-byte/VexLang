@@ -341,6 +341,7 @@ struct RuntimeIds {
     fs_exists: ClFuncId,
     fs_read_file: ClFuncId,
     fs_write_file: ClFuncId,
+    fs_append_file: ClFuncId,
     vec_new: ClFuncId,
     vec_push: ClFuncId,
     vec_append_text: ClFuncId,
@@ -1078,6 +1079,7 @@ fn declare_runtime_helpers<M: Module>(
         fs_exists: decl(module, "__vex_fs_exists", &fs_path_sig)?,
         fs_read_file: decl(module, "__vex_fs_read_file", &fs_data_sig)?,
         fs_write_file: decl(module, "__vex_fs_write_file", &fs_data_sig)?,
+        fs_append_file: decl(module, "__vex_fs_append_file", &fs_data_sig)?,
         vec_new: decl(module, "__vex_vec_new", &vec_new_sig)?,
         vec_push: decl(module, "__vex_vec_push", &vec_push_sig)?,
         vec_append_text: decl(module, "__vex_vec_append_text", &vec_append_text_sig)?,
@@ -3706,8 +3708,13 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     StdOp::FsReadFile => {
                         self.lower_fs_call(self.rt.fs_read_file, args, *result_id, &inst.span)?
                     }
-                    StdOp::FsWriteFile { .. } => {
-                        self.lower_fs_call(self.rt.fs_write_file, args, *result_id, &inst.span)?
+                    StdOp::FsWriteFile { append, .. } => {
+                        let func = if *append {
+                            self.rt.fs_append_file
+                        } else {
+                            self.rt.fs_write_file
+                        };
+                        self.lower_fs_call(func, args, *result_id, &inst.span)?
                     }
                     StdOp::NetTcpConnect => {
                         let rid = (*result_id).ok_or_else(|| {

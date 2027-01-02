@@ -1,4 +1,4 @@
-//! `std/fs`: อ่าน เขียน และตรวจว่ามีไฟล์ โดยไม่ต้องใช้ `ffi` หรือ `unsafe` (`D-056`)
+//! `std/fs`: ไฟล์และโฟลเดอร์ โดยไม่ต้องใช้ `ffi` หรือ `unsafe` (`D-056`, `D-059`)
 #![cfg(unix)]
 
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -637,4 +637,112 @@ func main() Result[void, str] {{
     let out = dir.vex(&["check", "--lang=en", "main.vex"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     check_rejected(&program("b[0]"), "E0221", "zero_on_free");
+}
+
+#[test]
+fn append_file_adds_to_the_end() {
+    let src = count_program(
+        r#"
+        show(fs.append_file("old.txt", "ไทย"))
+        show(fs.append_file("new.txt", "one"))
+        show(fs.append_file("new.txt", "two"))
+        show(fs.append_file("empty", ""))
+        var b []u8 = arena_alloc(2)
+        b[1] = 255
+        show(fs.append_file("bytes", b))
+        var v Vec[u8] = collections.vec_new(1)
+        v.append_str("v", 7)
+        show(fs.append_file("bytes", v))
+        show(fs.append_file("link", "via"))"#,
+    )
+    .replace("use std/io", "use std/collections\nuse std/io");
+    check_files(
+        &src,
+        |dir| {
+            must(std::fs::write(dir.join("old.txt"), "ab"), "write");
+            must(std::fs::write(dir.join("target.txt"), "x"), "write");
+            must(symlink("target.txt", dir.join("link")), "symlink");
+        },
+        "ok 9\nok 3\nok 3\nok 0\nok 2\nok 2\nok 3\n",
+        |dir, how| {
+            assert_eq!(read(dir, "old.txt"), "abไทย".as_bytes(), "{how}");
+            assert_eq!(read(dir, "new.txt"), b"onetwo", "{how}");
+            assert_eq!(read(dir, "empty"), b"", "{how}");
+            assert_eq!(read(dir, "bytes"), [0, 255, b'v', b'7'], "{how}");
+            assert_eq!(read(dir, "target.txt"), b"xvia", "{how}");
+            assert!(dir.join("link").is_symlink(), "{how}");
+        },
+    );
+}
+
+#[test]
+fn append_file_reports_why_it_failed() {
+    let src = count_program(
+        r#"
+        show(fs.append_file("dir", "x"))
+        show(fs.append_file("none/b", "x"))
+        show(fs.append_file("", "x"))"#,
+    );
+    check_all(
+        &src,
+        |dir| must(std::fs::create_dir(dir.join("dir")), "mkdir"),
+        "err is a directory\nerr not found\nerr invalid path\n",
+    );
+    if permissions_are_ignored() {
+        return;
+    }
+    check_files(
+        &count_program("show(fs.append_file(\"locked\", \"x\"))"),
+        |dir| {
+            must(std::fs::write(dir.join("locked"), "old"), "write");
+            set_mode(&dir.join("locked"), 0o444);
+        },
+        "err permission denied\n",
+        |dir, how| assert_eq!(read(dir, "locked"), b"old", "{how}"),
+    );
+}
+
+/// `O_APPEND` ทำให้แต่ละครั้งไปต่อท้ายจริง แม้โปรแกรมอื่นเขียนไฟล์เดียวกันอยู่
+#[test]
+fn programs_appending_together_keep_every_line() {
+    let dir = TempDir::new();
+    dir.write(
+        "main.vex",
+        r#"package main
+use std/fs
+func main() Result[void, str] {
+    for var i i64 = 0; i < 500; i += 1 {
+        _ = fs.append_file("log", "0123456789abcdefghi\n")?
+    }
+    return Ok()
+}
+"#,
+    );
+    let built = dir.vex(&["build", "main.vex", "-o", "main.bin"]);
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    let children: Vec<_> = (0..4)
+        .map(|_| {
+            must(
+                Command::new(dir.0.join("main.bin"))
+                    .current_dir(&dir.0)
+                    .spawn(),
+                "spawn",
+            )
+        })
+        .collect();
+    for mut child in children {
+        assert!(must(child.wait(), "wait").success());
+    }
+    let log = text(&read(&dir.0, "log"));
+    assert_eq!(log.lines().count(), 2000);
+    assert!(log.lines().all(|l| l == "0123456789abcdefghi"));
+}
+
+#[test]
+fn append_file_rejects_other_types() {
+    check_rejected(
+        &count_program("show(fs.append_file(\"a\", 5))"),
+        "E0202",
+        "`fs.append_file` writes ",
+    );
 }

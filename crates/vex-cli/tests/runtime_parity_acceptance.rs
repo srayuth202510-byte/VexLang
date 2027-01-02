@@ -934,6 +934,13 @@ const SYSTEM: &[Case] = &[
         match fs.write_file("none/out.txt", "") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }"#,
     ),
     case(
+        "file_append",
+        &["fs_append_file"],
+        r#"
+        match fs.append_file("log.txt", "hello") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }
+        match fs.append_file("none/log.txt", "") { Ok(v) { io.println(v) } Err(e) { io.println(e) } }"#,
+    ),
+    case(
         "file_read",
         &["fs_read_file"],
         r#"

@@ -3772,8 +3772,11 @@ impl<'m> FnLowerer<'m> {
                 },
                 Some((IrType::Usize, IrType::Str)),
             ),
-            ("fs", "write_file") => (
-                StdOp::FsWriteFile { text: false },
+            ("fs", "write_file" | "append_file") => (
+                StdOp::FsWriteFile {
+                    text: false,
+                    append: func == "append_file",
+                },
                 Type::Result {
                     ok: Box::new(Type::Usize),
                     err: Box::new(Type::Str),
@@ -3802,7 +3805,7 @@ impl<'m> FnLowerer<'m> {
             if matches!(sema_ty, Type::Vec(_)) {
                 vecs.push((arg_vals.len(), &a.expr, sema_ty));
             }
-            if let StdOp::FsWriteFile { text } = &mut op
+            if let StdOp::FsWriteFile { text, .. } = &mut op
                 && arg_vals.len() == 1
             {
                 *text = ty == IrType::Str;

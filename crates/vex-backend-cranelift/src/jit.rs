@@ -134,6 +134,10 @@ fn register_jit_symbols(builder: &mut JITBuilder) {
         "__vex_fs_write_file",
         runtime::__vex_fs_write_file as *const u8,
     );
+    builder.symbol(
+        "__vex_fs_append_file",
+        runtime::__vex_fs_append_file as *const u8,
+    );
     builder.symbol("__vex_vec_new", runtime::__vex_vec_new as *const u8);
     builder.symbol("__vex_vec_push", runtime::__vex_vec_push as *const u8);
     builder.symbol(
