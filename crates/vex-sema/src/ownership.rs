@@ -3331,7 +3331,7 @@ impl OwnershipVerifier {
                 Some(str_result(Type::Bool))
             }
             ("fs", "rename") => Some(str_result(Type::Void)),
-            ("fs", "read_file" | "read_dir" | "write_file" | "append_file") => {
+            ("fs", "read_file" | "read_dir" | "read_to_vec" | "write_file" | "append_file") => {
                 Some(str_result(Type::Usize))
             }
             ("process", "run" | "run_in" | "capture" | "capture_in") => Some(str_result(Type::I32)),

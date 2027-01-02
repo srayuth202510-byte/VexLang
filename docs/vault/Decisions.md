@@ -1076,3 +1076,33 @@
   - ผ่าน `sh -c`: เสี่ยง command injection และพฤติกรรมขึ้นกับ shell ของเครื่อง
   - จับเฉพาะ `stdout` หรืออ่านจนจบทีละ pipe: เสี่ยง deadlock เมื่อลูกเขียน `stdout` และ `stderr` สลับกันเกินขนาด pipe buffer
 - **ผลเสียที่ยอมรับ:** สคริปต์ไฟล์เดี่ยวที่ใช้ `std/process` ต้องเติม `--allow-process` ทุกคำสั่ง; โปรแกรมลูกใน `capture` ที่หยุดเขียนแล้วนอนไม่จบยังรอไม่มีกำหนดเพราะไม่มี timeout; `out`/`err` ที่ถูก `append` ใน runtime ยังไม่ถูกล้างเป็นศูนย์ตอนคืน (เป็นอยู่แล้วกับ `Vec`)
+
+## D-061 — `std/fs.read_to_vec`: อ่านไฟล์ลง `Vec[u8]` แบบขยายเองพร้อมเพดาน
+- **สถานะ:** Accepted (ผู้ใช้อนุมัติ 2027-01-02; ต่อจาก `D-056`, `D-057`, `D-059`, `D-060`)
+- **เหตุผล:** `fs.read_file` เดิมรับ `[]u8` จึงต้องเดาขนาด buffer ก่อนอ่าน ถ้าเล็กไปได้ `Err("file too large")` ส่วนการอ่านข้อมูลไม่ทราบขนาด (เช่น config, รายงาน, `/proc`) สะดวกกว่าเมื่อใช้ `Vec[u8]` ที่ขยายเองได้โดยยังกำหนดเพดาน `max_bytes` ชัดเจน
+- **ตัดสินใจ:**
+  1. **ฟังก์ชันใหม่ใน `std/fs`:** `read_to_vec(path str, inout out Vec[u8], max_bytes usize) Result[usize, str]` และคง `read_file(path str, inout buf []u8) Result[usize, str]` ไว้ไม่เปลี่ยน
+  2. **ต่อท้าย `out`:** อ่านจนจบไฟล์จริง (ไม่เชื่อขนาดจาก `stat` จึงใช้กับ `/proc` และ pipe ได้, เปิดด้วย `O_CLOEXEC`, ลองใหม่เมื่อ `EINTR`) แล้วต่อท้าย `out` คืนจำนวนไบต์ที่อ่านได้ใหม่
+  3. **เพดาน `max_bytes`:** คุมเฉพาะยอดไบต์ที่อ่านได้ใหม่จากไฟล์ครั้งนี้ (ของเดิมใน `out` ไม่ถูกนับและไม่ถูกลบ); ไฟล์พอดี `max_bytes` ผ่าน; เกินแม้ 1 ไบต์ (รวม `max_bytes == 0` กับไฟล์ไม่ว่าง) คืน `Err("file too large")`
+  4. **คืนสภาพเมื่อได้ `Err`:** คืน `out.len` กลับเท่าก่อนเรียก (เหมือน `fs.read_dir` และ `process.capture`)
+  5. **หน่วยความจำไม่พอ (OOM):** หยุดโปรแกรมด้วย `E0910: out of memory` พร้อมตำแหน่งจริง
+  6. **ข้อความ error และสิทธิ์:** ใช้ชุดข้อความ error เดิมของ `D-056` (`"not found"`, `"permission denied"`, `"is a directory"`, `"invalid path"`, `"file too large"`, `"io error"`) และ capability `fs` เดิม (`E0242`); ใช้นอก `@arena` ได้; `out` ที่ไม่ mutable เป็น `E0205`; `spawn` แย่ง `inout out` เป็น `E0204`
+  7. **ข้อมูลลับ (`INH-002`):** ที่เก็บชั่วคราวบน stack ของ runtime ถูกล้างด้วย `wipe` ก่อนกลับ แต่ที่เก็บของ `Vec[u8]` ไม่ถูกล้างเป็นศูนย์ตอนคืน (เป็นอยู่แล้วกับ `Vec`) ข้อมูลลับจึงควรใช้ `fs.read_file` ลง `[]u8` ใน `@arena(..., zero_on_free)` แทน
+  8. **ที่อยู่ของโค้ด:** เป็น intrinsic ที่เรียก runtime Zig ชุดเดียว (`D-039`, `D-052` ข้อ 2)
+- **ตัวอย่างการใช้:**
+
+  ```vex
+  var out Vec[u8] = collections.vec_new(1024)
+  used := fs.read_to_vec("report.txt", inout out, 1048576)?
+  ```
+
+- **เกณฑ์รับงาน:**
+  1. เทสต์ใน `std_fs_acceptance.rs` ผ่านทั้ง `vex run`, `vex build` และ `--release`: ไฟล์ว่าง, พอดี `max_bytes`, เกิน 1 ไบต์ (rollback), `max_bytes == 0`, ชื่อภาษาไทย, `/proc/self/status`, `/dev/zero`, ไฟล์ 2 MiB ขยายเองตรงทุกไบต์ และชุด error เดิม (`"not found"`, `"is a directory"`, `"invalid path"`, `"permission denied"` โดย `SKIP` ถ้ารันเป็น root)
+  2. เทสต์ปฏิเสธ `[]u8`/`Vec[i64]` (`E0202`), `out` ไม่ mutable (`E0205`), `spawn` แย่ง `inout out` (`E0204`) และโปรเจกต์ไม่มี capability `fs` (`E0242`)
+  3. มี Zig unit test และเคส `file_read_to_vec` ใน `runtime_parity_acceptance.rs` (ประกาศ `Spec-Change:` ตาม `D-035`)
+- **ขอบเขตงาน:** sema, ownership, IR และ verifier, สอง backend, Zig runtime, `std_fs_acceptance.rs`, `runtime_parity_acceptance.rs`, `03-usability.md`, `std/README.md`, `guide.rs` และ `SKILL.md`
+- **ผลหลังทำจริง:** `make verify` ผ่านทั้งหมด (รวม `cargo fmt --all -- --check`, `clippy -D warnings`, `runtime_zig` ที่มี Zig unit test ของ `fs_read_to_vec`, `std_fs_acceptance.rs` 45/45, `runtime_parity_acceptance.rs` 25/25 รวม `file_read_to_vec`, `guide_and_skill_acceptance.rs` 10/10, `auto-audit` 18/18 และ `vac-check-vex` 5 ไฟล์ 33 เทสต์)
+- **ทางที่ไม่เลือก:**
+  - overload `fs.read_file(path, inout out, max_bytes)`: ชื่อเดียวกับของเดิม แต่ชื่อแยก `read_to_vec` สื่อชัดว่าต่อท้าย `Vec` ไม่ทับของเดิม และทำให้ `read_file` มีลายเซ็นเดียว
+  - ไม่อั้นขนาด (`max_bytes`): เสี่ยง OOM จากไฟล์ใหญ่หรือไฟล์พิเศษเช่น `/dev/zero`
+- **ผลเสียที่ยอมรับ:** ต้องระบุ `max_bytes` ทุกครั้งที่เรียก; `Vec` ไม่ล้าง heap เป็นศูนย์ตอนคืน จึงไม่เหมาะกับข้อมูลลับ

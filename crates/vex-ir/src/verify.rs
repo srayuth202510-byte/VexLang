@@ -1412,6 +1412,7 @@ impl<'a> Verifier<'a> {
                     | crate::StdOp::FsRemoveDir
                     | crate::StdOp::FsRename
                     | crate::StdOp::FsReadFile
+                    | crate::StdOp::FsReadToVec
                     | crate::StdOp::FsWriteFile { .. }
                     | crate::StdOp::ProcessRun
                     | crate::StdOp::ProcessRunIn

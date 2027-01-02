@@ -2006,6 +2006,52 @@ export fn __vex_fs_read_file(path_p: ?[*]const u8, path_l: u64, buf_p: ?[*]u8, b
     return 0;
 }
 
+/// อ่านจนจบไฟล์จริงแล้วต่อท้าย `Vec[u8]` โดยคุมยอดไบต์ใหม่ด้วย `max_bytes` (`D-061`)
+/// 0 = `Ok(count)`, 1 = `Err(str)`, 2 = หน่วยความจำไม่พอ; เมื่อไม่ `Ok` จะคืน `out_vec.len` กลับเท่าเดิม
+export fn __vex_fs_read_to_vec(path_p: ?[*]const u8, path_l: u64, out_vec: ?*Vec, max_bytes: u64, out: *FsResult) u8 {
+    var cpath: CPath = undefined;
+    const path = cpath.set(path_p, path_l) orelse return out.err("invalid path");
+    const fd = openFile(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }) orelse return out.fail();
+    defer _ = close(fd);
+    const orig_len = if (out_vec) |v| v.len else 0;
+    var read_total: u64 = 0;
+    var buf: [4096]u8 = undefined;
+    defer wipe(&buf);
+    while (read_total < max_bytes) {
+        const n = readSome(fd, &buf) orelse {
+            if (out_vec) |v| v.len = orig_len;
+            return out.fail();
+        };
+        if (n == 0) {
+            out.* = .{ .count = read_total };
+            return 0;
+        }
+        if (@as(u64, n) > max_bytes - read_total) {
+            if (out_vec) |v| v.len = orig_len;
+            return out.err("file too large");
+        }
+        const v = out_vec orelse return 2;
+        if (!v.appendBytes(buf[0..n])) {
+            v.len = orig_len;
+            return 2;
+        }
+        read_total += @as(u64, n);
+    }
+    // `read_total == max_bytes` (รวมกรณี `max_bytes == 0`): อ่านอีกหนึ่งไบต์เพื่อดูว่าไฟล์พอดีหรือใหญ่กว่า
+    var extra: [1]u8 = undefined;
+    defer wipe(&extra);
+    const n = readSome(fd, &extra) orelse {
+        if (out_vec) |v| v.len = orig_len;
+        return out.fail();
+    };
+    if (n > 0) {
+        if (out_vec) |v| v.len = orig_len;
+        return out.err("file too large");
+    }
+    out.* = .{ .count = read_total };
+    return 0;
+}
+
 export fn __vex_fs_write_file(path_p: ?[*]const u8, path_l: u64, data_p: ?[*]const u8, data_l: u64, out: *FsResult) u8 {
     return storeFile(path_p, path_l, data_p, data_l, .{ .TRUNC = true }, out);
 }
@@ -3604,4 +3650,43 @@ test "process_run and process_capture work and roll back on limit" {
     try std.testing.expectEqualStrings("output too large", res.text.get());
     try std.testing.expectEqualStrings("!hi", out_v.data[0..out_v.len]);
     try std.testing.expectEqualStrings("?er", err_v.data[0..err_v.len]);
+}
+
+test "fs_read_to_vec appends, enforces max_bytes, and rolls back" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "empty", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "data", .data = "hello" });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const empty_n = try tmp.dir.realPathFile(std.testing.io, "empty", &path_buf);
+    const empty_path = path_buf[0..empty_n];
+    var data_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const data_n = try tmp.dir.realPathFile(std.testing.io, "data", &data_buf);
+    const data_path = data_buf[0..data_n];
+
+    const v = __vex_vec_new(2, 1, 1) orelse return error.OutOfMemory;
+    defer __vex_vec_free(v);
+    try std.testing.expect(v.appendBytes("!"));
+
+    var res: FsResult = undefined;
+    try std.testing.expectEqual(@as(u8, 1), __vex_fs_read_to_vec("", 0, v, 10, &res));
+    try std.testing.expectEqualStrings("invalid path", res.text.get());
+    try std.testing.expectEqualStrings("!", v.data[0..v.len]);
+
+    try std.testing.expectEqual(@as(u8, 0), __vex_fs_read_to_vec(empty_path.ptr, empty_path.len, v, 0, &res));
+    try std.testing.expectEqual(@as(u64, 0), res.count);
+    try std.testing.expectEqualStrings("!", v.data[0..v.len]);
+
+    try std.testing.expectEqual(@as(u8, 1), __vex_fs_read_to_vec(data_path.ptr, data_path.len, v, 0, &res));
+    try std.testing.expectEqualStrings("file too large", res.text.get());
+    try std.testing.expectEqualStrings("!", v.data[0..v.len]);
+
+    try std.testing.expectEqual(@as(u8, 1), __vex_fs_read_to_vec(data_path.ptr, data_path.len, v, 4, &res));
+    try std.testing.expectEqualStrings("file too large", res.text.get());
+    try std.testing.expectEqualStrings("!", v.data[0..v.len]);
+
+    try std.testing.expectEqual(@as(u8, 0), __vex_fs_read_to_vec(data_path.ptr, data_path.len, v, 5, &res));
+    try std.testing.expectEqual(@as(u64, 5), res.count);
+    try std.testing.expectEqualStrings("!hello", v.data[0..v.len]);
 }

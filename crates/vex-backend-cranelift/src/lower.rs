@@ -346,6 +346,7 @@ struct RuntimeIds {
     fs_remove_dir: ClFuncId,
     fs_rename: ClFuncId,
     fs_read_file: ClFuncId,
+    fs_read_to_vec: ClFuncId,
     fs_write_file: ClFuncId,
     fs_append_file: ClFuncId,
     process_run: ClFuncId,
@@ -901,6 +902,14 @@ fn declare_runtime_helpers<M: Module>(
     fs_data_sig.params.push(AbiParam::new(ptr_ty));
     fs_data_sig.returns.push(AbiParam::new(types::I8));
 
+    let mut fs_read_to_vec_sig = module.make_signature();
+    fs_read_to_vec_sig.params.push(AbiParam::new(ptr_ty));
+    fs_read_to_vec_sig.params.push(AbiParam::new(types::I64));
+    fs_read_to_vec_sig.params.push(AbiParam::new(ptr_ty));
+    fs_read_to_vec_sig.params.push(AbiParam::new(types::I64));
+    fs_read_to_vec_sig.params.push(AbiParam::new(ptr_ty));
+    fs_read_to_vec_sig.returns.push(AbiParam::new(types::I8));
+
     let mut process_run_sig = module.make_signature();
     process_run_sig.params.push(byte_param());
     process_run_sig.params.push(AbiParam::new(ptr_ty));
@@ -1124,6 +1133,7 @@ fn declare_runtime_helpers<M: Module>(
         fs_remove_dir: decl(module, "__vex_fs_remove_dir", &fs_path_sig)?,
         fs_rename: decl(module, "__vex_fs_rename", &fs_data_sig)?,
         fs_read_file: decl(module, "__vex_fs_read_file", &fs_data_sig)?,
+        fs_read_to_vec: decl(module, "__vex_fs_read_to_vec", &fs_read_to_vec_sig)?,
         fs_write_file: decl(module, "__vex_fs_write_file", &fs_data_sig)?,
         fs_append_file: decl(module, "__vex_fs_append_file", &fs_data_sig)?,
         process_run: decl(module, "__vex_process_run", &process_run_sig)?,
@@ -3820,6 +3830,48 @@ impl<M: Module> FnLowerer<'_, '_, M> {
                     }
                     StdOp::FsReadFile => {
                         self.lower_fs_call(self.rt.fs_read_file, args, *result_id, &inst.span)?
+                    }
+                    StdOp::FsReadToVec => {
+                        let rid = (*result_id).ok_or_else(|| {
+                            backend_err(
+                                &inst.span,
+                                "missing ResultId for fs.read_to_vec",
+                                "ขาด ResultId",
+                            )
+                        })?;
+                        let res = self.ir.results()[rid.0 as usize].clone();
+                        let (path_p, path_l) = self.str_pair(args[0], &inst.span)?;
+                        let path_l64 = to_u64(&mut self.builder, path_l, self.ptr_ty);
+                        let out_vec = self.scalar(args[1], &inst.span)?;
+                        let max_raw = self.scalar(args[2], &inst.span)?;
+                        let max_bytes = to_u64(&mut self.builder, max_raw, self.ptr_ty);
+                        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            res.size,
+                            align_shift(res.align),
+                        ));
+                        let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                        let payload = self
+                            .builder
+                            .ins()
+                            .iadd_imm(base, i64::from(res.payload_offset));
+                        let f = self
+                            .module
+                            .declare_func_in_func(self.rt.fs_read_to_vec, self.builder.func);
+                        let call = self
+                            .builder
+                            .ins()
+                            .call(f, &[path_p, path_l64, out_vec, max_bytes, payload]);
+                        let tag = self.builder.inst_results(call)[0];
+                        let oom = self.builder.ins().icmp_imm(IntCC::Equal, tag, 2);
+                        self.emit_check_or_continue(
+                            oom,
+                            "out of memory",
+                            "หน่วยความจำไม่พอ",
+                            &inst.span,
+                        )?;
+                        self.builder.ins().store(MemFlags::new(), tag, base, 0);
+                        LoweredVal::Scalar(base)
                     }
                     StdOp::FsWriteFile { append, .. } => {
                         let func = if *append {

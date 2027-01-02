@@ -1377,3 +1377,185 @@ fn longest_path_gives_the_same_answers() {
         "ok true\n",
     );
 }
+
+#[test]
+fn read_to_vec_grows_enforces_max_bytes_and_rolls_back() {
+    let check_perm = !permissions_are_ignored();
+    if !check_perm {
+        eprintln!("SKIP: permission denied check for read_to_vec skipped when running as root");
+    }
+    let src = format!(
+        r#"package main
+
+use std/collections
+use std/fs
+use std/io
+use std/text
+
+func show(tag str, r Result[usize, str], v_len usize) {{
+    match r {{
+        Ok(n) {{ io.println(tag, ":ok:", n, ":", v_len) }}
+        Err(e) {{ io.println(tag, ":err:", e, ":", v_len) }}
+    }}
+}}
+
+func main() i32 {{
+    var out Vec[u8] = collections.vec_new(2)
+    out.append_str("!")
+    show("empty0", fs.read_to_vec("empty.txt", inout out, 0), out.len())
+    show("nonempty0", fs.read_to_vec("five.txt", inout out, 0), out.len())
+    show("too_small", fs.read_to_vec("five.txt", inout out, 4), out.len())
+    show("exact", fs.read_to_vec("five.txt", inout out, 5), out.len())
+    show("thai", fs.read_to_vec("สวัสดี.txt", inout out, 64), out.len())
+    @arena(1024) {{
+        match text.from_utf8(out, 0, out.len()) {{
+            Ok(s) {{ io.println("text:", s) }}
+            Err(e) {{ io.println("bad:", e) }}
+        }}
+    }}
+    show("missing", fs.read_to_vec("no_such.txt", inout out, 64), out.len())
+    show("isdir", fs.read_to_vec("adir", inout out, 64), out.len())
+    show("empty_path", fs.read_to_vec("", inout out, 64), out.len())
+    show("nul_path", fs.read_to_vec("a\0b", inout out, 64), out.len())
+    if {check_perm} {{
+        show("denied", fs.read_to_vec("secret.txt", inout out, 64), out.len())
+    }} else {{
+        io.println("denied:skip")
+    }}
+    return 0
+}}
+"#
+    );
+    let expected = format!(
+        "empty0:ok:0:1\nnonempty0:err:file too large:1\ntoo_small:err:file too large:1\nexact:ok:5:6\nthai:ok:10:16\ntext:!helloไทย!\nmissing:err:not found:16\nisdir:err:is a directory:16\nempty_path:err:invalid path:16\nnul_path:err:invalid path:16\n{}\n",
+        if check_perm {
+            "denied:err:permission denied:16"
+        } else {
+            "denied:skip"
+        }
+    );
+    check_all(
+        &src,
+        |root| {
+            must(std::fs::write(root.join("empty.txt"), ""), "write empty");
+            must(std::fs::write(root.join("five.txt"), "hello"), "write five");
+            must(std::fs::write(root.join("สวัสดี.txt"), "ไทย!"), "write thai");
+            must(std::fs::create_dir(root.join("adir")), "mkdir adir");
+            must(
+                std::fs::write(root.join("secret.txt"), "nope"),
+                "write secret",
+            );
+            set_mode(&root.join("secret.txt"), 0o000);
+        },
+        &expected,
+    );
+
+    // ไฟล์พิเศษ `/proc/self/status`, `/dev/zero` และไฟล์ 2 MiB ขยายเองตรงทุกไบต์
+    let big_src = r#"package main
+
+use std/collections
+use std/fs
+use std/io
+
+func main() i32 {
+    var proc_buf Vec[u8] = collections.vec_new(4)
+    match fs.read_to_vec("/proc/self/status", inout proc_buf, 1048576) {
+        Ok(n) { io.println("proc:", n > 0 && n == proc_buf.len()) }
+        Err(e) { io.println("proc:err:", e) }
+    }
+    var zero_buf Vec[u8] = collections.vec_new(4)
+    match fs.read_to_vec("/dev/zero", inout zero_buf, 4096) {
+        Ok(_) { io.println("zero:ok") }
+        Err(e) { io.println("zero:", e, ":", zero_buf.len()) }
+    }
+    var big Vec[u8] = collections.vec_new(1)
+    match fs.read_to_vec("big.bin", inout big, 2097152) {
+        Ok(n) {
+            var ok bool = n == 2097152 && big.len() == 2097152
+            if ok {
+                match big.get(0) {
+                    Ok(b0) { ok = b0 == 65 }
+                    Err(_) { ok = false }
+                }
+            }
+            if ok {
+                match big.get(2097151) {
+                    Ok(b1) { ok = b1 == 90 }
+                    Err(_) { ok = false }
+                }
+            }
+            io.println("big:", ok)
+        }
+        Err(e) { io.println("big:err:", e) }
+    }
+    return 0
+}
+"#;
+    let mut big_bytes = vec![b'B'; 2_097_152];
+    big_bytes[0] = b'A';
+    big_bytes[2_097_151] = b'Z';
+    check_all(
+        big_src,
+        |root| {
+            must(
+                std::fs::write(root.join("big.bin"), &big_bytes),
+                "write big",
+            );
+        },
+        "proc:true\nzero:file too large:0\nbig:true\n",
+    );
+}
+
+#[test]
+fn read_to_vec_enforces_types_mutability_exclusivity_and_capability() {
+    let dir = TempDir::new();
+    // ส่ง `[]u8` -> E0202
+    dir.write(
+        "slice_buf.vex",
+        "package main\nuse std/fs\nfunc main() i32 {\n    @arena(1024) {\n        var b []u8 = arena_alloc(8)\n        _ = fs.read_to_vec(\"a\", inout b, 16)\n    }\n    return 0\n}\n",
+    );
+    let o1 = dir.vex(&["check", "slice_buf.vex"]);
+    assert_eq!(o1.status.code(), Some(1));
+    assert!(text(&o1.stderr).contains("E0202"), "{}", text(&o1.stderr));
+
+    // ส่ง `Vec[i64]` -> E0202
+    dir.write(
+        "vec_i64.vex",
+        "package main\nuse std/collections\nuse std/fs\nfunc main() i32 {\n    var v Vec[i64] = collections.vec_new(4)\n    _ = fs.read_to_vec(\"a\", inout v, 16)\n    return 0\n}\n",
+    );
+    let o2 = dir.vex(&["check", "vec_i64.vex"]);
+    assert_eq!(o2.status.code(), Some(1));
+    assert!(text(&o2.stderr).contains("E0202"), "{}", text(&o2.stderr));
+
+    // `out` เป็นพารามิเตอร์ `let` -> E0205
+    dir.write(
+        "immut.vex",
+        "package main\nuse std/collections\nuse std/fs\nfunc r(v Vec[u8]) {\n    _ = fs.read_to_vec(\"a\", inout v, 16)\n}\nfunc main() i32 {\n    var v Vec[u8] = collections.vec_new(4)\n    r(move v)\n    return 0\n}\n",
+    );
+    let o3 = dir.vex(&["check", "immut.vex"]);
+    assert_eq!(o3.status.code(), Some(1));
+    assert!(text(&o3.stderr).contains("E0205"), "{}", text(&o3.stderr));
+
+    // `spawn` แย่ง `inout out` ตัวเดียวกัน -> E0204
+    dir.write(
+        "race.vex",
+        "package main\nuse std/collections\nuse std/fs\nfunc r(inout v Vec[u8]) i32 {\n    match fs.read_to_vec(\"a\", inout v, 16) {\n        Ok(_) { return 0 }\n        Err(_) { return 1 }\n    }\n}\nfunc main() i32 {\n    var v Vec[u8] = collections.vec_new(4)\n    @scope {\n        t1 := spawn r(inout v)\n        t2 := spawn r(inout v)\n        _ = t1.join()\n        _ = t2.join()\n    }\n    return 0\n}\n",
+    );
+    let o4 = dir.vex(&["check", "race.vex"]);
+    assert_eq!(o4.status.code(), Some(1));
+    assert!(text(&o4.stderr).contains("E0204"), "{}", text(&o4.stderr));
+
+    // โปรเจกต์ที่ไม่มี capability `fs` -> E0242
+    let proj = TempDir::new();
+    proj.write(
+        "vex.toml",
+        "name = \"nofs\"\nversion = \"0.1.0\"\ncapabilities = []\n",
+    );
+    proj.write(
+        "main.vex",
+        "package main\nuse std/collections\nuse std/fs\nfunc main() i32 {\n    var v Vec[u8] = collections.vec_new(4)\n    _ = fs.read_to_vec(\"a\", inout v, 16)\n    return 0\n}\n",
+    );
+    let o5 = proj.vex(&["check", "main.vex"]);
+    assert_eq!(o5.status.code(), Some(1));
+    assert!(text(&o5.stderr).contains("E0242"), "{}", text(&o5.stderr));
+}

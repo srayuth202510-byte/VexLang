@@ -371,6 +371,13 @@ unsafe extern "C" {
         buf_len: u64,
         out: *mut u8,
     ) -> u8;
+    pub(crate) fn __vex_fs_read_to_vec(
+        path: *const u8,
+        path_len: u64,
+        out_vec: *mut u8,
+        max_bytes: u64,
+        out: *mut u8,
+    ) -> u8;
     pub(crate) fn __vex_fs_write_file(
         path: *const u8,
         path_len: u64,

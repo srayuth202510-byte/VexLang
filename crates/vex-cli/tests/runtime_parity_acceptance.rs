@@ -1000,6 +1000,15 @@ const SYSTEM: &[Case] = &[
         match fs.read_file("in.txt", inout b[:4]) { Ok(v) { io.println(v) } Err(e) { io.println(e) } }"#,
     ),
     case(
+        "file_read_to_vec",
+        &["fs_read_to_vec"],
+        r#"
+        var v Vec[u8] = collections.vec_new(2)
+        _ = fs.write_file("vec_in.txt", "hello")
+        match fs.read_to_vec("vec_in.txt", inout v, 5) { Ok(n) { io.println(n, " ", v.len()) } Err(e) { io.println(e) } }
+        match fs.read_to_vec("vec_in.txt", inout v, 4) { Ok(n) { io.println(n) } Err(e) { io.println(e, " ", v.len()) } }"#,
+    ),
+    case(
         "process_run",
         &["process_run"],
         r#"

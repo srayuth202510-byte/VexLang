@@ -4761,6 +4761,25 @@ impl Checker {
                     err: Box::new(Type::Str),
                 })
             }
+            ("fs", "read_to_vec") => {
+                if !check_arity(self, 3) {
+                    return None;
+                }
+                let _ = self.check_expr(&args[0].expr, Some(&Type::Str));
+                let want = Type::Vec(Box::new(Type::U8));
+                let buf = &args[1];
+                if buf.mode == ParamMode::Inout
+                    && let Some(found) = self.check_inout_arg(&buf.expr)
+                    && found != want
+                {
+                    self.emit_type_mismatch(&buf.expr, &want, &found);
+                }
+                let _ = self.check_expr(&args[2].expr, Some(&Type::Usize));
+                Some(Type::Result {
+                    ok: Box::new(Type::Usize),
+                    err: Box::new(Type::Str),
+                })
+            }
             ("fs", "write_file" | "append_file") => {
                 if !check_arity(self, 2) {
                     return None;

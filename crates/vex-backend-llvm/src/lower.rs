@@ -352,6 +352,7 @@ declare zeroext i8 @__vex_fs_remove_file(ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_remove_dir(ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_rename(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_read_file(ptr, i64, ptr, i64, ptr)\n\
+declare zeroext i8 @__vex_fs_read_to_vec(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_write_file(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_append_file(ptr, i64, ptr, i64, ptr)\n\
 declare zeroext i8 @__vex_fs_read_dir(ptr, ptr, i64, ptr, ptr, i64, i32, i32, ptr)\n\
@@ -3866,6 +3867,30 @@ impl FnEmitter<'_, '_> {
             StdOp::FsRemoveDir => self.lower_fs_call("__vex_fs_remove_dir", args, result_id, span),
             StdOp::FsRename => self.lower_fs_call("__vex_fs_rename", args, result_id, span),
             StdOp::FsReadFile => self.lower_fs_call("__vex_fs_read_file", args, result_id, span),
+            StdOp::FsReadToVec => {
+                let rid = result_id.ok_or_else(|| {
+                    backend_err(span, "missing ResultId for fs.read_to_vec", "ขาด ResultId")
+                })?;
+                let res = self.result_def(rid, span)?.clone();
+                let (path_p, path_l) = self.pair(args[0], span)?;
+                let (_, out_vec) = self.scalar(args[1], span)?;
+                let (_, max_bytes) = self.scalar(args[2], span)?;
+                let base = self.alloc_raw(res.size, res.align);
+                let payload = self.gep_offset(&base, res.payload_offset);
+                let tag = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {tag} = call zeroext i8 @__vex_fs_read_to_vec(ptr {path_p}, i64 {path_l}, ptr {out_vec}, i64 {max_bytes}, ptr {payload})"
+                );
+                let oom = self.fresh();
+                let _ = writeln!(self.body, "  {oom} = icmp eq i8 {tag}, 2");
+                self.emit_check_i1(&oom, "out of memory", "หน่วยความจำไม่พอ", span);
+                let _ = writeln!(self.body, "  store i8 {tag}, ptr {base}, align 1");
+                Ok(LlvmVal::Scalar {
+                    ty: "ptr",
+                    name: base,
+                })
+            }
             StdOp::FsWriteFile { append, .. } => {
                 let func = if append {
                     "__vex_fs_append_file"

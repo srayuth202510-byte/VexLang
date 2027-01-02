@@ -35,6 +35,7 @@ pub fn is_builtin_std_module(path: &str) -> bool {
 pub fn std_param_modes(module: &str, func: &str) -> &'static [ParamMode] {
     match (module, func) {
         ("fs", "read_file" | "read_dir") => &[ParamMode::Let, ParamMode::Inout],
+        ("fs", "read_to_vec") => &[ParamMode::Let, ParamMode::Inout, ParamMode::Let],
         ("process", "capture") => &[
             ParamMode::Let,
             ParamMode::Inout,

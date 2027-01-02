@@ -399,6 +399,8 @@ pub enum StdOp {
     FsRemoveDir,
     FsRename,
     FsReadFile,
+    /// `D-061`
+    FsReadToVec,
     /// เนื้อหาเป็น `str` เมื่อ `text` ไม่งั้นเป็น `[]u8`
     FsWriteFile {
         text: bool,
@@ -428,6 +430,7 @@ impl StdOp {
             Self::FsReadFile | Self::FsWriteFile { text: false, .. } => {
                 &[IrType::Str, IrType::Slice]
             }
+            Self::FsReadToVec => &[IrType::Str, IrType::Ptr, IrType::Usize],
             Self::ProcessRun => &[IrType::Slice],
             Self::ProcessRunIn => &[IrType::Str, IrType::Slice],
             Self::ProcessCapture => &[IrType::Slice, IrType::Ptr, IrType::Ptr, IrType::Usize],

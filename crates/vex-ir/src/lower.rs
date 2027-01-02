@@ -3790,6 +3790,14 @@ impl<'m> FnLowerer<'m> {
                 },
                 Some((IrType::Usize, IrType::Str)),
             ),
+            ("fs", "read_to_vec") => (
+                StdOp::FsReadToVec,
+                Type::Result {
+                    ok: Box::new(Type::Usize),
+                    err: Box::new(Type::Str),
+                },
+                Some((IrType::Usize, IrType::Str)),
+            ),
             ("fs", "write_file" | "append_file") => (
                 StdOp::FsWriteFile {
                     text: false,
