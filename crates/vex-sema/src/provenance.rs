@@ -63,6 +63,10 @@ pub(crate) struct Source {
     pub(crate) reach: Reach,
     /// ชนิดของค่า ใช้แยกฟิลด์ของ struct ออกจาก struct ที่ห่อค่านี้อยู่ (`None` = ไม่รู้)
     ty: Option<Type>,
+    /// ชนิดจริงของการจองซึ่ง `ty` ลืมไปแล้วเพราะไม่รู้ความลึก (`None` = ไม่รู้)
+    ///
+    /// ทุกอย่างที่เก็บลงการจองมีรายการของตัวเอง ค่าที่ชนิดถือการจองนี้ไม่ได้จึงไม่มีที่มานี้
+    allocated: Option<Type>,
     /// ต้องเดินผ่านขั้นใดจากค่านี้จึงจะเจอ เช่น `C { xs: a }` มี `a` ที่ `[Field("xs")]` (ว่าง = ไม่รู้)
     ///
     /// ใช้เฉพาะการตรวจ data race (`D-045`) กฎอายุไม่ดูค่านี้
@@ -107,6 +111,7 @@ impl Sources {
             memory,
             reach,
             ty,
+            allocated: None,
             held: Vec::new(),
             absent: false,
             summary: false,
@@ -158,12 +163,14 @@ impl Sources {
                 out.extend(group);
                 continue;
             }
-            let ty = group
-                .iter()
-                .map(|s| s.ty.as_ref())
-                .reduce(|a, b| if a == b { a } else { None })
-                .flatten()
-                .cloned();
+            let common = |pick: fn(&Source) -> Option<&Type>| {
+                let same = group.iter().map(pick);
+                same.reduce(|a, b| if a == b { a } else { None })
+                    .flatten()
+                    .cloned()
+            };
+            let ty = common(|s| s.ty.as_ref());
+            let allocated = common(|s| s.allocated.as_ref());
             out.push(Source {
                 skip,
                 root,
@@ -172,6 +179,7 @@ impl Sources {
                 memory: group.iter().any(|s| s.memory),
                 reach,
                 ty,
+                allocated,
                 held: Vec::new(),
                 absent,
                 summary: true,
@@ -254,6 +262,7 @@ impl Sources {
     pub(crate) fn untyped(self) -> Self {
         self.map(|mut s| {
             s.held.clear();
+            s.allocated = None;
             if s.skip == 0 {
                 s.ty = None;
                 s.vague = true;
@@ -320,10 +329,12 @@ impl Sources {
     }
 
     /// ค่าที่ฟังก์ชันอาจคืนเมื่อรับค่านี้ไป; `plain` คือรู้ว่ามีหน่วยความจำชั้นเดียว
+    /// `typed` คือไม่มี raw pointer เกี่ยวข้อง ชนิดของการจองจึงเชื่อได้ต่อ
     /// `fits` บอกว่าปลายทางรับการจองชนิดนั้นได้หรือไม่ และ `exact` บอกว่าชนิดนั้นอยู่ได้ชั้นเดียวในปลายทาง
     pub(crate) fn returned(
         self,
         plain: bool,
+        typed: bool,
         fits: impl Fn(&Type) -> bool,
         exact: impl Fn(&Type) -> bool,
     ) -> Self {
@@ -340,6 +351,8 @@ impl Sources {
                 found.skip = skip;
                 found.held.clear();
                 if !keep_type {
+                    let known = allocation.cloned().or(found.allocated);
+                    found.allocated = known.filter(|_| typed);
                     found.vague = true;
                     found.ty = None;
                 }
@@ -347,6 +360,18 @@ impl Sources {
             }
         }
         Self::compact_set(out.0)
+    }
+
+    /// มีการจองที่รู้แค่ชนิดหรือไม่ (ให้ผู้เรียกข้าม `holding` ที่ไม่มีผล)
+    pub(crate) fn has_allocated(&self) -> bool {
+        self.0.iter().any(|s| s.allocated.is_some())
+    }
+
+    /// ตัดการจองที่ค่าชนิดนี้ถือไม่ได้ เช่น `str` ที่อ่านจาก `[]K` ไม่ใช่ตัว `[]K` เอง
+    pub(crate) fn holding(mut self, can_hold: impl Fn(&Type) -> bool) -> Self {
+        self.0
+            .retain(|s| s.allocated.as_ref().is_none_or(&can_hold));
+        self
     }
 
     /// ชนิดของค่าบอกว่าไม่ได้ชี้หน่วยความจำที่เก็บค่าซึ่งมีอายุได้

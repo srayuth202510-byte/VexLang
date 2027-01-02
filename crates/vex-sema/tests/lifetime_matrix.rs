@@ -276,6 +276,7 @@ func adopt(a []K, inout b []K) []K {
     b[0].kids = a
     return b
 }
+func same_kids(a []K) []K { return a }
 func fail(s str) Result[i64, str] { return Err(s) }
 func wrap(b []str) Result[[]str, i64] { return Ok(b) }
 func same(p *mut str) *mut str { return p }
@@ -545,6 +546,54 @@ fn parameters_pass_beside_targets_that_cannot_hold_them() {
     }
 }
 
+/// เมื่อมี raw pointer ชนิดของการจองพิสูจน์อะไรไม่ได้ เพราะแปลงเป็นชนิดใดก็ได้ (`P1`)
+#[test]
+fn allocation_types_prove_nothing_through_raw_pointers() {
+    let mut failures = Vec::new();
+    for body in [
+        "ov = text_at(&bytes[0])",
+        "p := &bytes[0]\n ov = text_at(p)",
+        "ov = text_of(Q { p: &bytes[0], b: bytes })",
+        "qs[0] = Q { p: &bytes[0], b: bytes }\n ov = texts_of(qs)[0]",
+        "var ks []K = arena_alloc(1)\n ov = text_in(&ks[0])",
+        "var ks []K = arena_alloc(1)\n u := same(ks)\n ov = text_in(&u[0])",
+    ] {
+        let src = format!(
+            r#"package main
+type Q struct {{
+    p *mut u8
+    b []u8
+}}
+type K struct {{
+    kids []K
+    m str
+}}
+func same(k []K) []K {{ return k }}
+func text_at(p *mut u8) str {{ return text_at(p) }}
+func text_in(p *mut K) str {{ return text_in(p) }}
+func text_of(q Q) str {{ return text_of(q) }}
+func texts_of(q []Q) []str {{ return texts_of(q) }}
+func main() i32 {{
+    @arena(4096) {{
+        var ov str = "lit"
+        @arena(1024) {{
+            var bytes []u8 = arena_alloc(4)
+            var qs []Q = arena_alloc(1)
+            {body}
+        }}
+    }}
+    return 0
+}}
+"#
+        );
+        let got = codes(&src);
+        if !is_escape(&got) {
+            failures.push(format!("escaped: {body}: {got:?}"));
+        }
+    }
+    assert_none(&failures);
+}
+
 /// ที่เก็บชั้นในคืนของชั้นนอกออกไปได้ แต่ถ้ามีของชั้นในปนอยู่แม้ชิ้นเดียวต้องปฏิเสธ
 #[test]
 fn reading_inner_storage_follows_what_was_stored() {
@@ -578,14 +627,58 @@ fn reading_inner_storage_follows_what_was_stored() {
         }
     }
     assert_none(&failures);
-    // ชนิดที่ซ้อนตัวเอง: `a` ไปอยู่ลึกลงอีกชั้นหลังการเรียก (คู่ปลอดภัยยังถูกปฏิเสธเกินจริง `KL-008`)
-    let nested = "var a []K = arena_alloc(1)\n var t []K = arena_alloc(1)\n a[0].m = s\n t[0].m = \"lit\"\n u := adopt(a, inout t)\n ov = u[0].kids[0].m";
-    let got = codes(
-        &SPECIAL
-            .replace("%BODY", nested)
-            .replace("%X", "arena_str(\"in\")"),
-    );
-    assert!(is_escape(&got), "{got:?}");
+    // ชนิดที่ซ้อนตัวเอง: `a` ไปอยู่ลึกลงอีกชั้นหลังการเรียก
+    let setup =
+        "var a []K = arena_alloc(1)\n var t []K = arena_alloc(1)\n a[0].m = s\n t[0].m = \"lit\"\n";
+    for (exit, held) in [
+        ("u := adopt(a, inout t)\n ov = u[0].kids[0].m", true),
+        ("u := adopt(a, inout t)\n ov = t[0].kids[0].m", true),
+        ("u := same_kids(a)\n ov = u[0].m", true),
+        ("u := same_kids(a)\n ov = u[0].kids[0].m", true),
+        ("u := same_kids(t)\n ov = u[0].m", false),
+        ("u := same_kids(a)\n u[0].m = s\n ov = a[0].m", true),
+        (
+            "u := same_kids(t)\n u[0].m = arena_str(\"in\")\n ov = t[0].m",
+            false,
+        ),
+        ("k := same_kids(a)[0]\n ov = k.m", true),
+        (
+            "var oa []K = same_kids(t)\n oa[0].kids = a\n ov = oa[0].kids[0].m",
+            true,
+        ),
+    ] {
+        for (value, inner) in [("arena_str(\"in\")", true), ("\"lit\"", false)] {
+            let escapes = inner && held || exit.contains("= arena_str");
+            let got = codes(
+                &SPECIAL
+                    .replace("%BODY", &format!("{setup} {exit}"))
+                    .replace("%X", value),
+            );
+            if escapes != is_escape(&got) || !escapes && !got.is_empty() {
+                failures.push(format!("s := {value}: {exit}: {got:?}"));
+            }
+        }
+    }
+    // ตัวที่เก็บเองยังหลุดไม่ได้ แม้ของข้างในอยู่นานพอ
+    for exit in [
+        "ok[0].kids = same_kids(a)",
+        "ok[0] = same_kids(a)[0]\n ok[0].kids = same_kids(a)",
+        "ok = same_kids(a)",
+        "op = &same_kids(a)[0]",
+    ] {
+        let outer =
+            "        var ok []K = arena_alloc(1)\n        var op = &ok[0]\n        @arena(1024) {";
+        let got = codes(
+            &SPECIAL
+                .replace("        @arena(1024) {", outer)
+                .replace("%BODY", &format!("{setup} {exit}"))
+                .replace("%X", "\"lit\""),
+        );
+        if !is_escape(&got) {
+            failures.push(format!("escaped: {exit}: {got:?}"));
+        }
+    }
+    assert_none(&failures);
 }
 
 /// กรณีที่ข้อมูลอายุมาจากที่อื่นนอกจากตัวแปร: ค่าท้ายบล็อก, pointer จาก C และค่าที่ฟังก์ชันห่อไว้

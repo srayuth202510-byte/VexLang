@@ -4147,7 +4147,16 @@ impl OwnershipVerifier {
         {
             return Sources::default();
         }
-        let sources = self.raw_sources(expr);
+        let mut sources = self.raw_sources(expr);
+        let mut types = BTreeSet::new();
+        if sources.has_allocated()
+            && ty
+                .as_ref()
+                .is_some_and(|t| self.collect_ref_types(t, &mut types))
+            && !types.iter().any(Type::is_pointer)
+        {
+            sources = sources.holding(|t| !t.is_memory_handle() || types.contains(t));
+        }
         if self.shares_ref_memory(ty.as_ref()) {
             sources
         } else {
@@ -4379,7 +4388,11 @@ impl OwnershipVerifier {
                         .stored_types(t)
                         .is_some_and(|inside| !inside.contains(t))
             };
-            out.absorb(&self.expr_sources(&arg.expr).returned(plain, fits, exact));
+            out.absorb(
+                &self
+                    .expr_sources(&arg.expr)
+                    .returned(plain, into.is_some(), fits, exact),
+            );
         }
         out
     }
